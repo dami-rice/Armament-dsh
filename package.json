@@ -1,6 +1,6 @@
 {
   "name": "dsh-armament",
-  "version": "0.3.0",
+  "version": "0.4.5",
   "private": true,
   "type": "module",
   "description": "Armament dashboard view and Router/Worker tools for DeepSeek Harness.",

@@ -2,10 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { once } from 'node:events'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ArmamentService, BridgeError, buildControlRequest, normalizeBaseUrl, normalizeSnapshot } from '../service.js'
+import { ArmamentService, BridgeError, buildControlRequest, normalizeBaseUrl, normalizeSnapshot, workerPermissionCheck } from '../service.js'
 import { AutoDispatchManager, isClaimableIntent } from '../autodispatch.js'
 import { apply as applyHost } from '../index.js'
 
@@ -62,6 +62,30 @@ test('normalizeBaseUrl only accepts loopback http(s)', () => {
   assert.throws(() => normalizeBaseUrl('http://evil.example:8799'), /回环/)
   assert.throws(() => normalizeBaseUrl('file:///C:/tmp'), /http/)
   assert.throws(() => normalizeBaseUrl('http://user:pass@127.0.0.1:8799'), /凭据/)
+})
+
+test('workerPermissionCheck refuses workspace-write delegation and accepts danger-full-access', () => {
+  const parent = { session: { id: 's-1' } }
+  const limited = workerPermissionCheck(
+    { current: () => 'workspace-write' },
+    { overrideOf: () => 'workspace-write' },
+    parent,
+  )
+  assert.equal(limited.checked, true)
+  assert.equal(limited.ok, false)
+  assert.equal(limited.status, 'denied')
+  assert.match(limited.label, /工作区内修改/)
+  const full = workerPermissionCheck(
+    { current: () => 'danger-full-access' },
+    { overrideOf: () => 'danger-full-access' },
+    parent,
+  )
+  assert.equal(full.ok, true)
+  assert.equal(full.status, 'verified_full')
+  const unavailable = workerPermissionCheck(undefined, undefined, parent)
+  assert.equal(unavailable.checked, false)
+  assert.equal(unavailable.ok, true)
+  assert.equal(unavailable.status, 'unverified_host_service_missing')
 })
 
 test('normalizeSnapshot whitelists fields and drops secrets/evidence internals', () => {
@@ -268,9 +292,28 @@ test('Host plugin registers routes, proxies GET APIs, rejects unapproved POST ac
     assert.equal(missing.status, 404)
     assert.equal(missing.body.error, 'TARGET_UNKNOWN')
 
+    // 一对话一项目：新对话默认未绑定，绝不自动回落到全局 current 项目。
+    const unbound = await readJson(await fetch(`${web.url}/api/armament/session?session=sess-route-1`))
+    assert.equal(unbound.status, 200)
+    assert.equal(unbound.body.target, '')
+    assert.equal(unbound.body.bound, false)
+    assert.equal(unbound.body.unbound, true)
+    const unboundSnap = await readJson(await fetch(`${web.url}/api/armament/snapshot?session=sess-route-1`))
+    assert.equal(unboundSnap.status, 409)
+    assert.equal(unboundSnap.body.error, 'NO_SESSION_PROJECT')
+
+    // 用户在 UI 下拉显式选择已有项目后，才绑定当前对话。
+    const boundRes = await readJson(await fetch(`${web.url}/api/armament/session`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ session: 'sess-route-1', target: 'alpha-20261220' }),
+    }))
+    assert.equal(boundRes.status, 200)
+    assert.equal(boundRes.body.target, 'alpha-20261220')
+
     const sessionBound = await readJson(await fetch(`${web.url}/api/armament/session?session=sess-route-1`))
     assert.equal(sessionBound.status, 200)
     assert.equal(sessionBound.body.target, 'alpha-20261220')
+    assert.equal(sessionBound.body.bound, true)
     const sessionSnap = await readJson(await fetch(`${web.url}/api/armament/snapshot?session=sess-route-1`))
     assert.equal(sessionSnap.status, 200)
     assert.equal(sessionSnap.body.snapshot.session_id, 'sess-route-1')
@@ -323,32 +366,69 @@ test('ArmamentService DSH worker write-back validates params and forwards to das
     const json = (status, data) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(data)) }
     if (parsed.pathname === '/api/targets') return json(200, { ok: true, targets: [{ name: 'alpha-20261220', path: TARGET_PATH, current: true }], workspace: 'D:/fake-workspace', has_workspace: true })
     if (parsed.pathname === '/api/dsh/claim') return json(200, { ok: true, intent_id: 'I22', owner: 'dsh:worker-1', state: 'running', summary: 'I22 SQLi 复核', lease_until: '2026-12-20T15:00:00' })
-    if (parsed.pathname === '/api/dsh/record') return json(200, { ok: true, intent_id: 'I22', kind: 'evidence', evidence_id: 'BR-1', evidence_ref: 'evidence/body/BR-1.json' })
+    if (parsed.pathname === '/api/dsh/record') {
+      const reqBody = body ? JSON.parse(body) : {}
+      if (reqBody.kind === 'finding') {
+        return json(200, { ok: true, intent_id: reqBody.intent_id || '', kind: 'finding', evidence_id: 'F-9', finding_id: 'F-9', evidence_ref: 'state.db#findings/F-9', graph_state: 'pending' })
+      }
+      return json(200, { ok: true, intent_id: reqBody.intent_id || '', kind: 'evidence', evidence_id: 'BR-1', evidence_ref: 'evidence/body/BR-1.json' })
+    }
     if (parsed.pathname === '/api/dsh/finish') return json(200, { ok: true, intent_id: 'I22', state: 'done', verdict: 'confirmed', evidence_count: 1, reason: 'ok' })
     return json(404, { ok: false })
   })
   try {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-dsh-'))
     const svc = new ArmamentService({ dashboardUrl: url, auditFile: join(dir, 'audit.jsonl'), logger: { warn() {} } })
+    const wakeCalls = []
+    svc.autoDispatch = { async notifyWorkerFinished(info) { wakeCalls.push(info); return { ok: true, delivered: 1, queued: 0 } } }
+    svc.registerDshWorker({ childId: 'child-abc', name: 'agent-4', label: '短信找回测试', target: 'alpha-20261220', intentId: 'I22', sessionId: 'parent-session-1' })
     const claimed = await svc.dshClaim({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', ttl: 900 })
     assert.equal(claimed.ok, true)
     assert.equal(claimed.owner, 'dsh:worker-1')
     assert.deepEqual(calls.find(c => c.path === '/api/dsh/claim').body, { target: TARGET_PATH, intent_id: 'I22', agent: 'dsh:worker-1', ttl: 900 })
 
+    // DSH Worker 默认不设自动过期租约：省略 ttl 时传 0，而不是旧的 1800 秒。
+    await svc.dshClaim({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1' })
+    assert.deepEqual(calls.filter(c => c.path === '/api/dsh/claim').at(-1).body, { target: TARGET_PATH, intent_id: 'I22', agent: 'dsh:worker-1', ttl: 0 })
+
     const recorded = await svc.dshRecord({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', kind: 'evidence', payload: { title: '时间盲注证据', summary: 'SLEEP 延迟验证', url: 'http://localhost:8081/api/products' } })
     assert.equal(recorded.evidence_ref, 'evidence/body/BR-1.json')
     assert.equal(calls.find(c => c.path === '/api/dsh/record').body.payload.title, '时间盲注证据')
 
-    const finished = await svc.dshFinish({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', state: 'done', verdict: 'confirmed', reason: '已复核', evidence: ['evidence/body/BR-1.json'] })
+    // kind=finding 进入待复核候选：服务端强制 open_proof_gap，Router 可省略 intent_id。
+    const finding = await svc.dshRecord({
+      target: 'alpha-20261220',
+      intentId: '',
+      agent: 'dsh:router-1',
+      kind: 'find',
+      payload: { title: '支付签名可伪造', summary: '伪造 sign 支付成功', status: 'confirmed', category: 'business-logic', evidence_refs: ['evidence/body/BR-1.json'] },
+    })
+    assert.equal(finding.kind, 'finding')
+    assert.equal(finding.finding_id, 'F-9')
+    const findingCall = calls.filter(c => c.path === '/api/dsh/record').at(-1)
+    assert.equal(findingCall.body.intent_id, '')
+    assert.equal(findingCall.body.payload.status, 'open_proof_gap')
+    assert.deepEqual(findingCall.body.payload.evidence, ['evidence/body/BR-1.json'])
+    assert.equal('evidence_refs' in findingCall.body.payload, false)
+
+    const finished = await svc.dshFinish({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', sessionId: 'child-abc', state: 'done', verdict: 'confirmed', reason: '已复核', evidence: ['evidence/body/BR-1.json'] })
     assert.equal(finished.state, 'done')
     assert.equal(finished.evidence_count, 1)
+    assert.equal(finished.router_wake.delivered, 1)
+    assert.equal(wakeCalls.length, 1)
+    assert.equal(wakeCalls[0].sessionId, 'parent-session-1')
+    assert.equal(wakeCalls[0].target, 'alpha-20261220')
+    assert.equal(wakeCalls[0].worker.name, 'agent-4')
+    assert.equal(wakeCalls[0].worker.intent_id, 'I22')
+    assert.equal(wakeCalls[0].worker.state, 'done')
 
     // 模型无法伪造非法 owner / intent / path；非法调用必须在发请求前被拒绝。
     const before = calls.length
     await assert.rejects(() => svc.dshClaim({ target: 'alpha-20261220', intentId: 'I22', agent: 'worker-1' }), (e) => e.code === 'INVALID_PARAMS')
-    await assert.rejects(() => svc.dshRecord({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', kind: 'finding', payload: { title: 'x', summary: 'y' } }), (e) => e.code === 'INVALID_PARAMS')
+    await assert.rejects(() => svc.dshRecord({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', kind: 'weird', payload: { title: 'x', summary: 'y' } }), (e) => e.code === 'INVALID_PARAMS')
     await assert.rejects(() => svc.dshRecord({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', kind: 'evidence', payload: { title: 'x' } }), (e) => e.code === 'INVALID_PARAMS')
     await assert.rejects(() => svc.dshFinish({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', state: 'done', verdict: 'confirmed', evidence: ['../secret'] }), (e) => e.code === 'INVALID_PARAMS')
+    await assert.rejects(() => svc.dshVerifyFinding({ target: 'alpha-20261220', findingId: 'F-9', result: 'confirm', evidence: ['/abs/path'] }), (e) => e.code === 'INVALID_PARAMS')
     assert.equal(calls.length, before)
 
     const svcOff = new ArmamentService({ dashboardUrl: url, allowControl: false })
@@ -387,15 +467,35 @@ test('per-conversation binding isolates Armament target and DSH Worker list', as
     const bindingsFile = join(dir, 'session-bindings.json')
     const svc = new ArmamentService({ dashboardUrl: url, cacheMs: 10, bindingsFile, logger: { warn() {} } })
 
-    // 首次访问自动绑定到全局 current 项目；切换只影响当前对话。
+    // 新对话默认未绑定：不继承全局 current（alpha），也不能解析任何目标。
     const first = await svc.sessionInfo('session-a')
-    assert.equal(first.target, 'alpha-20261220')
-    assert.equal(first.auto_bound, true)
+    assert.equal(first.target, '')
+    assert.equal(first.bound, false)
+    assert.equal(first.unbound, true)
+    assert.equal(first.auto_bound, false)
+    await assert.rejects(
+      () => svc.resolveTarget('', { sessionId: 'session-a' }),
+      (e) => e instanceof BridgeError && e.code === 'NO_SESSION_PROJECT' && e.status === 409,
+    )
+    await assert.rejects(
+      () => svc.snapshot('', { sessionId: 'session-a' }),
+      (e) => e.code === 'NO_SESSION_PROJECT',
+    )
+    // 首次访问未绑定不会偷偷写 binding 文件。
+    let rawBindings = ''
+    try { rawBindings = await readFile(bindingsFile, 'utf8') } catch {}
+    assert.equal(rawBindings.includes('session-a'), false)
 
+    // 显式绑定后只影响当前对话，另一个对话仍保持未绑定。
     const moved = await svc.bindSession('session-a', 'beta-20261220')
     assert.equal(moved.target, 'beta-20261220')
     assert.equal((await svc.resolveTarget('', { sessionId: 'session-a' })).name, 'beta-20261220')
-    assert.equal((await svc.resolveTarget('', { sessionId: 'session-b' })).name, 'alpha-20261220')
+    await assert.rejects(
+      () => svc.resolveTarget('', { sessionId: 'session-b' }),
+      (e) => e.code === 'NO_SESSION_PROJECT',
+    )
+    const boundB = await svc.bindSession('session-b', 'alpha-20261220')
+    assert.equal(boundB.target, 'alpha-20261220')
     assert.equal((await svc.resolveTarget('', { sessionId: 'session-b' })).name, 'alpha-20261220')
 
     // 绑定持久化：重建服务后仍然记得每个会话的项目。
@@ -416,6 +516,218 @@ test('per-conversation binding isolates Armament target and DSH Worker list', as
     server.close()
   }
 })
+
+test('createProject bootstraps an isolated project for one conversation and binds only it', async () => {
+  const { server, url, root, workspace, armDir, logFile, bindingsFile, auditFile } = await setupCreateEnv()
+  try {
+    const svc = new ArmamentService({
+      dashboardUrl: url, cacheMs: 10, bindingsFile, auditFile,
+      frameworkDir: armDir, pythonPath: process.execPath, projectTimeoutMs: 15000,
+      logger: { warn() {} },
+    })
+    const created = await svc.createProject({
+      sessionId: 'sess-new',
+      name: 'demo-app-20261220',
+      displayName: '示例应用黑盒测试',
+      scope: 'http://localhost:8080/',
+      objective: '对本地 8080 示例应用做独立黑盒测试；允许修改类操作；禁止读源码与 /vuln。',
+      lab: true,
+      allowWrite: true,
+      scheme: 'http',
+      workers: 2,
+    })
+    assert.equal(created.ok, true)
+    assert.equal(created.base_name, 'demo-app-20261220')
+    assert.equal(created.target, '示例应用黑盒测试')
+    assert.deepEqual(created.scope, ['localhost:8080'])
+    assert.equal(created.lab, true)
+    assert.equal(created.allow_write, true)
+    assert.equal(created.workers, 2)
+    assert.ok(created.path.endsWith('demo-app-20261220'))
+
+    // 只绑定当前对话：新对话已绑定，其他对话仍然未绑定。
+    const mine = await svc.sessionInfo('sess-new')
+    assert.equal(mine.bound, true)
+    assert.equal(mine.target, '示例应用黑盒测试')
+    const other = await svc.sessionInfo('sess-other')
+    assert.equal(other.bound, false)
+    assert.equal(other.target, '')
+    await assert.rejects(() => svc.resolveTarget('', { sessionId: 'sess-other' }), (e) => e.code === 'NO_SESSION_PROJECT')
+
+    // 项目目录与 target.json 已创建，并带中文 display_name。
+    const targetJson = JSON.parse(await readFile(join(created.path, 'target.json'), 'utf8'))
+    assert.equal(targetJson.display_name, '示例应用黑盒测试')
+    assert.equal(targetJson.name, 'demo-app-20261220')
+
+    // mission bootstrap 参数正确：scope/lab/allow-write/objective/workers。
+    const calls = (await readFile(logFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    const bootstrap = calls.find(argv => argv.includes('mission') && argv.includes('bootstrap'))
+    assert.ok(bootstrap)
+    assert.ok(bootstrap.includes('--lab'))
+    assert.ok(bootstrap.includes('--allow-write'))
+    assert.ok(bootstrap.includes('--brief'))
+    assert.equal(bootstrap[bootstrap.indexOf('--scheme') + 1], 'http')
+    assert.equal(bootstrap[bootstrap.indexOf('--workers') + 1], '2')
+    assert.equal(bootstrap[bootstrap.indexOf('--scope') + 1], 'localhost:8080')
+    assert.match(bootstrap[bootstrap.indexOf('--objective') + 1], /独立黑盒测试/)
+
+    // 重复创建同名项目被拒绝，不覆盖旧项目。
+    await assert.rejects(
+      () => svc.createProject({ sessionId: 'sess-new', name: 'demo-app-20261220', scope: 'localhost:8080', objective: '重复' }),
+      (e) => e.code === 'TARGET_EXISTS',
+    )
+    // 非回环地址不允许 lab 模式；非法 slug 被拒绝。
+    await assert.rejects(
+      () => svc.createProject({ sessionId: 'sess-new', name: 'bad-lab', scope: 'example.com:443', objective: 'x', lab: true }),
+      (e) => e.code === 'INVALID_PARAMS' && /lab/.test(e.message),
+    )
+    await assert.rejects(
+      () => svc.createProject({ sessionId: 'sess-new', name: '中文项目', scope: 'localhost:8080', objective: 'x' }),
+      (e) => e.code === 'INVALID_PARAMS',
+    )
+    assert.ok(root && workspace)
+  } finally {
+    server.close()
+  }
+})
+
+test('createIntent passes the Planner role gate, creates a claimable intent, and never leaks role tokens', async () => {
+  const { server, url, armDir, logFile, bindingsFile, auditFile } = await setupCreateEnv()
+  try {
+    const svc = new ArmamentService({
+      dashboardUrl: url, cacheMs: 10, bindingsFile, auditFile,
+      frameworkDir: armDir, pythonPath: process.execPath, projectTimeoutMs: 15000,
+      logger: { warn() {} },
+    })
+    await svc.createProject({ sessionId: 'sess-new', name: 'pay-lab-20261220', scope: 'localhost:8080', objective: '黑盒测试', allowWrite: true })
+
+    // 未绑定的其他对话不能创建意图。
+    await assert.rejects(
+      () => svc.createIntent({ sessionId: 'sess-other', summary: 'x', details: 'y' }),
+      (e) => e.code === 'NO_SESSION_PROJECT',
+    )
+
+    const out = await svc.createIntent({
+      sessionId: 'sess-new',
+      summary: '初始侦察：枚举本地靶场入口与页面',
+      details: '访问 http://localhost:8080/ 首页与 robots.txt，记录状态码与页面结构；只读探测。',
+      directions: '首页与 robots 枚举\n常见目录与入口探测',
+      acceptance: '产出入口清单与技术栈判断',
+      why: '新项目冷启动需要先摸清攻击面',
+      falsify: '首页与常见入口均不可访问则记为阻塞',
+      testClass: 'recon-web',
+      priority: 7,
+      budget: 150,
+    })
+    assert.equal(out.ok, true)
+    assert.equal(out.target, 'pay-lab-20261220')
+    assert.equal(out.id, 'intent-test123456')
+    assert.equal(out.state, 'open')
+    assert.equal(out.budget, 150)
+    assert.equal(out.priority, 7)
+    assert.equal(out.test_class, 'recon-web')
+
+    // 角色上岗顺序：Worker-1、Verifier 先拿到收据，最后刷新 Planner 并 dispatch。
+    const calls = (await readFile(logFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    const rotates = calls.filter(argv => argv.includes('rotate')).map(argv => argv[argv.lastIndexOf('--role') + 1])
+    assert.deepEqual(rotates.slice(-3), ['Worker-1', 'Verifier', 'Planner'])
+    const dispatch = calls.find(argv => argv.includes('dispatch'))
+    assert.ok(dispatch)
+    assert.equal(dispatch[dispatch.indexOf('--summary') + 1], '初始侦察：枚举本地靶场入口与页面')
+    assert.equal(dispatch[dispatch.indexOf('--budget') + 1], '150')
+    assert.equal(dispatch[dispatch.indexOf('--priority') + 1], '7')
+    assert.equal(dispatch[dispatch.indexOf('--test-class') + 1], 'recon-web')
+    assert.ok(dispatch.includes('--cold-start'))
+    const dirIndex = dispatch.indexOf('--directions')
+    assert.deepEqual(dispatch.slice(dirIndex + 1, dirIndex + 3), ['首页与 robots 枚举', '常见目录与入口探测'])
+
+    // 敏感 token 不出现在返回值、审计日志与错误信息里。
+    assert.equal(JSON.stringify(out).includes('FAKE_TOKEN'), false)
+    assert.equal((await readFile(auditFile, 'utf8')).includes('FAKE_TOKEN'), false)
+
+    process.env.FAKE_FAIL_INTENT = '1'
+    try {
+      await assert.rejects(
+        () => svc.createIntent({ sessionId: 'sess-new', summary: '失败重试测试', details: '触发 ROLE_NOT_READY 重试' }),
+        (e) => e.code === 'INTENT_CREATE_FAILED'
+          && !String(e.message).includes('FAKE_TOKEN')
+          && !String(e.message).includes('FAKE_TOKEN_PLACEHOLDER')
+          && /REDACTED|ROLE_NOT_READY|missing Worker/.test(String(e.message)),
+      )
+    } finally {
+      delete process.env.FAKE_FAIL_INTENT
+    }
+  } finally {
+    server.close()
+  }
+})
+
+async function setupCreateEnv() {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-arm-create-'))
+  const workspace = join(root, 'targets')
+  const armDir = join(root, 'Armament')
+  await mkdir(workspace, { recursive: true })
+  await mkdir(armDir, { recursive: true })
+  const logFile = join(root, 'calls.jsonl')
+  const bindingsFile = join(root, 'bindings.json')
+  const auditFile = join(root, 'audit.jsonl')
+  const bodyPath = join(armDir, 'body.py')
+  const fakeBody = `
+const fs = require('node:fs')
+const path = require('node:path')
+const argv = process.argv.slice(2)
+fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(argv) + '\\n')
+const target = argv[argv.indexOf('--target') + 1] || ''
+if (argv.includes('mission') && argv.includes('bootstrap')) {
+  fs.mkdirSync(target, { recursive: true })
+  fs.writeFileSync(path.join(target, 'target.json'), JSON.stringify({ name: path.basename(target), lab: argv.includes('--lab'), allow_write: argv.includes('--allow-write') }, null, 2))
+  console.log(JSON.stringify({ ok: true, schema: 'mission-bootstrap/v1' }))
+} else if (argv.includes('rotate')) {
+  const role = argv[argv.lastIndexOf('--role') + 1]
+  console.log(JSON.stringify({ ok: true, card: { must_run: [process.execPath, __filename, '--target', target, '--role', role, 'role', 'hello'] } }))
+} else if (argv.includes('hello')) {
+  const role = argv[argv.lastIndexOf('--role') + 1]
+  console.log(JSON.stringify({ ok: true, agent: role.toLowerCase(), token: 'FAKE_TOKEN_' + role + '_0123456789' }))
+} else if (argv.includes('dispatch')) {
+  if (process.env.FAKE_FAIL_INTENT === '1') {
+    console.log(JSON.stringify({ ok: false, code: 'ROLE_NOT_READY', reason: 'missing Worker' }))
+    process.exit(1)
+  }
+  console.log(JSON.stringify({ ok: true, schema: 'body-intent-dispatch/v1', node: { id: 'intent-test123456', state: 'open' } }))
+} else {
+  console.log(JSON.stringify({ ok: false, reason: 'unknown command' }))
+  process.exit(2)
+}
+`
+  await writeFile(bodyPath, fakeBody, 'utf8')
+  const { server, url } = await startServer(async (req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1')
+    const json = (status, data) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(data)) }
+    if (parsed.pathname === '/api/targets') {
+      const { readdirSync, readFileSync, existsSync } = await import('node:fs')
+      const targets = []
+      for (const entry of readdirSync(workspace, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const targetFile = join(workspace, entry.name, 'target.json')
+        if (!existsSync(targetFile)) continue
+        const raw = JSON.parse(readFileSync(targetFile, 'utf8'))
+        targets.push({
+          name: raw.display_name || raw.name || entry.name,
+          base_name: raw.name || entry.name,
+          path: join(workspace, entry.name),
+          current: targets.length === 0,
+          status: 'running',
+          lab: raw.lab ? 'lab' : '',
+        })
+      }
+      return json(200, { ok: true, targets, workspace, has_workspace: true })
+    }
+    return json(404, { ok: false })
+  })
+  // 假 body.py 由 node 执行，通过环境变量记录调用轨迹。
+  process.env.FAKE_LOG = logFile
+  return { server, url, root, workspace, armDir, logFile, bindingsFile, auditFile }
+}
 
 function makeFakeAutoSchedule() {
   const seq = { n: 0 }
@@ -608,4 +920,66 @@ test('AutoDispatchManager stops auto-dispatch when its underlying Schedule task 
   assert.equal(after.schedule_id, '')
   assert.match(after.last_error, /定时任务已被删除/)
   assert.equal(schedule.submits.length, 0)
+})
+
+test('AutoDispatchManager wakes Router immediately on worker finish, coalesces while busy, and updates task prompt', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-auto-finish-'))
+  const service = makeFakeAutoService()
+  const schedule = makeFakeAutoSchedule()
+  const originalSubmit = schedule.submit.bind(schedule)
+  let busy = true
+  schedule.submit = async (id, candidate) => {
+    if (busy) {
+      const error = new Error('Task is busy')
+      error.code = 'SOURCE_TASK_BUSY'
+      throw error
+    }
+    return originalSubmit(id, candidate)
+  }
+  const manager = new AutoDispatchManager({ service, getSchedule: () => schedule, file: join(dir, 'auto-dispatch.json'), logger: { warn() {} } })
+  const enabled = await manager.enable('sess-finish-1', { intervalSeconds: 60, maxWorkers: 3 })
+
+  // Router 当前正在忙：收尾事件先排队，不丢；随后立即 flush 投递。
+  const queued = await manager.notifyWorkerFinished({
+    sessionId: 'sess-finish-1',
+    target: 'alpha-20261220',
+    worker: { name: 'agent-4', child_id: 'child-4', intent_id: 'I24', state: 'done', verdict: 'confirmed', reason: '短信流程完成', evidence_count: 2 },
+  })
+  assert.equal(queued.ok, true)
+  assert.equal(queued.delivered, 0)
+  assert.equal(queued.queued, 1)
+  assert.equal(schedule.submits.length, 0)
+  busy = false
+  const flushed = await manager._flushFinishWake('sess-finish-1')
+  assert.equal(flushed.delivered, 1)
+  assert.equal(schedule.submits.length, 1)
+  const observation = JSON.parse(schedule.submits[0].candidate.text)
+  assert.equal(observation.event, 'worker_finished')
+  assert.equal(observation.workers.length, 1)
+  assert.equal(observation.workers[0].name, 'agent-4')
+  assert.equal(observation.workers[0].intent_id, 'I24')
+  assert.equal(observation.workers[0].verdict, 'confirmed')
+  assert.equal(observation.slots, 3)
+  assert.match(observation.instruction, /不要等待其他/)
+
+  // 多个 Worker 连续收尾：忙碌期间合并成一批，一次唤醒处理多个。
+  busy = true
+  await manager.notifyWorkerFinished({ sessionId: 'sess-finish-1', worker: { name: 'agent-5', intent_id: 'I25', state: 'done' } })
+  await manager.notifyWorkerFinished({ sessionId: 'sess-finish-1', worker: { name: 'agent-6', intent_id: 'I26', state: 'blocked' } })
+  busy = false
+  const merged = await manager._flushFinishWake('sess-finish-1')
+  assert.equal(merged.delivered, 2)
+  const batch = JSON.parse(schedule.submits[1].candidate.text)
+  assert.deepEqual(batch.workers.map(w => w.name), ['agent-5', 'agent-6'])
+
+  // 新提示词覆盖 worker_finished 事件，并要求不等待其他 Worker。
+  const task = schedule.tasks.get(enabled.schedule_id)
+  assert.match(task.prompt, /worker_finished/)
+  assert.match(task.prompt, /不要等待其他正在运行的 Worker/)
+  assert.match(task.prompt, /继续创建\/派发下一批意图/)
+
+  // 目标切换同步（此前遗留的坏引用一并修复）。
+  const synced = await manager.syncTarget('sess-finish-1', 'beta-20261220')
+  assert.equal(synced.target, 'beta-20261220')
+  assert.match(schedule.tasks.get(enabled.schedule_id).title, /beta-20261220/)
 })

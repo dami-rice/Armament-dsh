@@ -56,15 +56,15 @@ export function isClaimableIntent(intent) {
 
 export function buildAutoDispatchPrompt() {
   return [
-    '【Armament 自动派单】你是当前对话的 Armament Router（总控），请处理本次自动派单唤醒。',
-    '1. 如果消息带有 source_input_json，把它当作宿主观测到的队列数据；如果没有观测数据，先调用 armament_status 查看当前对话绑定的项目。',
-    '2. 只处理状态为“待领取”（status=proposed）且负责人为空的意图。先确认态势，再对可领取意图调用 armament_worker_run：',
-    '   - 单次最多派发 source_input_json.slots 个（没有观测数据时最多 2 个）；',
-    '   - 必须传 intent_id 与 target；任务提示中写明目标、意图、授权边界、证据要求和回写要求；',
-    '   - 不要派发已在运行的意图，不要重复派发同一个 intent_id。',
-    '3. 没有可派发意图或并发已满时，只回复一句简短中文说明，不要派发 Worker。',
-    '4. 自动派单由宿主插件和 armament_autodispatch 工具管理；处理本消息时不要创建、修改或删除定时任务。',
-    '5. 完成后用中文简短汇报：派发了哪些 intent_id、Worker 名称/childId、剩余待领取数量。',
+    '【Armament 自动派单/收尾唤醒】你是当前对话的 Armament Router（总控），请处理本次宿主唤醒。',
+    '1. 先看消息里的 source_input_json / 观测 JSON，判断事件类型：',
+    '   - event="worker_finished"：有 Worker 已收尾。立刻复核它的发现与证据并入账（需要时调用 armament_finding_record / armament_finding_verify），检查意图状态；不要等待其他正在运行的 Worker。',
+    '   - event="pending_intents" 或没有 event 字段的待领取队列观测：只处理状态为“待领取”（status=proposed）且负责人为空的意图。',
+    '2. 每次唤醒都要检查是否还有空闲 Worker 槽位（max_workers - 运行中数量）；只要有槽位且还有未测面，就继续创建/派发下一批意图，不要因为仍有 Worker 在运行就停下来等它。',
+    '3. 派发 Worker 时调用 armament_worker_run，必须传 intent_id 与 target；提示词写明目标、意图、授权边界、证据要求和回写要求；不要重复派发已在运行或已收尾的意图。',
+    '4. 没有可处理事项或并发已满时，只回复一句简短中文说明，不要派发 Worker。',
+    '5. 自动派单由宿主插件和 armament_autodispatch 工具管理；处理本消息时不要创建、修改或删除定时任务。',
+    '6. 完成后用中文简短汇报：处理了哪个 Worker 的收尾或派发了哪些 intent_id、Worker 名称/childId、剩余槽位。',
   ].join('\n')
 }
 
@@ -114,6 +114,9 @@ export class AutoDispatchManager {
     this._started = false
     this._ticking = false
     this._kickTimer = null
+    this._pendingFinish = new Map()
+    this._finishRetryTimer = null
+    this._promptSynced = new Set()
   }
 
   _schedule() {
@@ -269,27 +272,33 @@ export class AutoDispatchManager {
    * 只更新本地记录并尽量同步 Schedule 任务的标题/提示词；失败时保留 enabled 并记录 last_error。
    */
   async syncTarget(sessionId, targetName) {
-    const sid = normalizeSessionId(sessionId)
-    if (!sid || !targetName) return null
+    const sid = text(sessionId, 200).trim()
+    const nextTarget = text(targetName, 160).trim()
+    if (!sid || !nextTarget) return null
     await this._load()
-    const record = this._records.sessions[sid]
-    if (!record || !record.enabled || record.target === targetName) return null
-    record.target = String(targetName)
+    const record = this._sessions.get(sid)
+    if (!record || !record.enabled || record.target === nextTarget) return null
+    record.target = nextTarget
     const schedule = this._schedule()
     if (schedule && record.schedule_id) {
       try {
         const task = await this._ensureTask(record, schedule)
-        record.schedule_id = task.id
+        record.schedule_id = text(task.id, 160) || record.schedule_id
         record.last_error = ''
-      } catch (err) {
-        record.last_error = `同步自动派单目标失败：${errorText(err)}`
+      } catch (error) {
+        record.last_error = `同步自动派单目标失败：${text(error?.message ?? error, 500)}`
       }
     }
     record.updated_at = nowIso()
+    this._sessions.set(sid, record)
     await this._save()
-    await this._auditSafe({
-      kind: 'auto_dispatch', action: 'sync_target', session_id: sid,
-      target: record.target, schedule_id: record.schedule_id, ok: !record.last_error, error: record.last_error || undefined,
+    await this._audit({
+      ok: !record.last_error,
+      action: 'sync_target',
+      session_id: sid,
+      target: record.target,
+      schedule_id: record.schedule_id,
+      ...(record.last_error ? { error: record.last_error } : {}),
     })
     return record
   }
@@ -318,9 +327,151 @@ export class AutoDispatchManager {
     record.updated_at = nowIso()
     record.last_error = taskError
     this._sessions.set(sid, record)
+    this._pendingFinish.delete(sid)
+    this._promptSynced.delete(sid)
     await this._save()
     await this._audit({ ok: !taskError, action: 'disable', session_id: sid, target: record.target, error: taskError })
     return this.status(sid, { withState: true })
+  }
+
+  /**
+   * A Worker called armament_finish. Wake its Router conversation immediately
+   * (do not wait for the whole subagent turn or for other Workers to settle).
+   * If the conversation is mid-turn, coalesce and retry until the turn is free.
+   */
+  async notifyWorkerFinished({ sessionId, target, worker } = {}) {
+    const sid = text(sessionId, 200).trim()
+    if (!sid) return { ok: false, skipped: 'NO_SESSION' }
+    await this._load()
+    const record = this._sessions.get(sid)
+    const schedule = this._schedule()
+    if (!record || !record.enabled || !record.schedule_id || !schedule) {
+      return { ok: false, skipped: 'auto_dispatch_disabled' }
+    }
+    if (target) record.target = text(target, 160).trim() || record.target
+    if (!this._promptSynced.has(sid)) {
+      try {
+        const task = await this._ensureTask(record, schedule)
+        if (task?.id && task.id !== record.schedule_id) {
+          record.schedule_id = text(task.id, 160)
+          this._sessions.set(sid, record)
+          await this._save()
+        }
+        this._promptSynced.add(sid)
+      } catch (error) {
+        this.logger?.warn?.(`dsh-armament: 同步收尾唤醒提示词失败：${text(error?.message ?? error, 300)}`)
+      }
+    }
+    const item = {
+      name: text(worker?.name, 80),
+      child_id: text(worker?.child_id, 120),
+      intent_id: text(worker?.intent_id, 120),
+      state: text(worker?.state, 20),
+      verdict: text(worker?.verdict, 40),
+      reason: text(worker?.reason, MAX_SUMMARY),
+      summary: text(worker?.summary, MAX_SUMMARY),
+      summary_source: text(worker?.summary_source, 20),
+      coverage_refs: (Array.isArray(worker?.coverage_refs) ? worker.coverage_refs : [])
+        .map(v => text(v, 300)).filter(Boolean).slice(0, 50),
+      coverage_unavailable: text(worker?.coverage_unavailable, 300),
+      remaining: text(worker?.remaining, 800),
+      evidence_refs: (Array.isArray(worker?.evidence_refs) ? worker.evidence_refs : [])
+        .map(v => text(v, 300)).filter(Boolean).slice(0, 20),
+      evidence_count: clampInt(worker?.evidence_count ?? 0, 0, 100000, 0),
+    }
+    const queue = this._pendingFinish.get(sid) || []
+    queue.push(item)
+    this._pendingFinish.set(sid, queue.slice(-20))
+    try {
+      return await this._flushFinishWake(sid)
+    } catch (error) {
+      this._scheduleFinishRetry()
+      return { ok: false, queued: this._pendingFinish.get(sid)?.length || 0, error: text(error?.message ?? error, 300) }
+    }
+  }
+
+  async _flushFinishWake(sid) {
+    const items = this._pendingFinish.get(sid) || []
+    if (!items.length) return { ok: true, delivered: 0, queued: 0 }
+    const record = this._sessions.get(sid)
+    const schedule = this._schedule()
+    if (!record || !record.enabled || !record.schedule_id || !schedule) {
+      this._pendingFinish.delete(sid)
+      return { ok: false, skipped: 'auto_dispatch_disabled', delivered: 0, queued: 0 }
+    }
+    const batch = items.splice(0, items.length)
+    let runningCount = 0
+    try {
+      runningCount = this.service.listDshWorkers(record.target, sid).filter(w => w.status === 'running').length
+    } catch { runningCount = 0 }
+    const observation = {
+      event: 'worker_finished',
+      target: record.target,
+      checked_at: nowIso(),
+      workers: batch.slice(0, 20),
+      running_count: runningCount,
+      slots: Math.max(0, record.max_workers - runningCount),
+      instruction: '有 Worker 已收尾：立即复核其发现/证据并入账，同时检查空闲槽位并继续创建/派发下一批意图；不要等待其他仍在运行的 Worker，也不要把整个项目停下来等它们。',
+    }
+    try {
+      await schedule.submit(record.schedule_id, { text: JSON.stringify(observation) })
+    } catch (error) {
+      const detail = `${error?.code || ''} ${error?.message || String(error)}`
+      if (/SOURCE_TASK_BUSY|cannot accept another delivery/i.test(detail)) {
+        this._pendingFinish.set(sid, [...batch, ...(this._pendingFinish.get(sid) || [])].slice(-20))
+        this._scheduleFinishRetry()
+        return { ok: true, delivered: 0, queued: this._pendingFinish.get(sid)?.length || 0, busy: true }
+      }
+      if (/SOURCE_TASK_UNAVAILABLE|does not exist/i.test(detail)) {
+        record.enabled = false
+        record.schedule_id = ''
+        record.last_error = '定时任务不存在，自动派单已停用'
+        record.updated_at = nowIso()
+        this._sessions.set(sid, record)
+        this._pendingFinish.delete(sid)
+        await this._save()
+        return { ok: false, delivered: 0, queued: 0, error: record.last_error }
+      }
+      if (/SOURCE_TASK_INACTIVE|not active/i.test(detail)) {
+        record.last_error = '定时任务已暂停或结束，未投递收尾唤醒'
+        record.updated_at = nowIso()
+        this._sessions.set(sid, record)
+        this._pendingFinish.delete(sid)
+        await this._save()
+        return { ok: false, delivered: 0, queued: 0, error: record.last_error }
+      }
+      this._pendingFinish.set(sid, [...batch, ...(this._pendingFinish.get(sid) || [])].slice(-20))
+      throw error
+    }
+    await this._audit({
+      ok: true,
+      action: 'wake_worker_finished',
+      session_id: sid,
+      target: record.target,
+      schedule_id: record.schedule_id,
+      workers: batch.map(w => ({ name: w.name, intent_id: w.intent_id, state: w.state, verdict: w.verdict })),
+    })
+    return { ok: true, delivered: batch.length, queued: this._pendingFinish.get(sid)?.length || 0 }
+  }
+
+  _scheduleFinishRetry() {
+    if (this._finishRetryTimer) return
+    this._finishRetryTimer = setTimeout(() => {
+      this._finishRetryTimer = null
+      void this._flushAllFinishWakes()
+    }, 4000)
+    this._finishRetryTimer.unref?.()
+  }
+
+  async _flushAllFinishWakes() {
+    for (const sid of [...this._pendingFinish.keys()]) {
+      try {
+        const out = await this._flushFinishWake(sid)
+        if (out?.busy) return
+      } catch (error) {
+        this.logger?.warn?.(`dsh-armament: 收尾唤醒重试失败（${sid}）：${text(error?.message ?? error, 300)}`)
+      }
+    }
   }
 
   async status(sessionId, { withState = false } = {}) {
@@ -402,8 +553,10 @@ export class AutoDispatchManager {
     this._started = false
     if (this._timer) clearInterval(this._timer)
     if (this._kickTimer) clearTimeout(this._kickTimer)
+    if (this._finishRetryTimer) clearTimeout(this._finishRetryTimer)
     this._timer = null
     this._kickTimer = null
+    this._finishRetryTimer = null
   }
 
   /** Inspect all enabled conversations once; submit a wake-up only when actionable. */
@@ -427,6 +580,7 @@ export class AutoDispatchManager {
           this.logger?.warn?.(`dsh-armament: 自动派单检查失败（${record.session_id}）：${message}`)
         }
       }
+      if (this._pendingFinish.size) await this._flushAllFinishWakes()
     } finally {
       this._ticking = false
     }

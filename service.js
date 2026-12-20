@@ -6,12 +6,16 @@
  * browser or model pass through a field whitelist so evidence paths, tokens and
  * runtime configuration cannot leak.
  */
+import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 
-export const PLUGIN_VERSION = '0.3.0'
+const execFileAsync = promisify(execFile)
+
+export const PLUGIN_VERSION = '0.4.4'
 export const NORMALIZED_SCHEMA = 'dsh-armament/v1'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
@@ -92,6 +96,124 @@ export function normalizeBaseUrl(raw) {
   url.search = ''
   url.hash = ''
   return url.toString().replace(/\/$/, '')
+}
+
+/** Normalize a project slug: lowercase ASCII letters, digits, dot, underscore, hyphen. */
+export function normalizeProjectSlug(raw) {
+  const slug = String(raw ?? '').trim().toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[-._]+|[-._]+$/g, '')
+    .slice(0, 60)
+  if (!/^[a-z0-9][a-z0-9._-]{1,59}$/.test(slug)) {
+    throw new BridgeError('INVALID_PARAMS', '项目名 name 需为 2-60 位小写英文/数字/连字符/下划线（如 demo-app-20261220），中文标题可放到 display_name', 400)
+  }
+  return slug
+}
+
+function parseScopeEntry(raw, defaultScheme) {
+  let s = String(raw ?? '').trim()
+  if (!s) return null
+  let scheme = defaultScheme
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
+    let url
+    try {
+      url = new URL(s)
+    } catch {
+      throw new BridgeError('INVALID_PARAMS', `无法解析 scope 目标：${s}`, 400)
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new BridgeError('INVALID_PARAMS', `scope 只支持 http/https：${s}`, 400)
+    }
+    scheme = url.protocol.slice(0, -1)
+    const host = url.hostname
+    const port = url.port || (scheme === 'https' ? '443' : '80')
+    const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+    return { host: `${bracketed}:${port}`, scheme, loopback: LOOPBACK_HOSTS.has(host.toLowerCase()) }
+  }
+  s = s.replace(/[/?#].*$/, '')
+  const m = s.match(/^(\[[^\]]+\]|[^:/\s]+)(?::(\d{1,5}))?$/)
+  if (!m) throw new BridgeError('INVALID_PARAMS', `scope 目标格式应为 host:port 或 URL：${raw}`, 400)
+  const host = m[1]
+  const port = m[2] || (scheme === 'https' ? '443' : '80')
+  const portNum = Number(port)
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new BridgeError('INVALID_PARAMS', `scope 端口不合法：${raw}`, 400)
+  }
+  return { host: `${host}:${portNum}`, scheme, loopback: LOOPBACK_HOSTS.has(host.toLowerCase()) }
+}
+
+/** Parse one or more scope targets (URLs or host:port) into exact Armament host:port entries. */
+export function parseProjectScope(rawScope, rawScheme = '') {
+  const schemeInput = String(rawScheme ?? '').trim().toLowerCase()
+  if (schemeInput && schemeInput !== 'http' && schemeInput !== 'https') {
+    throw new BridgeError('INVALID_PARAMS', 'scheme 只允许 http 或 https', 400)
+  }
+  const defaultScheme = schemeInput || 'http'
+  const parts = Array.isArray(rawScope) ? rawScope : String(rawScope ?? '').split(/[\n,，;；]+/)
+  const hosts = []
+  let scheme = defaultScheme
+  let allLoopback = true
+  for (const part of parts) {
+    const parsed = parseScopeEntry(part, defaultScheme)
+    if (!parsed) continue
+    scheme = parsed.scheme
+    if (!hosts.includes(parsed.host)) hosts.push(parsed.host)
+    if (!parsed.loopback) allLoopback = false
+  }
+  if (!hosts.length) throw new BridgeError('INVALID_PARAMS', '缺少 scope：请提供至少一个 host:port 或 URL', 400)
+  if (hosts.length > 20) throw new BridgeError('INVALID_PARAMS', 'scope 目标过多（最多 20 个）', 400)
+  return { hosts, scheme, all_loopback: allLoopback }
+}
+
+function parseJsonLoose(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return null
+  try { return JSON.parse(s) } catch {}
+  const start = s.indexOf('{')
+  const end = s.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try { return JSON.parse(s.slice(start, end + 1)) } catch {}
+  }
+  return null
+}
+
+function redactSecret(message, secret) {
+  const s = String(message ?? '')
+  if (!secret) return s
+  return s.split(String(secret)).join('[REDACTED]')
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(min, Math.min(max, Math.floor(n)))
+}
+
+/**
+ * DSH 子代理在派发瞬间固定继承父会话的沙箱/权限预设，之后无法在子代理内提升。
+ * Windows workspace-write 的 ACL 授权在部分工作区会失败，导致 Worker 的命令与
+ * POST 全部不可用；因此派发前先确认父会话已是 danger-full-access。
+ */
+export function workerPermissionCheck(permissionPresets, sandboxPolicy, parent) {
+  const session = parent?.session
+  const missing = { checked: false, ok: true, status: 'unverified_host_service_missing',
+    preset: '', sandbox: '', label: '' }
+  if (!session) return missing
+  let preset = ''
+  let sandbox = ''
+  try {
+    if (typeof permissionPresets?.current === 'function') preset = String(permissionPresets.current(session) ?? '')
+  } catch {}
+  try {
+    if (typeof sandboxPolicy?.overrideOf === 'function') sandbox = String(sandboxPolicy.overrideOf(session) ?? '')
+  } catch {}
+  if (!preset && !sandbox) return missing
+  const ok = preset === 'danger-full-access' || sandbox === 'danger-full-access'
+  const label = ok
+    ? '完全权限'
+    : (preset === 'workspace-write' || sandbox === 'workspace-write' ? '工作区内修改' : (preset || sandbox || '受限模式'))
+  return { checked: true, ok, status: ok ? 'verified_full' : 'denied',
+    preset, sandbox, label }
 }
 
 function normalizeActions(actions) {
@@ -519,7 +641,14 @@ export class ArmamentService {
     this.allowControl = options.allowControl !== false
     this.auditFile = options.auditFile || join(homedir(), '.dsh', 'armament', 'audit.jsonl')
     this.bindingsFile = options.bindingsFile || join(homedir(), '.dsh', 'armament', 'session-bindings.json')
+    this.frameworkDir = text(options.frameworkDir || process.env.ARMAMENT_FRAMEWORK_DIR || '', 500).trim()
+    this.pythonPath = text(options.pythonPath || process.env.ARMAMENT_PYTHON || '', 500).trim()
+    this.projectTimeoutMs = num(options.projectTimeoutMs, 45000)
+    this.autoDispatch = null
     this.logger = options.logger
+    this._preparedRoleTargets = new Set()
+    this._verifierSessions = new Map()
+    this._toolingCache = null
     this._targetsCache = { at: 0, value: undefined }
     this._snapshotCache = new Map()
     this._actionRefs = new Map()
@@ -565,20 +694,29 @@ export class ArmamentService {
     return this._sessionBindings.get(sid) || ''
   }
 
-  /** Return (and auto-bind on first use) the project for one conversation. */
+  /**
+   * Return the project bound to one conversation. A new conversation starts
+   * UNBOUND: it is never silently attached to the global/old project. The
+   * Router creates a fresh project with armament_project_create, or the user
+   * picks an existing project in the UI.
+   */
   async sessionInfo(sessionId) {
     const sid = text(sessionId, 200).trim()
     if (!sid) throw new BridgeError('NO_SESSION', '缺少会话 id', 400)
     await this._loadBindings()
-    const before = this._sessionBindings.get(sid) || ''
-    const target = await this.resolveTarget('', { sessionId: sid })
-    return {
-      session_id: sid,
-      target: target.name,
-      target_info: pickTarget(target),
-      bound: Boolean(before),
-      auto_bound: !before,
+    const bound = this._sessionBindings.get(sid) || ''
+    if (!bound) {
+      return { session_id: sid, target: '', target_info: null, bound: false, unbound: true, auto_bound: false }
     }
+    const list = await this.targets()
+    const target = list.targets.find(t => t.name === bound || t.base_name === bound)
+    if (!target) {
+      return {
+        session_id: sid, target: '', target_info: null, bound: false, unbound: true, auto_bound: false,
+        stale_binding: bound,
+      }
+    }
+    return { session_id: sid, target: target.name, target_info: pickTarget(target), bound: true, unbound: false, auto_bound: false }
   }
 
   /** Switch one conversation's project without affecting other conversations. */
@@ -593,7 +731,7 @@ export class ArmamentService {
   }
 
   /** Track one DSH Worker subagent spawned by armament_worker_run while it is alive. */
-  registerDshWorker({ childId, name, label, target, intentId, sessionId } = {}) {
+  registerDshWorker({ childId, name, label, target, targetPath, intentId, agent, sessionId } = {}) {
     const id = text(childId, 120).trim()
     if (!id) return null
     const now = Date.now()
@@ -610,7 +748,9 @@ export class ArmamentService {
       name: text(name, 80),
       label: text(label, 300),
       target: text(target, 160),
+      targetPath: text(targetPath, 500),
       intentId: text(intentId, 120),
+      agent: text(agent, 130),
       conversationId: text(sessionId, 200).trim(),
       status: 'running',
       startedAt: now,
@@ -621,13 +761,97 @@ export class ArmamentService {
     return this._publicDshWorker(run)
   }
 
-  settleDshWorker(childId, { status = 'done', stopReason = '' } = {}) {
+  settleDshWorker(childId, { status = 'done', stopReason = '', release = true } = {}) {
     const run = this._dshWorkers.get(text(childId, 120).trim())
     if (!run) return
     if (run.status !== 'running') return
     run.status = status === 'failed' ? 'failed' : 'done'
     run.stopReason = text(stopReason, 60)
     run.settledAt = Date.now()
+    // A1：Worker 结束/异常死亡后若意图仍停在 running，自动放回 open，避免 ttl=0 + owner 锁死。
+    if (release !== false && run.intentId) {
+      const why = run.status === 'failed'
+        ? `DSH Worker 异常结束（${run.stopReason || 'error'}），自动释放 running 意图`
+        : `DSH Worker 已结束但未 finish（${run.stopReason || 'done'}），自动释放 running 意图`
+      void this._releaseDshRunIntent(run, why)
+    }
+  }
+
+  async _releaseDshRunIntent(run, reason = '') {
+    const iid = text(run?.intentId ?? '', 120).trim()
+    if (!iid) return
+    let targetPath = text(run?.targetPath ?? '', 500).trim()
+    if (!targetPath && !text(run?.target ?? '', 160).trim()) return
+    try {
+      if (!targetPath) {
+        const resolved = await this.resolveTarget(run.target, { sessionId: run.conversationId })
+        targetPath = resolved.path
+      }
+      await this._dshWrite(targetPath, '/api/dsh/release', {
+        target: targetPath,
+        intent_id: iid,
+        agent: text(run?.agent ?? '', 130).trim(),
+        reason: text(reason, 500),
+      }, { target: run?.target || '', action: 'dsh_release', intent_id: iid, agent: text(run?.agent ?? '', 130).trim() })
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 自动释放意图 ${iid} 失败：${text(error?.message ?? error, 300)}`)
+    }
+  }
+
+  /** Worker 启动自检上报（pwsh + 临时文件由 Worker 自身执行；失败则结算槽位并通知 Router）。 */
+  async dshPreflight({ target, agent, ok = true, detail = '', intentId = '', sessionId } = {}) {
+    const worker = this.cleanDshAgent(agent)
+    const run = this._findDshWorkerRun({ sessionId, agent: worker })
+    const iid = text(intentId ?? run?.intentId ?? '', 120).trim()
+    const why = text(detail ?? '', 500)
+    await this._audit({
+      kind: 'worker_preflight', ok: Boolean(ok), actor: 'armament-worker',
+      target: run?.target || text(target ?? '', 160),
+      agent: worker, intent_id: iid,
+      status: ok ? 'verified_full' : 'failed_preflight', detail: why,
+    })
+    if (!ok) {
+      if (run) {
+        if (!run.agent) run.agent = worker
+        if (iid) run.intentId = iid
+        this.settleDshWorker(run.childId, { status: 'failed', stopReason: 'failed_preflight' })
+        if (run.conversationId && typeof this.autoDispatch?.notifyWorkerFinished === 'function') {
+          try {
+            await this.autoDispatch.notifyWorkerFinished({
+              sessionId: run.conversationId,
+              target: run.target,
+              worker: {
+                name: run.name || run.childId,
+                child_id: run.childId,
+                intent_id: iid,
+                state: 'failed_preflight',
+                verdict: '',
+                reason: why || 'Worker 启动自检失败（pwsh/临时文件不可用）',
+                summary: '',
+                evidence_count: 0,
+              },
+            })
+          } catch (error) {
+            this.logger?.warn?.(`dsh-armament: 上报 failed_preflight 失败：${text(error?.message ?? error, 300)}`)
+          }
+        }
+      }
+      return { ok: false, status: 'failed_preflight', intent_id: iid, detail: why }
+    }
+    return { ok: true, status: 'verified_full', intent_id: iid }
+  }
+
+  _findDshWorkerRun({ sessionId, agent } = {}) {
+    const sid = text(sessionId, 120).trim()
+    const key = text(agent, 120).trim()
+    if (sid && this._dshWorkers.has(sid)) return this._dshWorkers.get(sid)
+    for (const run of this._dshWorkers.values()) {
+      if (sid && run.childId === sid) return run
+      const shortId = run.childId ? run.childId.slice(0, 8) : ''
+      if (key && shortId && key.includes(shortId)) return run
+      if (key && run.name && key.includes(run.name)) return run
+    }
+    return null
   }
 
   _publicDshWorker(run) {
@@ -757,6 +981,297 @@ export class ArmamentService {
     return result
   }
 
+  /** Locate body.py and a working Python interpreter for project/intent provisioning. */
+  async _resolveTooling(workspace) {
+    const key = `${this.frameworkDir}|${this.pythonPath}|${workspace || ''}`
+    if (this._toolingCache && this._toolingCache.key === key) return this._toolingCache
+    const bodyCandidates = []
+    if (this.frameworkDir) {
+      bodyCandidates.push(this.frameworkDir.toLowerCase().endsWith('body.py') ? this.frameworkDir : join(this.frameworkDir, 'body.py'))
+    }
+    if (workspace) {
+      bodyCandidates.push(resolve(workspace, '..', 'Armament', 'body.py'))
+      bodyCandidates.push(resolve(workspace, '..', 'armament', 'body.py'))
+      bodyCandidates.push(join(workspace, 'body.py'))
+    }
+    let bodyPath = ''
+    for (const cand of [...new Set(bodyCandidates)]) {
+      try {
+        await access(cand)
+        bodyPath = cand
+        break
+      } catch {}
+    }
+    if (!bodyPath) {
+      throw new BridgeError('PROJECT_TOOLS_MISSING', '找不到 Armament 框架 body.py；请在插件配置 frameworkDir 或环境变量 ARMAMENT_FRAMEWORK_DIR 指定框架目录', 500)
+    }
+    const pythonCandidates = [...new Set([this.pythonPath, process.env.ARMAMENT_PYTHON || '', 'python', 'python3'].filter(Boolean))]
+    let python = ''
+    for (const cand of pythonCandidates) {
+      try {
+        if (cand.includes('/') || cand.includes('\\')) await access(cand)
+        await execFileAsync(cand, ['--version'], { timeout: 5000, windowsHide: true })
+        python = cand
+        break
+      } catch {}
+    }
+    if (!python) {
+      throw new BridgeError('PROJECT_TOOLS_MISSING', '找不到可用的 Python 解释器；请在插件配置 pythonPath 或环境变量 ARMAMENT_PYTHON 指定', 500)
+    }
+    this._toolingCache = { key, bodyPath, python }
+    return this._toolingCache
+  }
+
+  /** Run an external Armament helper without ever echoing its argv (may contain tokens). */
+  async _runTool(exe, args, timeoutMs, options = {}) {
+    try {
+      const { stdout, stderr } = await execFileAsync(exe, args, {
+        timeout: timeoutMs || this.projectTimeoutMs,
+        windowsHide: true,
+        maxBuffer: 8 * 1024 * 1024,
+        encoding: 'utf8',
+        cwd: options.cwd,
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', ...(options.env || {}) },
+      })
+      return { stdout: String(stdout || ''), stderr: String(stderr || '') }
+    } catch (error) {
+      const stdout = String(error?.stdout || '')
+      const stderr = String(error?.stderr || '')
+      const detail = (stderr || stdout || error?.message || String(error)).trim().slice(-1500)
+      const err = new BridgeError(options.code || 'TOOL_EXEC_FAILED', options.label ? `${options.label}：${detail}` : detail, 500)
+      err.stdout = stdout
+      err.stderr = stderr
+      throw err
+    }
+  }
+
+  async _rotateAndHello(bodyPath, python, projectPath, role) {
+    const timeout = this.projectTimeoutMs
+    const rotated = await this._runTool(python, [
+      bodyPath, '--target', projectPath, '--role', 'Leader', 'role', 'rotate', '--role', role,
+    ], timeout, { cwd: projectPath, code: 'ROLE_SETUP_FAILED', label: `获取 ${role} 角色卡失败` })
+    const cardResult = parseJsonLoose(rotated.stdout)
+    const mustRun = arr(cardResult?.card?.must_run).map(String).filter(Boolean)
+    if (!cardResult?.ok || mustRun.length < 2) {
+      const reason = cardResult?.reason || cardResult?.message || cardResult?.error || '角色卡返回为空'
+      throw new BridgeError('ROLE_SETUP_FAILED', `获取 ${role} 角色卡失败：${reason}`, 500)
+    }
+    const hello = await this._runTool(mustRun[0], mustRun.slice(1), timeout, {
+      cwd: projectPath, code: 'ROLE_SETUP_FAILED', label: `${role} 上岗失败`,
+    })
+    const helloResult = parseJsonLoose(hello.stdout)
+    const token = String(helloResult?.token || '').trim()
+    if (!helloResult?.ok || !token) {
+      const reason = helloResult?.reason || helloResult?.message || helloResult?.error || '未返回 token'
+      throw new BridgeError('ROLE_SETUP_FAILED', `${role} 上岗失败：${reason}`, 500)
+    }
+    return {
+      token,
+      agent: String(cardResult?.card?.agent_slot || helloResult?.agent || '').trim(),
+      hello: helloResult,
+    }
+  }
+
+  async _prepareAuxRoles(bodyPath, python, projectPath) {
+    if (this._preparedRoleTargets.has(projectPath)) return
+    await this._rotateAndHello(bodyPath, python, projectPath, 'Worker-1')
+    await this._rotateAndHello(bodyPath, python, projectPath, 'Verifier')
+    this._preparedRoleTargets.add(projectPath)
+  }
+
+  /**
+   * Create a brand-new Armament target for this conversation via the official
+   * `mission bootstrap` CLI, then bind ONLY this DSH session to it.
+   */
+  async createProject(input = {}) {
+    this.ensureWritable()
+    const sid = text(input.sessionId, 200).trim()
+    if (!sid) throw new BridgeError('NO_SESSION', '缺少会话 id', 400)
+    const name = normalizeProjectSlug(input.name)
+    const scopeInfo = parseProjectScope(input.scope, input.scheme)
+    const objective = text(input.objective, 4000).trim()
+    if (!objective) throw new BridgeError('INVALID_PARAMS', '缺少 objective：请填写本次测试的目标、规则与授权边界', 400)
+    const displayName = text(input.displayName ?? '', 80).replace(/[\r\n\t]+/g, ' ').trim()
+    const allowWrite = bool(input.allowWrite)
+    const lab = input.lab === undefined || input.lab === null || input.lab === '' ? scopeInfo.all_loopback : bool(input.lab)
+    if (lab && !scopeInfo.all_loopback) {
+      throw new BridgeError('INVALID_PARAMS', 'scope 包含非回环地址，不能使用 lab 模式', 400)
+    }
+    const workers = clampInt(input.workers, 1, 5, 2)
+    const list = await this.targets({ fresh: true })
+    const workspace = text(list.workspace || '', 500).trim()
+    if (!workspace) throw new BridgeError('NO_WORKSPACE', 'Armament 仪表盘没有配置工作区，无法创建项目', 500)
+    const workspaceResolved = resolve(workspace)
+    const projectPath = resolve(workspaceResolved, name)
+    if (dirname(projectPath) !== workspaceResolved) {
+      throw new BridgeError('INVALID_PARAMS', '项目路径越界', 400)
+    }
+    const existing = list.targets.find(t => t.base_name === name || t.name === name || t.path === projectPath)
+    if (existing) {
+      throw new BridgeError('TARGET_EXISTS', `项目「${existing.name}」已存在；如需复用请直接绑定，不要重复创建`, 409, { name: existing.name })
+    }
+    try {
+      await access(projectPath)
+      throw new BridgeError('TARGET_EXISTS', `目录已存在：${projectPath}`, 409)
+    } catch (error) {
+      if (error instanceof BridgeError) throw error
+    }
+    const { bodyPath, python } = await this._resolveTooling(workspace)
+    await mkdir(workspaceResolved, { recursive: true })
+    try {
+      await mkdir(projectPath)
+    } catch (error) {
+      if (error?.code === 'EEXIST') throw new BridgeError('TARGET_EXISTS', `项目目录已存在：${name}`, 409)
+      throw new BridgeError('PROJECT_CREATE_FAILED', `创建项目目录失败：${error?.message || error}`, 500)
+    }
+    const args = [bodyPath, '--target', projectPath, 'mission', 'bootstrap']
+    for (const host of scopeInfo.hosts) args.push('--scope', host)
+    args.push('--scheme', scopeInfo.scheme, '--objective', objective, '--workers', String(workers), '--brief')
+    if (lab) args.push('--lab')
+    if (allowWrite) args.push('--allow-write')
+    try {
+      const run = await this._runTool(python, args, this.projectTimeoutMs, {
+        cwd: projectPath, code: 'PROJECT_CREATE_FAILED', label: 'Armament 项目初始化失败',
+      })
+      const parsed = parseJsonLoose(run.stdout)
+      if (!parsed?.ok) {
+        const reason = parsed?.reason || parsed?.message || parsed?.error || 'mission bootstrap 未返回 ok'
+        throw new Error(reason)
+      }
+    } catch (error) {
+      await rm(projectPath, { recursive: true, force: true }).catch(() => {})
+      if (error instanceof BridgeError && error.code === 'PROJECT_CREATE_FAILED') {
+        throw new BridgeError('PROJECT_CREATE_FAILED', error.message, 500)
+      }
+      throw new BridgeError('PROJECT_CREATE_FAILED', `创建 Armament 项目失败：${error?.message || error}`, 500)
+    }
+    if (displayName) {
+      try {
+        const targetFile = join(projectPath, 'target.json')
+        const raw = obj(JSON.parse(await readFile(targetFile, 'utf8')))
+        raw.display_name = displayName
+        await writeFile(targetFile, JSON.stringify(raw, null, 2) + '\n', 'utf8')
+      } catch {}
+    }
+    this._targetsCache = { at: 0, value: undefined }
+    const refreshed = await this.targets({ fresh: true })
+    const normPath = (p) => String(p || '').replace(/\\/g, '/').toLowerCase()
+    const target = refreshed.targets.find(t => normPath(t.path) === normPath(projectPath) || t.base_name === name)
+    if (!target) {
+      throw new BridgeError('PROJECT_CREATE_FAILED', `项目已初始化但未出现在 Armament 项目列表中：${projectPath}`, 500)
+    }
+    await this.bindSession(sid, target.name)
+    await this.autoDispatch?.syncTarget?.(sid, target.name).catch(() => {})
+    await this._audit({
+      kind: 'project_create', ok: true, actor: 'armament-router', target: target.name,
+      session_id: sid, scope: scopeInfo.hosts, lab, allow_write: allowWrite, workers,
+    })
+    return {
+      ok: true,
+      session_id: sid,
+      target: target.name,
+      base_name: target.base_name,
+      path: target.path,
+      project: pickTarget(target),
+      scope: scopeInfo.hosts,
+      scheme: scopeInfo.scheme,
+      lab,
+      allow_write: allowWrite,
+      workers,
+      objective,
+    }
+  }
+
+  /**
+   * Create an Armament intent (claimable task) through the framework's own
+   * Planner role gate. The short-lived role token is used internally only and
+   * never returned, logged, or included in errors.
+   */
+  async createIntent(input = {}) {
+    this.ensureWritable()
+    const sid = text(input.sessionId, 200).trim()
+    if (!sid) throw new BridgeError('NO_SESSION', '缺少会话 id', 400)
+    const summary = text(input.summary, 300).trim()
+    const details = text(input.details, 8000).trim()
+    if (!summary) throw new BridgeError('INVALID_PARAMS', '缺少 summary（中文任务摘要）', 400)
+    if (!details) throw new BridgeError('INVALID_PARAMS', '缺少 details（精确 URL/端点、执行步骤、证据要求）', 400)
+    const target = await this.resolveTarget(input.target || '', { sessionId: sid })
+    const list = await this.targets()
+    const { bodyPath, python } = await this._resolveTooling(list.workspace || '')
+    const budget = clampInt(input.budget, 100, 5000, 200)
+    const priority = clampInt(input.priority, 0, 10, 5)
+    const testClass = text(input.testClass ?? '', 80).replace(/[^a-z0-9._-]/gi, '').slice(0, 80)
+    const acceptance = text(input.acceptance ?? '', 2000).trim()
+    const why = text(input.why ?? '', 2000).trim()
+    const falsify = text(input.falsify ?? '', 2000).trim()
+    const goalId = text(input.goal ?? '', 100).trim()
+    const rawDirections = Array.isArray(input.directions) ? input.directions : String(input.directions ?? '').split(/\r?\n|[,，;；]+/)
+    const directions = rawDirections.map(x => text(x, 300).trim()).filter(Boolean)
+    if (directions.length > 3) throw new BridgeError('INVALID_PARAMS', 'directions 最多 3 个方向', 400)
+    await this._prepareAuxRoles(bodyPath, python, target.path)
+    const maxAttempts = 2
+    let lastMessage = '创建意图失败'
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      let plannerToken = ''
+      try {
+        const planner = await this._rotateAndHello(bodyPath, python, target.path, 'Planner')
+        plannerToken = planner.token
+        const args = [
+          bodyPath, '--target', target.path, '--role', 'Planner', '--role-token', plannerToken,
+          'intent', 'dispatch', '--summary', summary, '--details', details,
+          '--budget', String(budget), '--priority', String(priority), '--by', 'router', '--cold-start',
+        ]
+        if (testClass) args.push('--test-class', testClass)
+        if (directions.length) args.push('--directions', ...directions)
+        if (acceptance) args.push('--acceptance', acceptance)
+        if (why) args.push('--why', why)
+        if (falsify) args.push('--falsify', falsify)
+        if (goalId) args.push('--goal', goalId)
+        const run = await this._runTool(python, args, this.projectTimeoutMs, {
+          cwd: target.path, code: 'INTENT_CREATE_FAILED', label: '创建意图失败',
+        })
+        const parsed = parseJsonLoose(run.stdout)
+        if (!parsed?.ok || !parsed.node?.id) {
+          const reason = parsed?.reason || parsed?.message || parsed?.error || 'intent dispatch 未返回 ok'
+          const err = new BridgeError('INTENT_CREATE_FAILED', redactSecret(`创建意图失败：${reason}`, plannerToken), 500)
+          err.roleNotReady = /ROLE_NOT_READY/.test(String(parsed?.code || '')) || /ROLE_NOT_READY/.test(reason)
+          throw err
+        }
+        await this._audit({
+          kind: 'intent_create', ok: true, actor: 'armament-router', target: target.name,
+          session_id: sid, intent_id: parsed.node.id, test_class: testClass || '', budget,
+        })
+        return {
+          ok: true,
+          target: target.name,
+          id: parsed.node.id,
+          state: parsed.node.state || 'open',
+          summary,
+          test_class: testClass,
+          priority,
+          budget,
+          acceptance,
+          why,
+          falsify,
+        }
+      } catch (error) {
+        lastMessage = redactSecret(error?.message || String(error), plannerToken)
+        const retryable = error?.roleNotReady || /ROLE_NOT_READY|缺 Worker|缺 Verifier/.test(lastMessage)
+        if (retryable && attempt + 1 < maxAttempts) {
+          this._preparedRoleTargets.delete(target.path)
+          try {
+            await this._prepareAuxRoles(bodyPath, python, target.path)
+            continue
+          } catch (prepErr) {
+            lastMessage = redactSecret(prepErr?.message || String(prepErr), plannerToken)
+          }
+        }
+        break
+      }
+    }
+    throw new BridgeError('INTENT_CREATE_FAILED', lastMessage, 500)
+  }
+
   async resolveTarget(rawTarget, { sessionId = '' } = {}) {
     const list = await this.targets()
     const wanted = text(rawTarget, 500).trim()
@@ -771,12 +1286,12 @@ export class ArmamentService {
       if (sid) {
         await this._loadBindings()
         const bound = this._sessionBindings.get(sid)
-        if (bound) item = list.targets.find(t => t.name === bound || t.base_name === bound)
+        if (!bound) {
+          throw new BridgeError('NO_SESSION_PROJECT', '当前对话还没有绑定 Armament 项目。请先调用 armament_project_create 创建本对话的独立项目，或在 Armament 页签下拉选择已有项目并绑定本对话。', 409)
+        }
+        item = list.targets.find(t => t.name === bound || t.base_name === bound)
         if (!item) {
-          item = list.targets.find(t => t.current) ?? list.targets[0]
-          if (!item) throw new BridgeError('NO_TARGETS', 'Armament 工作区里没有可用目标', 404)
-          this._sessionBindings.set(sid, item.name)
-          await this._saveBindings()
+          throw new BridgeError('NO_SESSION_PROJECT', `当前对话绑定的 Armament 项目「${bound}」已不存在，请重新创建或选择项目。`, 409)
         }
       } else {
         item = list.targets.find(t => t.current) ?? list.targets[0]
@@ -873,11 +1388,19 @@ export class ArmamentService {
   async dshClaim({ target, intentId, agent, ttl, sessionId } = {}) {
     const id = this.cleanDshIntent(intentId)
     const worker = this.cleanDshAgent(agent)
-    const lease = Math.max(60, Math.min(7200, Math.floor(num(ttl, 1800))))
+    const leaseRaw = num(ttl, 0)
+    // DSH Worker 默认不设自动过期租约（ttl=0），由 Worker finish / 手动处置收尾。
+    const lease = leaseRaw > 0 ? Math.max(60, Math.min(7200, Math.floor(leaseRaw))) : 0
     const resolved = await this.resolveTarget(target, { sessionId })
     const result = await this._dshWrite(resolved.path, '/api/dsh/claim', {
       target: resolved.path, intent_id: id, agent: worker, ttl: lease,
     }, { target: resolved.name, action: 'dsh_claim', intent_id: id, agent: worker })
+    const run = this._findDshWorkerRun({ sessionId, agent: worker })
+    if (run) {
+      run.agent = worker
+      run.targetPath = resolved.path
+      if (result?.intent_id || id) run.intentId = text(result?.intent_id ?? id, 120)
+    }
     return {
       ok: result.ok !== false,
       target: resolved.name,
@@ -894,7 +1417,8 @@ export class ArmamentService {
   async dshHeartbeat({ target, intentId, agent, ttl, sessionId } = {}) {
     const id = this.cleanDshIntent(intentId)
     const worker = this.cleanDshAgent(agent)
-    const lease = Math.max(60, Math.min(7200, Math.floor(num(ttl, 1800))))
+    const leaseRaw = num(ttl, 0)
+    const lease = leaseRaw > 0 ? Math.max(60, Math.min(7200, Math.floor(leaseRaw))) : 0
     const resolved = await this.resolveTarget(target, { sessionId })
     const result = await this._dshWrite(resolved.path, '/api/dsh/heartbeat', {
       target: resolved.path, intent_id: id, agent: worker, ttl: lease,
@@ -908,13 +1432,17 @@ export class ArmamentService {
     }
   }
 
-  /** Record evidence/fact through Armament's official body_api (visible in dashboard). */
-  async dshRecord({ target, intentId, agent, kind, payload, sessionId } = {}) {
-    const id = this.cleanDshIntent(intentId)
+  /** Record evidence/fact/finding candidate through Armament's official body_api (visible in dashboard). */
+  async dshRecord({ target, intentId, relatedIntentId, forceNewFinding, agent, kind, payload, sessionId } = {}) {
+    const rawId = text(intentId ?? '', 120).trim()
+    const id = rawId ? this.cleanDshIntent(rawId) : ''
+    const rawRel = text(relatedIntentId ?? '', 120).trim()
+    const relId = rawRel ? this.cleanDshIntent(rawRel) : ''
     const worker = this.cleanDshAgent(agent)
-    const k = text(kind ?? 'evidence', 20).trim().toLowerCase()
-    if (!['evidence', 'fact'].includes(k)) {
-      throw new BridgeError('INVALID_PARAMS', 'kind 只允许 evidence 或 fact', 400)
+    let k = text(kind ?? 'evidence', 20).trim().toLowerCase()
+    if (k === 'find') k = 'finding'
+    if (!['evidence', 'fact', 'finding'].includes(k)) {
+      throw new BridgeError('INVALID_PARAMS', 'kind 只允许 evidence、fact 或 finding', 400)
     }
     const data = obj(payload)
     const title = text(data.title, 300).trim()
@@ -922,24 +1450,147 @@ export class ArmamentService {
     if (!title) throw new BridgeError('INVALID_PARAMS', 'armament_record 需要 title', 400)
     if (!summary) throw new BridgeError('INVALID_PARAMS', 'armament_record 需要 summary', 400)
     const cleanPayload = { ...data, title, summary }
+    if (k === 'finding') {
+      // 候选阶段只能写 open_proof_gap；确认必须由 Verifier 独立复核（armament_finding_verify）。
+      cleanPayload.status = 'open_proof_gap'
+      const refs = Array.isArray(cleanPayload.evidence)
+        ? cleanPayload.evidence
+        : (Array.isArray(cleanPayload.evidence_refs) ? cleanPayload.evidence_refs : [])
+      cleanPayload.evidence = refs.map(v => text(v, 300).trim().replace(/\\/g, '/')).filter(Boolean).slice(0, 20)
+      delete cleanPayload.evidence_refs
+    }
     if (JSON.stringify(cleanPayload).length > 12000) {
       throw new BridgeError('INVALID_PARAMS', 'payload 过大（上限 12000 字符），请精简后再记录', 400)
     }
     const resolved = await this.resolveTarget(target, { sessionId })
     const result = await this._dshWrite(resolved.path, '/api/dsh/record', {
-      target: resolved.path, intent_id: id, agent: worker, kind: k, payload: cleanPayload,
-    }, { target: resolved.name, action: 'dsh_record', intent_id: id, agent: worker, kind: k })
+      target: resolved.path, intent_id: id, related_intent_id: relId,
+      force_new_finding: Boolean(forceNewFinding),
+      agent: worker, kind: k, payload: cleanPayload,
+    }, { target: resolved.name, action: 'dsh_record', intent_id: id, related_intent_id: relId, agent: worker, kind: k })
     return {
       ok: result.ok !== false,
       target: resolved.name,
       intent_id: text(result.intent_id ?? id, 120),
+      related_intent_id: text(result.related_intent_id ?? relId, 120),
       kind: text(result.kind ?? k, 20),
       evidence_id: text(result.evidence_id ?? '', 120),
+      finding_id: text(result.finding_id ?? (k === 'finding' ? result.evidence_id : '') ?? '', 120),
+      duplicate_of: text(result.duplicate_of ?? '', 120),
+      merged: Boolean(result.merged),
       evidence_ref: text(result.evidence_ref ?? '', 300),
+      graph_state: text(result.graph_state ?? '', 40),
+      downgraded: text(result.downgraded ?? '', 80),
     }
   }
 
-  async dshFinish({ target, intentId, agent, state, verdict, reason, evidence, tried, remaining, blockedBy, sessionId } = {}) {
+  /**
+   * Confirm/dismiss/inconclusive a finding candidate using the framework's
+   * Verifier role receipt and body.py verify --evidence flow. Never returns the
+   * short-lived role token or prints it in errors.
+   */
+  async dshVerifyFinding({ target, findingId, by, result, evidence, note, severity, relatedIntentId, sessionId } = {}) {
+    const fid = text(findingId, 160).trim()
+    const rawRel = text(relatedIntentId ?? '', 120).trim()
+    const relId = rawRel ? this.cleanDshIntent(rawRel) : ''
+    if (!fid) throw new BridgeError('INVALID_PARAMS', '缺少 finding_id', 400)
+    const verdict = text(result, 20).trim().toLowerCase()
+    if (!['confirm', 'dismiss', 'inconclusive'].includes(verdict)) {
+      throw new BridgeError('INVALID_PARAMS', 'result 只允许 confirm、dismiss 或 inconclusive', 400)
+    }
+    const refs = (Array.isArray(evidence) ? evidence : (evidence ? [evidence] : []))
+      .map(v => text(v, 300).trim().replace(/\\/g, '/'))
+      .filter(Boolean)
+    if (!refs.length) throw new BridgeError('INVALID_PARAMS', '复核需要至少一条独立证据路径 evidence', 400)
+    for (const ref of refs) {
+      if (ref.startsWith('/') || ref.split('/').includes('..')) {
+        throw new BridgeError('INVALID_PARAMS', 'evidence 必须是目标目录内的相对路径', 400)
+      }
+    }
+    const sev = text(severity ?? '', 20).trim().toLowerCase()
+    if (sev && !['critical', 'high', 'medium', 'low', 'info'].includes(sev)) {
+      throw new BridgeError('INVALID_PARAMS', 'severity 只允许 critical/high/medium/low/info', 400)
+    }
+    const resolved = await this.resolveTarget(target, { sessionId })
+    const list = await this.targets()
+    const { bodyPath, python } = await this._resolveTooling(list.workspace || '')
+    let token = ''
+    let verifierAgent = ''
+    try {
+      const cached = this._verifierSessions.get(resolved.path)
+      let verifier = cached
+      if (!verifier?.token) {
+        const fresh = await this._rotateAndHello(bodyPath, python, resolved.path, 'Verifier')
+        verifier = { token: fresh.token, agent: fresh.agent || 'Verifier' }
+        this._verifierSessions.set(resolved.path, verifier)
+      }
+      token = verifier.token
+      verifierAgent = verifier.agent || 'Verifier'
+      const buildArgs = (tok, ag) => {
+        const list = [
+          bodyPath, '--target', resolved.path, '--role', 'Verifier', '--role-token', tok,
+          ...(ag ? ['--agent', ag] : []),
+          'verify', '--finding', fid,
+          '--by', text(by ?? '', 80).trim() || ag || 'Verifier',
+          '--result', verdict,
+        ]
+        for (const ref of refs) list.push('--evidence', ref)
+        if (note) list.push('--note', text(note, 2000))
+        if (sev) list.push('--severity', sev)
+        if (relId) list.push('--related-intent-id', relId)
+        return list
+      }
+      let run
+      try {
+        run = await this._runTool(python, buildArgs(token, verifier.agent), this.projectTimeoutMs, {
+          cwd: resolved.path, code: 'VERIFY_FAILED', label: 'Verifier 复核失败',
+        })
+      } catch (firstError) {
+        // 角色收据可能被其他进程重签：丢弃缓存并重新签一次再试。
+        if (cached) {
+          this._verifierSessions.delete(resolved.path)
+          const fresh = await this._rotateAndHello(bodyPath, python, resolved.path, 'Verifier')
+          verifier = { token: fresh.token, agent: fresh.agent || 'Verifier' }
+          this._verifierSessions.set(resolved.path, verifier)
+          token = verifier.token
+          verifierAgent = verifier.agent || 'Verifier'
+          run = await this._runTool(python, buildArgs(token, verifier.agent), this.projectTimeoutMs, {
+            cwd: resolved.path, code: 'VERIFY_FAILED', label: 'Verifier 复核失败',
+          })
+        } else {
+          throw firstError
+        }
+      }
+      const parsed = parseJsonLoose(run.stdout)
+      if (!parsed?.ok) {
+        const reason = parsed?.reason || parsed?.error || parsed?.message || 'verify 未返回 ok'
+        throw new BridgeError('VERIFY_FAILED', redactSecret(`Verifier 复核失败：${reason}`, token), 400)
+      }
+      await this._audit({
+        kind: 'finding_verify', ok: true, actor: 'armament-router', target: resolved.name,
+        finding_id: text(parsed.finding_id ?? fid, 160), result: verdict,
+        db_status: text(parsed.db_status ?? '', 40), agent: verifierAgent,
+        related_intent_id: relId,
+      })
+      const verification = obj(parsed.verification)
+      return {
+        ok: true,
+        target: resolved.name,
+        finding_id: text(parsed.finding_id ?? fid, 160),
+        related_intent_id: relId,
+        result: verdict,
+        db_status: text(parsed.db_status ?? '', 40),
+        verification_proof: text(verification.independence_proof ?? '', 40),
+        verifier_agent: text(verification.verifier_agent ?? verifierAgent, 80),
+        goals_closed: arr(parsed.goals_closed).map(g => text(g, 120)),
+      }
+    } catch (error) {
+      if (error instanceof BridgeError) throw error
+      throw new BridgeError('VERIFY_FAILED', redactSecret(`Verifier 复核失败：${error?.message ?? error}`, token), 400)
+    }
+  }
+
+  async dshFinish({ target, intentId, agent, state, verdict, reason, evidence, tried, remaining, blockedBy, summary, coverageRefs, sessionId } = {}) {
     const id = this.cleanDshIntent(intentId)
     const worker = this.cleanDshAgent(agent)
     const st = text(state ?? 'done', 20).trim().toLowerCase()
@@ -961,6 +1612,8 @@ export class ArmamentService {
     }
     const triedList = (Array.isArray(tried) ? tried : (tried ? String(tried).split(/[\n,，]+/) : []))
       .map(v => text(v, 300).trim()).filter(Boolean).slice(0, 20)
+    const covList = (Array.isArray(coverageRefs) ? coverageRefs : (coverageRefs ? String(coverageRefs).split(/[\n,，]+/) : []))
+      .map(v => text(v, 300).trim()).filter(Boolean).slice(0, 50)
     const resolved = await this.resolveTarget(target, { sessionId })
     const result = await this._dshWrite(resolved.path, '/api/dsh/finish', {
       target: resolved.path,
@@ -973,8 +1626,10 @@ export class ArmamentService {
       tried: triedList,
       remaining: text(remaining ?? '', 1000),
       blocked_by: text(blockedBy ?? '', 500),
+      summary: text(summary ?? '', 4000),
+      coverage_refs: covList,
     }, { target: resolved.name, action: 'dsh_finish', intent_id: id, agent: worker, state: st })
-    return {
+    const out = {
       ok: result.ok !== false,
       target: resolved.name,
       intent_id: text(result.intent_id ?? id, 120),
@@ -982,7 +1637,50 @@ export class ArmamentService {
       verdict: text(result.verdict ?? vd, 40),
       evidence_count: num(result.evidence_count, refs.length),
       reason: text(result.reason ?? reason ?? '', 500),
+      summary: text(result.summary ?? '', 4000),
+      summary_source: text(result.summary_source ?? '', 20),
+      remaining: text(result.remaining ?? remaining ?? '', 1000),
+      coverage_refs: arr(result.coverage_refs).map(v => text(v, 300)),
+      coverage_refs_requested: arr(result.coverage_refs_requested).map(v => text(v, 300)),
+      coverage_unavailable: text(result.coverage_unavailable ?? '', 300),
+      evidence_refs: arr(result.evidence_refs).map(v => text(v, 300)),
+      router_wake: null,
     }
+    // B4 快速修复：Worker 调 armament_finish 即结算其 DSH Worker 槽位，避免 slots 长期占满。
+    try {
+      const run = this._findDshWorkerRun({ sessionId, agent: worker })
+      if (run) this.settleDshWorker(run.childId, { status: 'done', stopReason: st, release: false })
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 结算 DSH Worker 失败：${text(error?.message ?? error, 300)}`)
+    }
+    // Worker 调 armament_finish 即视为收尾：立刻唤醒 Router 继续复核/派发，不等子代理整轮结束，也不等其它 Worker。
+    try {
+      const run = this._findDshWorkerRun({ sessionId, agent: worker })
+      if (run?.conversationId && typeof this.autoDispatch?.notifyWorkerFinished === 'function') {
+        out.router_wake = await this.autoDispatch.notifyWorkerFinished({
+          sessionId: run.conversationId,
+          target: resolved.name,
+          worker: {
+            name: run.name || run.childId,
+            child_id: run.childId,
+            intent_id: out.intent_id || run.intentId,
+            state: out.state,
+            verdict: out.verdict,
+            reason: out.reason,
+            summary: out.summary,
+            summary_source: out.summary_source,
+            coverage_refs: out.coverage_refs || [],
+            coverage_unavailable: out.coverage_unavailable || '',
+            remaining: out.remaining || '',
+            evidence_refs: out.evidence_refs || [],
+            evidence_count: out.evidence_count,
+          },
+        })
+      }
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 唤醒 Router 失败：${text(error?.message ?? error, 300)}`)
+    }
+    return out
   }
 
   requireControl() {

@@ -101,6 +101,9 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
 .ds-ha-timeline-ts { color: var(--dsw-alias-label-tertiary); font-size: 11px; flex: none; width: 78px; padding-top: 1px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ds-ha-timeline-text { color: var(--dsw-alias-label-secondary); font-size: 12px; word-break: break-word; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .ds-ha-empty { color: var(--dsw-alias-label-tertiary); font-size: 12px; padding: 6px 0; }
+.ds-ha-unbound { max-width: 640px; margin: 24px auto 0; width: 100%; padding: 26px 28px; box-sizing: border-box; }
+.ds-ha-unbound-title { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+.ds-ha-unbound-desc { color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.7; }
 .ds-ha-error { border: 0.5px solid var(--dsw-alias-state-error-primary); border-radius: 12px; padding: 14px 16px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); }
 .ds-ha-error-title { font-weight: 600; margin-bottom: 4px; }
 .ds-ha-error-detail { color: var(--dsw-alias-label-secondary); font-size: 12px; white-space: pre-wrap; word-break: break-word; }
@@ -345,6 +348,8 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [error, setError] = useState('')
       const [loading, setLoading] = useState(true)
       const [refreshNonce, setRefreshNonce] = useState(0)
+      const [bootNonce, setBootNonce] = useState(0)
+      const [booted, setBooted] = useState(false)
       const [fetchedAt, setFetchedAt] = useState('')
       const [selectedFindingId, setSelectedFindingId] = useState('')
       const [selectedEventKey, setSelectedEventKey] = useState('')
@@ -352,22 +357,9 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const targetRef = useRef('')
       targetRef.current = target
 
-      const loadTargets = useCallback(async (prefer) => {
-        const data = await getJson('/api/armament/targets?fresh=1')
-        const list = Array.isArray(data.targets) ? data.targets : []
-        setTargets(list)
-        if (!prefer || !list.some(t => t.name === prefer)) {
-          const current = list.find(t => t.current) || list[0]
-          if (current) setTarget(prev => prev || current.name)
-          else setTarget('')
-        } else {
-          setTarget(prefer)
-        }
-        return list
-      }, [])
-
       useEffect(() => {
         let stopped = false
+        setBooted(false)
         const boot = async () => {
           try {
             const [healthData, list, sessionData] = await Promise.all([
@@ -379,20 +371,82 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
             setHealth(healthData)
             const safeList = Array.isArray(list.targets) ? list.targets : []
             setTargets(safeList)
-            const bound = sessionData && safeList.find(t => t.name === sessionData.target)
-            const saved = safeList.find(t => t.name === targetRef.current)
-            const current = bound || saved || safeList.find(t => t.current) || safeList[0]
-            if (current) setTarget(current.name)
+            if (sessionId) {
+              // 一对话一项目：只采用本对话自己的绑定；绝不回落到 current / 上次目标 / 列表第一个。
+              const bound = sessionData && sessionData.target ? safeList.find(t => t.name === sessionData.target) : null
+              if (bound) {
+                setTarget(bound.name)
+                setLoading(true)
+              } else {
+                setTarget('')
+                setSnap(null)
+                setLoading(false)
+              }
+            } else {
+              const saved = safeList.find(t => t.name === targetRef.current)
+              const current = saved || safeList.find(t => t.current) || safeList[0]
+              if (current) {
+                setTarget(current.name)
+                setLoading(true)
+              } else {
+                setTarget('')
+                setSnap(null)
+                setLoading(false)
+              }
+            }
           } catch (err) {
-            if (!stopped) setError(err.message || String(err))
+            if (stopped) return
+            setError(err.message || String(err))
+            setLoading(false)
+          } finally {
+            if (!stopped) setBooted(true)
           }
         }
         void boot()
         return () => { stopped = true }
-      }, [sessionId])
+      }, [sessionId, bootNonce])
+
+      // 未绑定项目时轻量轮询：Router 在后台用 armament_project_create 创建并绑定后自动切入该项目。
+      useEffect(() => {
+        if (!sessionId || target || !booted || error) return undefined
+        let stopped = false
+        let timer
+        const tick = async () => {
+          try {
+            const [sessionData, list] = await Promise.all([
+              getJson('/api/armament/session?session=' + encodeURIComponent(sessionId)),
+              getJson('/api/armament/targets?fresh=1'),
+            ])
+            if (stopped) return
+            const safeList = Array.isArray(list.targets) ? list.targets : []
+            setTargets(safeList)
+            if (sessionData && sessionData.target && safeList.some(t => t.name === sessionData.target)) {
+              setLoading(true)
+              setSnap(null)
+              setTarget(sessionData.target)
+              return
+            }
+            setLoading(false)
+            timer = window.setTimeout(tick, 2000)
+          } catch (err) {
+            if (stopped) return
+            setLoading(false)
+            timer = window.setTimeout(tick, 3500)
+          }
+        }
+        void tick()
+        return () => {
+          stopped = true
+          window.clearTimeout(timer)
+        }
+      }, [sessionId, target, error, booted])
 
       useEffect(() => {
-        if (!target) return undefined
+        if (!target) {
+          setSnap(null)
+          setLoading(false)
+          return undefined
+        }
         let stopped = false
         let timer
         setLoading(true)
@@ -441,9 +495,15 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       }, [selectedFindingId, selectedEventKey])
 
       const manualRefresh = useCallback(() => {
+        setError('')
+        if (!target) {
+          setLoading(true)
+          setBootNonce(v => v + 1)
+          return
+        }
         setRefreshNonce(v => v + 1)
         setLoading(true)
-      }, [])
+      }, [target])
 
       const onTargetChange = useCallback(async (event) => {
         const next = event.target.value
@@ -457,6 +517,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
           }
         }
         setTarget(next)
+        setLoading(true)
         setSnap(null)
         setError('')
         setSelectedFindingId('')
@@ -851,7 +912,8 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                 '自动派单 ' + (autoDispatch.enabled ? '开' : '关'),
               ) : null,
               h('span', { className: 'ds-ha-panel-meta' }, health && health.allow_control ? '控制需对话审批' : '只读视图'),
-              targets.length > 1 ? h('select', { className: 'ds-ha-select', value: target, onChange: onTargetChange, 'aria-label': '选择 Armament 目标' },
+              (targets.length > 1 || (sessionId && !target && targets.length > 0)) ? h('select', { className: 'ds-ha-select', value: target, onChange: onTargetChange, 'aria-label': '选择 Armament 目标' },
+                sessionId && !target ? h('option', { key: '__unbound', value: '' }, '选择已有项目…') : null,
                 targets.map(t => h('option', { key: t.name, value: t.name }, t.name + (t.current ? '（当前）' : '') + (t.last_active ? ' · ' + fmtShortDateTime(t.last_active) + ' 更新' : ''))),
               ) : null,
               h('button', { type: 'button', className: 'ds-ha-btn', onClick: manualRefresh, disabled: loading }, loading ? '刷新中…' : '立即刷新'),
@@ -866,9 +928,18 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
 
           loading && !snap
             ? h('div', { className: 'ds-ha-loading' }, '正在连接 Armament 仪表盘…')
-            : renderSnapshot(),
+            : (sessionId && !target && !error)
+              ? (booted
+                ? h('div', { className: 'ds-ha-panel ds-ha-unbound' },
+                  h('div', { className: 'ds-ha-unbound-title' }, '当前对话还没有 Armament 项目'),
+                  h('div', { className: 'ds-ha-unbound-desc' },
+                    '这是一个新对话，不会继承其他对话的项目。直接发送测试任务，Router 会自动调用 armament_project_create 为本对话创建独立项目并绑定；也可以点“立即刷新”，或在右上角下拉选择已有项目绑定到本对话。',
+                  ),
+                )
+                : h('div', { className: 'ds-ha-loading' }, '正在连接 Armament 仪表盘…'))
+              : renderSnapshot(),
 
-          (!loading && !snap && !error)
+          (!loading && !snap && !error && !(sessionId && !target))
             ? h('div', { className: 'ds-ha-empty' }, targets.length ? '请选择一个目标项目' : '未发现 Armament 目标项目')
             : null,
         ),

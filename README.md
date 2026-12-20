@@ -16,7 +16,7 @@ DeepSeek Harness（DSH）插件：把 Armament v8.4.6 的本地仪表盘接入 D
 - 仪表盘只读 Armament 目标目录里的状态库，DSH 会话本身不是它的数据源。Worker 子代理通过宿主工具把结果写入 Armament 的官方 `body_api`：
   - `armament_claim` → 仪表盘 `POST /api/dsh/claim` → `body_api.intent_claim`，将意图 owner 设为 `dsh:<worker>`，状态变为 running。
   - `armament_record` → `POST /api/dsh/record` → `body_api.record(kind=evidence|fact)`，写入 `evidence/body/BR-*.json` 并触发事件。
-  - `armament_heartbeat` → `POST /api/dsh/heartbeat` → `body_api.intent_heartbeat`。
+  - `armament_heartbeat` → `POST /api/dsh/heartbeat` → `body_api.intent_heartbeat`（可选；DSH Worker 默认 `ttl=0` 不设租约，通常无需调用）。
   - `armament_finish` → `POST /api/dsh/finish` → `body_api.intent_finish`，意图变为 done/exhausted/blocked 并在时间线留痕。
 - owner 标识由 DSH 宿主从 `exec.agent` 推导（不接收模型伪造的 target/owner/token）；不向 DSH 暴露任何 Armament 角色 token。写入仍受 `allowControl` 总开关控制。
 - `armament_worker_run` 的提示词与 Worker 预设已要求：有 `intent_id` 时先 claim、测试中 record、结束前 finish，否则仪表盘不会出现该次测试记录。
@@ -43,11 +43,28 @@ DeepSeek Harness（DSH）插件：把 Armament v8.4.6 的本地仪表盘接入 D
 - 「今日 DSH 测试」每条记录可点击，弹窗展示完整事件内容、发生时间、事件类型、操作者；能匹配到意图时附带意图状态、摘要、负责人、预算、结论与时间。
 - 顶部提示横幅不再渲染「提醒 Planner 补单」等操作项：页面只做只读展示，需提醒 Planner / 追加预算 / 暂停意图等处置统一在对话中由 Agent 调用 `armament_action` 并经原生弹窗确认。
 
-## 一对话一项目（0.2.0）
+## 一对话一项目（0.2.0 → 0.4.0 起严格隔离）
 
-- 每个 DSH 会话通过 `conversation.view` 的 `sessionId` 绑定一个 Armament 目标项目，映射持久化在 `~/.dsh/armament/session-bindings.json`；首次打开自动绑定全局 current 目标，切换目标只更新当前对话。
-- 新增 `/api/armament/session`（GET 获取并自动绑定 / POST 切换绑定）；`/api/armament/snapshot` 与 `/api/armament/stream` 支持 `session` 参数，按会话解析项目并只返回该对话派出的 DSH Worker。
+- 每个 DSH 会话通过 `conversation.view` 的 `sessionId` 绑定一个 Armament 目标项目，映射持久化在 `~/.dsh/armament/session-bindings.json`；**新对话默认未绑定，绝不自动继承全局 current 或旧项目**，切换/创建项目只影响当前对话。
+- 新增 `/api/armament/session`（GET 查询绑定，未绑定返回 `unbound:true`；POST 显式绑定已有项目）；`/api/armament/snapshot` 与 `/api/armament/stream` 支持 `session` 参数，未绑定时返回 `409 NO_SESSION_PROJECT`，按会话解析项目并只返回该对话派出的 DSH Worker。
 - `armament_status` / `armament_intent_brief` / `armament_worker_run` / `armament_action` 以及 Worker 回写工具默认跟随调用会话绑定的项目；`armament_worker_run` 会把目标写进 Worker 提示词，要求子代理显式传 target。
+- Armament 页签在未绑定时显示空状态并每 2 秒轻量轮询；Router 后台创建并绑定项目后自动切入该项目，下拉框始终允许显式选择已有项目。
+
+## 独立项目与初始意图（0.4.0）
+
+- 新增 Router 工具 `armament_project_create`：在 Armament 工作区新建独立项目（`<workspace>/<slug>`），调用官方 `body.py mission bootstrap --scope ... --scheme ... --objective ... --workers N --brief [--lab] [--allow-write]`，写入中文 `display_name`，随后只把当前对话绑定到新项目并同步自动派单目标。全回环 scope 默认 `lab=true`；非回环地址不允许 `lab`；支持 `host:port` 或 URL 逗号/换行分隔的多个 scope。
+- 新增 Router 工具 `armament_intent_create`：通过 Armament 官方 Planner 角色门禁（自动完成 Worker-1 / Verifier 上岗收据，最后刷新 Planner 并 `intent dispatch --cold-start`）创建可被 Worker 领取的初始意图。角色 token 只在进程内局部使用，不返回模型、不写审计/错误信息。
+- Router 预设提示词升级：用户给出测试目标/授权后按「`armament_project_create` 创建本对话独立项目 → `armament_intent_create` 创建初始意图 → `armament_worker_run` 派发（或开启 `armament_autodispatch`）」执行，禁止复用其他对话旧项目或历史结果。
+- 插件配置新增 `frameworkDir`（Armament 框架目录，含 `body.py`）、`pythonPath`（可用 Python 解释器）与 `projectTimeoutMs`（默认 45000）；也可用环境变量 `ARMAMENT_FRAMEWORK_DIR` / `ARMAMENT_PYTHON`。插件会校验项目目录、清理初始化失败的半成品目录，并在工具失败时返回中文原因。
+- 0.4.1：修复首次打开 Armament 页签时短暂闪现“当前对话还没有 Armament 项目”的问题——启动完成前只显示加载中，且未绑定轮询在启动完成后才启动。
+
+## M1 止血项（0.4.5）
+
+- **A1 Worker 权限预检与 DSH 意图释放**：`workerPermissionCheck` 改成三态（`denied` 硬拒 / `verified_full` / `unverified_host_service_missing` 不误拒）；Worker 第一步必须用命令工具自检并调用新工具 `armament_preflight`，失败时服务端结算 Worker 槽位并上报 `failed_preflight`，不得 claim；新增 `POST /api/dsh/release`，Worker 结束、异常或预检失败时自动释放仍为 running 且 owner 匹配的意图，不再被 ttl=0 + owner 锁死。
+- **A4 finding 服务端幂等去重**：`body_api.record` 对候选（open_proof_gap）与已确认 finding 统一按规范化 `METHOD + path + category/root_cause` 指纹去重；重复命中时合并证据、严重度与受影响点并更新已有图节点，返回 `merged/duplicate_of`；支持 `force_new_finding` 留痕覆盖。
+- **B2 归因链**：`armament_finding_record` / `armament_finding_verify` / `armament_record` 新增 `related_intent_id`（纯归因，不校验也不改 owner；旧 `intent_id` 仅作归因别名）；来源意图写入 finding payload、图关系与验证记录。
+- **B3 结构化收尾**：`armament_finish` 支持 `summary` 与 `coverage_refs`；Worker 不传摘要时服务端按证据与图节点自动生成机器摘要（`finish_summary_source=auto`）；覆盖账尚未落地前 `coverage_refs` 明确返回不可用，不造假；收尾唤醒项透传摘要、覆盖状态、剩余项与证据引用。
+- **B5 小修**：意图状态流对齐图库（blocked→open 等）；终态意图重新打开时清理 `completed_at`；`intent_resume` 支持 `paused/blocked` 并级联解除依赖它的下游 blocked 意图。
 
 ## 自动派单（0.3.0）
 
@@ -97,6 +114,10 @@ DeepSeek Harness（DSH）插件：把 Armament v8.4.6 的本地仪表盘接入 D
     # 可选：自动派单状态文件与宿主巡检间隔（毫秒）
     # autoDispatchFile: C:\Users\<你>\.dsh\armament\auto-dispatch.json
     # autoDispatchPollMs: 15000
+    # 可选：创建项目/意图所需的 Armament 框架与 Python（不写也可用环境变量）
+    # frameworkDir: C:\path\to\Armament
+    # pythonPath: C:\path\to\python.exe
+    # projectTimeoutMs: 45000
 ```
 
 ## 本地测试

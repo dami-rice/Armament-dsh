@@ -17,6 +17,9 @@ export function apply(ctx, config = {}) {
     allowControl: config.allowControl !== false,
     auditFile: config.auditFile,
     bindingsFile: config.bindingsFile,
+    frameworkDir: config.frameworkDir,
+    pythonPath: config.pythonPath,
+    projectTimeoutMs: config.projectTimeoutMs,
     logger: ctx.logger,
   })
   const autoDispatch = new AutoDispatchManager({
@@ -160,7 +163,7 @@ export function apply(ctx, config = {}) {
           return
         }
         const bound = await service.bindSession(sessionId, target)
-        await autoDispatch.syncTarget(sessionId, bound.target_name || target).catch(() => {})
+        await autoDispatch.syncTarget(sessionId, bound.target || target).catch(() => {})
         sendJson(res, 200, { ok: true, ...bound })
       } catch (error) {
         sendError(res, error)
