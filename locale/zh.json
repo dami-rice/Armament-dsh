@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Armament 渗透测试控制台",
+    "description": "在 DSH 会话内查看 Armament 仪表盘态势，并通过需要用户确认的工具控制 Planner 与 Worker。"
+  }
+}

@@ -1,0 +1,524 @@
+/**
+ * Host-side Armament auto-dispatch coordinator.
+ *
+ * DSH conversations are turn-based: nothing wakes the Router just because the
+ * Armament queue has claimable intents. This manager bridges that gap without
+ * polling the model every minute:
+ *
+ * 1. `enable()` creates one DSH Schedule task bound to the conversation. Its
+ *    recurrence is only a daily fallback; real wake-ups are source deliveries.
+ * 2. A lightweight host timer watches the Armament snapshot for the bound
+ *    session. Only when a "待领取" intent exists AND a Worker slot is free, it
+ *    submits an observation to that Schedule task via `ctx.schedule.submit()`.
+ * 3. The Schedule service delivers the stored prompt + observation to the
+ *    Router conversation, which wakes up and calls `armament_worker_run`.
+ *
+ * No model turn is spent while the queue is empty or Workers are saturated.
+ */
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { BridgeError } from './service.js'
+
+export const AUTO_DISPATCH_VERSION = 1
+export const AUTO_DISPATCH_DEFAULT_INTERVAL_SECONDS = 60
+export const AUTO_DISPATCH_MIN_INTERVAL_SECONDS = 60
+export const AUTO_DISPATCH_MAX_INTERVAL_SECONDS = 3600
+export const AUTO_DISPATCH_DEFAULT_MAX_WORKERS = 2
+export const AUTO_DISPATCH_MAX_WORKERS = 6
+// The Schedule task stays active all day; host source submissions are the real trigger.
+const FALLBACK_OCCURRENCE_SECONDS = 86400
+const MAX_SUMMARY = 260
+
+function text(value, max = 500) {
+  if (value === undefined || value === null) return ''
+  const out = typeof value === 'string' ? value : (typeof value === 'object' ? '' : String(value))
+  return out.length > max ? `${out.slice(0, max)}…` : out
+}
+
+function nowIso(now = Date.now()) {
+  return new Date(now).toISOString()
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(min, Math.min(max, Math.floor(n)))
+}
+
+export function isClaimableIntent(intent) {
+  if (!intent || typeof intent !== 'object') return false
+  if (text(intent.owner).trim()) return false
+  const status = text(intent.status, 40).trim().toLowerCase()
+  const statusCn = text(intent.status_cn, 40).trim()
+  return ['proposed', 'open', 'pending', 'queued', 'claimable'].includes(status) || statusCn === '待领取'
+}
+
+export function buildAutoDispatchPrompt() {
+  return [
+    '【Armament 自动派单】你是当前对话的 Armament Router（总控），请处理本次自动派单唤醒。',
+    '1. 如果消息带有 source_input_json，把它当作宿主观测到的队列数据；如果没有观测数据，先调用 armament_status 查看当前对话绑定的项目。',
+    '2. 只处理状态为“待领取”（status=proposed）且负责人为空的意图。先确认态势，再对可领取意图调用 armament_worker_run：',
+    '   - 单次最多派发 source_input_json.slots 个（没有观测数据时最多 2 个）；',
+    '   - 必须传 intent_id 与 target；任务提示中写明目标、意图、授权边界、证据要求和回写要求；',
+    '   - 不要派发已在运行的意图，不要重复派发同一个 intent_id。',
+    '3. 没有可派发意图或并发已满时，只回复一句简短中文说明，不要派发 Worker。',
+    '4. 自动派单由宿主插件和 armament_autodispatch 工具管理；处理本消息时不要创建、修改或删除定时任务。',
+    '5. 完成后用中文简短汇报：派发了哪些 intent_id、Worker 名称/childId、剩余待领取数量。',
+  ].join('\n')
+}
+
+export function formatAutoDispatchText(status) {
+  const lines = [
+    `Armament 自动派单：${status.enabled ? '已开启' : '未开启'}`,
+    `当前对话项目：${status.target || '未绑定'}`,
+  ]
+  if (status.enabled) {
+    lines.push(`派单节流：最短每 ${status.interval_seconds} 秒唤醒一次｜并发上限：${status.max_workers} 个 DSH Worker`)
+    lines.push(`定时任务：${status.schedule_id || '无'}｜状态：${autoDispatchTaskStatusCn(status.task_status)}${status.next_run_at ? `｜兜底下次触发 ${status.next_run_at}` : ''}`)
+    if (status.last_wake_at) lines.push(`最近自动唤醒：${status.last_wake_at}`)
+    if (status.last_delivery_at) lines.push(`最近投递确认：${status.last_delivery_at}`)
+    if (status.pending_count !== undefined) {
+      const ids = (status.pending_intents || []).map(i => i.id).join('、')
+      lines.push(`当前待领取意图：${status.pending_count} 条${ids ? `（${ids}）` : ''}｜运行中 DSH Worker：${status.running_count ?? 0} 个`)
+    }
+    if (status.state_error) lines.push(`态势读取失败：${status.state_error}`)
+  } else {
+    lines.push('开启方式：在当前对话里让 Router 调用 armament_autodispatch(action="enable")，用户确认后生效。')
+  }
+  if (status.last_error) lines.push(`最近错误：${status.last_error}`)
+  return lines.join('\n')
+}
+
+function autoDispatchTaskStatusCn(status) {
+  switch (status) {
+    case 'active': return '活动'
+    case 'paused': return '已暂停'
+    case 'ended': return '已结束'
+    case 'missing': return '任务丢失'
+    case 'unavailable': return 'Schedule 服务不可用'
+    default: return '未创建'
+  }
+}
+
+export class AutoDispatchManager {
+  constructor(options = {}) {
+    this.service = options.service
+    this.getSchedule = options.getSchedule ?? (() => undefined)
+    this.file = options.file || join(homedir(), '.dsh', 'armament', 'auto-dispatch.json')
+    this.pollMs = clampInt(options.pollMs, 2000, 300000, 15000)
+    this.logger = options.logger
+    this._sessions = new Map()
+    this._loaded = false
+    this._timer = null
+    this._started = false
+    this._ticking = false
+    this._kickTimer = null
+  }
+
+  _schedule() {
+    let schedule
+    try {
+      schedule = this.getSchedule()
+    } catch {
+      schedule = undefined
+    }
+    return schedule && typeof schedule.create === 'function' && typeof schedule.submit === 'function'
+      ? schedule
+      : null
+  }
+
+  async _load() {
+    if (this._loaded) return
+    this._loaded = true
+    try {
+      const raw = JSON.parse(await readFile(this.file, 'utf8'))
+      const map = raw && typeof raw === 'object' ? (raw.sessions ?? raw) : {}
+      for (const [key, value] of Object.entries(map)) {
+        const sid = text(key, 200).trim()
+        if (!sid || !value || typeof value !== 'object' || Array.isArray(value)) continue
+        this._sessions.set(sid, this._normalizeRecord(sid, value))
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') this.logger?.warn?.(`dsh-armament: 读取自动派单记录失败：${error?.message ?? error}`)
+    }
+  }
+
+  _normalizeRecord(sessionId, raw) {
+    return {
+      session_id: sessionId,
+      target: text(raw.target, 160),
+      schedule_id: text(raw.schedule_id ?? raw.scheduleId, 160),
+      enabled: raw.enabled === true,
+      interval_seconds: clampInt(raw.interval_seconds ?? raw.intervalSeconds, AUTO_DISPATCH_MIN_INTERVAL_SECONDS, AUTO_DISPATCH_MAX_INTERVAL_SECONDS, AUTO_DISPATCH_DEFAULT_INTERVAL_SECONDS),
+      max_workers: clampInt(raw.max_workers ?? raw.maxWorkers, 1, AUTO_DISPATCH_MAX_WORKERS, AUTO_DISPATCH_DEFAULT_MAX_WORKERS),
+      created_at: text(raw.created_at ?? raw.createdAt, 60),
+      updated_at: text(raw.updated_at ?? raw.updatedAt, 60),
+      last_wake_at: text(raw.last_wake_at ?? raw.lastWakeAt, 60),
+      last_error: text(raw.last_error ?? raw.lastError, 500),
+    }
+  }
+
+  async _save() {
+    try {
+      await mkdir(dirname(this.file), { recursive: true })
+      const payload = { version: AUTO_DISPATCH_VERSION, sessions: Object.fromEntries(this._sessions) }
+      await writeFile(this.file, JSON.stringify(payload, null, 2), 'utf8')
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 保存自动派单记录失败：${error?.message ?? error}`)
+    }
+  }
+
+  async _audit(entry) {
+    try {
+      await this.service?._audit?.({ kind: 'auto_dispatch', ...entry })
+    } catch {
+      // Audit failures must not break scheduling.
+    }
+  }
+
+  _cleanSid(sessionId) {
+    const sid = text(sessionId, 200).trim()
+    if (!sid) throw new BridgeError('NO_SESSION', '缺少会话 id', 400)
+    return sid
+  }
+
+  _taskPrompt() {
+    return buildAutoDispatchPrompt()
+  }
+
+  _taskTitle(targetName) {
+    const base = 'Armament 自动派单'
+    return targetName ? `${base} · ${targetName}`.slice(0, 120) : base
+  }
+
+  /** Create or update the Schedule task backing one conversation's auto-dispatch. */
+  async _ensureTask(record, schedule) {
+    const prompt = this._taskPrompt()
+    const title = this._taskTitle(record.target)
+    const timing = { kind: 'every', every_seconds: FALLBACK_OCCURRENCE_SECONDS }
+    const target = { kind: 'session', sessionId: record.session_id }
+    if (record.schedule_id) {
+      let current
+      try {
+        current = await schedule.view({ id: record.schedule_id })
+      } catch {
+        current = undefined
+      }
+      if (current && !current.code) {
+        const edited = await schedule.edit({
+          id: record.schedule_id,
+          action: 'update',
+          patch: { title, prompt, timing, target, active: true },
+        }, record.session_id)
+        if (edited && !edited.code && !edited.deleted && edited.id) return edited
+        if (edited && edited.code && edited.code !== 'schedule_not_found') {
+          throw new BridgeError('AUTO_DISPATCH_TASK_ERROR', `更新自动派单定时任务失败：${edited.code}`, 502)
+        }
+      }
+    }
+    const created = await schedule.create({ title, prompt, timing, target }, record.session_id)
+    if (!created || !created.id) throw new BridgeError('AUTO_DISPATCH_TASK_ERROR', '创建自动派单定时任务失败：Schedule 未返回任务 id', 502)
+    return created
+  }
+
+  async enable(sessionId, { target: rawTarget = '', intervalSeconds, maxWorkers } = {}) {
+    const sid = this._cleanSid(sessionId)
+    const schedule = this._schedule()
+    if (!schedule) throw new BridgeError('SCHEDULE_UNAVAILABLE', '当前 DSH 没有可用的 Schedule 服务，无法开启自动派单', 503)
+    const target = await this.service.resolveTarget(rawTarget, { sessionId: sid })
+    await this._load()
+    const before = this._sessions.get(sid)
+    const now = nowIso()
+    const record = this._normalizeRecord(sid, {
+      ...(before || {}),
+      target: target.name,
+      enabled: true,
+      interval_seconds: intervalSeconds ?? before?.interval_seconds,
+      max_workers: maxWorkers ?? before?.max_workers,
+      created_at: before?.created_at || now,
+      updated_at: now,
+      last_error: '',
+    })
+    let task
+    try {
+      task = await this._ensureTask(record, schedule)
+    } catch (error) {
+      if (error instanceof BridgeError) throw error
+      throw new BridgeError('AUTO_DISPATCH_TASK_ERROR', `创建/更新自动派单定时任务失败：${error?.message ?? error}`, 502)
+    }
+    record.schedule_id = text(task.id, 160)
+    record.updated_at = nowIso()
+    this._sessions.set(sid, record)
+    await this._save()
+    await this._audit({
+      ok: true,
+      action: 'enable',
+      session_id: sid,
+      target: record.target,
+      schedule_id: record.schedule_id,
+      interval_seconds: record.interval_seconds,
+      max_workers: record.max_workers,
+    })
+    if (this._started) this._kickSoon(250)
+    return this.status(sid, { withState: true })
+  }
+
+  /**
+   * 用户在对话里切换了绑定的 Armament 目标时，让已开启的自动派单跟随到新目标。
+   * 只更新本地记录并尽量同步 Schedule 任务的标题/提示词；失败时保留 enabled 并记录 last_error。
+   */
+  async syncTarget(sessionId, targetName) {
+    const sid = normalizeSessionId(sessionId)
+    if (!sid || !targetName) return null
+    await this._load()
+    const record = this._records.sessions[sid]
+    if (!record || !record.enabled || record.target === targetName) return null
+    record.target = String(targetName)
+    const schedule = this._schedule()
+    if (schedule && record.schedule_id) {
+      try {
+        const task = await this._ensureTask(record, schedule)
+        record.schedule_id = task.id
+        record.last_error = ''
+      } catch (err) {
+        record.last_error = `同步自动派单目标失败：${errorText(err)}`
+      }
+    }
+    record.updated_at = nowIso()
+    await this._save()
+    await this._auditSafe({
+      kind: 'auto_dispatch', action: 'sync_target', session_id: sid,
+      target: record.target, schedule_id: record.schedule_id, ok: !record.last_error, error: record.last_error || undefined,
+    })
+    return record
+  }
+
+  async disable(sessionId) {
+    const sid = this._cleanSid(sessionId)
+    await this._load()
+    const record = this._sessions.get(sid)
+    if (!record) return this.status(sid, { withState: false })
+    const schedule = this._schedule()
+    let taskError = ''
+    if (record.schedule_id && schedule) {
+      try {
+        const result = await schedule.edit({ id: record.schedule_id, action: 'delete' }, sid)
+        if (result && result.code && result.code !== 'schedule_not_found') {
+          taskError = `删除定时任务返回 ${result.code}`
+        }
+      } catch (error) {
+        taskError = `删除定时任务失败：${error?.message ?? error}`
+      }
+    } else if (record.schedule_id && !schedule) {
+      taskError = 'Schedule 服务不可用，未删除宿主定时任务'
+    }
+    record.enabled = false
+    record.schedule_id = taskError ? record.schedule_id : ''
+    record.updated_at = nowIso()
+    record.last_error = taskError
+    this._sessions.set(sid, record)
+    await this._save()
+    await this._audit({ ok: !taskError, action: 'disable', session_id: sid, target: record.target, error: taskError })
+    return this.status(sid, { withState: true })
+  }
+
+  async status(sessionId, { withState = false } = {}) {
+    const sid = this._cleanSid(sessionId)
+    await this._load()
+    const record = this._sessions.get(sid)
+    const targetFallback = record?.target || await this.service.getSessionBinding(sid).catch(() => '') || ''
+    const out = {
+      ok: true,
+      session_id: sid,
+      target: targetFallback,
+      enabled: record?.enabled === true,
+      interval_seconds: record?.interval_seconds ?? AUTO_DISPATCH_DEFAULT_INTERVAL_SECONDS,
+      max_workers: record?.max_workers ?? AUTO_DISPATCH_DEFAULT_MAX_WORKERS,
+      schedule_id: record?.schedule_id || '',
+      task_status: 'none',
+      next_run_at: '',
+      last_delivery_at: '',
+      last_wake_at: record?.last_wake_at || '',
+      last_error: record?.last_error || '',
+      created_at: record?.created_at || '',
+      updated_at: record?.updated_at || '',
+    }
+    if (record?.schedule_id) {
+      const schedule = this._schedule()
+      if (!schedule) {
+        out.task_status = 'unavailable'
+      } else {
+        try {
+          const task = await schedule.view({ id: record.schedule_id })
+          if (!task || task.code === 'schedule_not_found') {
+            out.task_status = 'missing'
+          } else {
+            out.task_status = text(task.status, 20) || 'unknown'
+            out.next_run_at = text(task.scheduledAt, 60)
+            out.last_delivery_at = text(task.lastDelivery?.deliveredAt, 60)
+          }
+        } catch (error) {
+          out.task_status = 'unavailable'
+          out.last_error = out.last_error || `读取定时任务失败：${error?.message ?? error}`
+        }
+      }
+    }
+    if (withState) {
+      try {
+        const snapshot = await this.service.snapshot(record?.target || '', { fresh: true, sessionId: sid })
+        const pending = (snapshot.intents || []).filter(isClaimableIntent)
+        const running = this.service.listDshWorkers(snapshot.target_name, sid).filter(w => w.status === 'running')
+        out.target = snapshot.target_name || out.target
+        out.pending_count = pending.length
+        out.pending_intents = pending.slice(0, 8).map(i => ({ id: i.id, summary: text(i.summary, 120), priority: i.priority }))
+        out.running_count = running.length
+        out.running_workers = running.map(w => ({ name: w.name, intent_id: w.intent_id, elapsed_seconds: w.elapsed_seconds }))
+      } catch (error) {
+        out.state_error = error?.message ?? String(error)
+      }
+    }
+    return out
+  }
+
+  _kickSoon(delayMs = 250) {
+    if (this._kickTimer) clearTimeout(this._kickTimer)
+    this._kickTimer = setTimeout(() => {
+      this._kickTimer = null
+      void this.tick()
+    }, delayMs)
+    this._kickTimer.unref?.()
+  }
+
+  start() {
+    if (this._started) return
+    this._started = true
+    this._timer = setInterval(() => { void this.tick() }, this.pollMs)
+    this._timer.unref?.()
+    this._kickSoon(1200)
+  }
+
+  stop() {
+    this._started = false
+    if (this._timer) clearInterval(this._timer)
+    if (this._kickTimer) clearTimeout(this._kickTimer)
+    this._timer = null
+    this._kickTimer = null
+  }
+
+  /** Inspect all enabled conversations once; submit a wake-up only when actionable. */
+  async tick() {
+    if (this._ticking) return
+    this._ticking = true
+    try {
+      await this._load()
+      for (const record of [...this._sessions.values()]) {
+        if (!record.enabled) continue
+        try {
+          await this._evaluate(record)
+        } catch (error) {
+          const message = text(error?.message ?? error, 500)
+          if (record.last_error !== message) {
+            record.last_error = message
+            record.updated_at = nowIso()
+            this._sessions.set(record.session_id, record)
+            await this._save()
+          }
+          this.logger?.warn?.(`dsh-armament: 自动派单检查失败（${record.session_id}）：${message}`)
+        }
+      }
+    } finally {
+      this._ticking = false
+    }
+  }
+
+  async _evaluate(record) {
+    const schedule = this._schedule()
+    if (!schedule) return
+    let task
+    try {
+      task = await schedule.view({ id: record.schedule_id })
+    } catch (error) {
+      throw new Error(`读取自动派单定时任务失败：${error?.message ?? error}`)
+    }
+    if (!task || task.code === 'schedule_not_found') {
+      record.enabled = false
+      record.schedule_id = ''
+      record.last_error = '定时任务已被删除，自动派单已停用'
+      record.updated_at = nowIso()
+      this._sessions.set(record.session_id, record)
+      await this._save()
+      return
+    }
+    if (task.status !== 'active') return
+    const now = Date.now()
+    const lastWake = Date.parse(record.last_wake_at || '')
+    if (Number.isFinite(lastWake) && now - lastWake < record.interval_seconds * 1000) return
+
+    const snapshot = await this.service.snapshot(record.target, { fresh: true, sessionId: record.session_id })
+    if (snapshot.target_name && snapshot.target_name !== record.target) {
+      record.target = snapshot.target_name
+    }
+    const pending = (snapshot.intents || []).filter(isClaimableIntent)
+    if (!pending.length) return
+
+    const running = this.service.listDshWorkers(snapshot.target_name || record.target, record.session_id)
+      .filter(w => w.status === 'running')
+    const runningIntentIds = new Set(running.map(w => w.intent_id).filter(Boolean))
+    const slots = record.max_workers - running.length
+    if (slots <= 0) return
+    const candidates = pending.filter(i => !runningIntentIds.has(i.id)).slice(0, slots)
+    if (!candidates.length) return
+
+    const observation = {
+      target: snapshot.target_name || record.target,
+      checked_at: nowIso(now),
+      pending_count: pending.length,
+      running_count: running.length,
+      slots,
+      claimable_intents: candidates.map(i => ({
+        id: i.id,
+        summary: text(i.summary, MAX_SUMMARY),
+        priority: i.priority,
+        test_class: i.test_class || '',
+      })),
+    }
+    try {
+      await schedule.submit(record.schedule_id, { text: JSON.stringify(observation) })
+    } catch (error) {
+      const detail = `${error?.code || ''} ${error?.message || String(error)}`
+      if (/SOURCE_TASK_BUSY|cannot accept another delivery/i.test(detail)) return
+      if (/SOURCE_TASK_UNAVAILABLE|does not exist/i.test(detail)) {
+        record.enabled = false
+        record.schedule_id = ''
+        record.last_error = '定时任务不存在，自动派单已停用'
+        record.updated_at = nowIso()
+        this._sessions.set(record.session_id, record)
+        await this._save()
+        return
+      }
+      if (/SOURCE_TASK_INACTIVE|not active/i.test(detail)) {
+        record.last_error = '定时任务已暂停或结束，未投递自动派单'
+        record.updated_at = nowIso()
+        this._sessions.set(record.session_id, record)
+        await this._save()
+        return
+      }
+      throw error
+    }
+    record.last_wake_at = nowIso(now)
+    record.last_error = ''
+    record.updated_at = nowIso(now)
+    this._sessions.set(record.session_id, record)
+    await this._save()
+    await this._audit({
+      ok: true,
+      action: 'wake',
+      session_id: record.session_id,
+      target: observation.target,
+      schedule_id: record.schedule_id,
+      intent_ids: candidates.map(i => i.id),
+      slots,
+    })
+  }
+}

@@ -1,0 +1,892 @@
+window.__ModuleLoader__.load({
+  id: 'dsh-armament',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { useCallback, useEffect, useRef, useState } = React
+
+    const CSS = `
+.ds-ha-root { height: 100%; min-height: 100%; overflow: auto; box-sizing: border-box; padding: 24px 28px 64px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); font-size: 13px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+.ds-ha-inner { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+.ds-ha-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.ds-ha-title { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.2px; line-height: 1.25; }
+.ds-ha-sub { margin: 5px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
+.ds-ha-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.ds-ha-select, .ds-ha-btn { height: 32px; box-sizing: border-box; border-radius: 9px; border: 0.5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 12px; padding: 0 12px; }
+.ds-ha-select { max-width: 390px; }
+.ds-ha-btn { cursor: pointer; padding: 0 14px; font-weight: 500; }
+.ds-ha-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.ds-ha-btn:disabled { opacity: 0.5; cursor: default; }
+.ds-ha-status-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+.ds-ha-status-inline.ok { color: var(--dsw-alias-state-success-primary); }
+.ds-ha-status-inline.err { color: var(--dsw-alias-state-error-primary); }
+.ds-ha-refreshed { color: var(--dsw-alias-label-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ds-ha-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; background: var(--dsw-alias-label-dimmed); }
+.ds-ha-dot.is-online { background: var(--dsw-alias-state-success-primary); }
+.ds-ha-dot.is-offline { background: var(--dsw-alias-label-dimmed); }
+.ds-ha-panel { border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 14px; background: var(--dsw-alias-bg-layer-1); padding: 16px 18px; min-width: 0; }
+.ds-ha-panel-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px; margin-bottom: 12px; }
+.ds-ha-panel-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.ds-ha-panel-title { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: 0.1px; }
+.ds-ha-panel-meta { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.ds-ha-dsh-workers { display: flex; flex-direction: column; gap: 8px; }
+.ds-ha-dsh-worker { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--dsw-alias-bg-layer-2); border-left: 2px solid var(--dsw-alias-state-business-primary); min-width: 0; }
+.ds-ha-dsh-spinner { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-business-primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent); animation: ds-ha-pulse 1.4s ease-in-out infinite; }
+@keyframes ds-ha-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+.ds-ha-dsh-worker-main { min-width: 0; flex: 1; }
+.ds-ha-dsh-worker-title { font-size: 12.5px; font-weight: 600; color: var(--dsw-alias-label-primary); word-break: break-word; }
+.ds-ha-dsh-worker-sub { margin-top: 2px; color: var(--dsw-alias-label-tertiary); font-size: 11px; word-break: break-word; }
+.ds-ha-notice { display: flex; align-items: flex-start; gap: 10px; padding: 12px 16px; border-radius: 12px; background: var(--dsw-alias-bg-layer-1); border: 0.5px solid var(--dsw-alias-border-l2); }
+.ds-ha-notice-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; margin-top: 5px; background: var(--dsw-alias-state-business-primary); }
+.ds-ha-notice.danger .ds-ha-notice-dot { background: var(--dsw-alias-state-error-primary); }
+.ds-ha-notice.warn .ds-ha-notice-dot { background: var(--dsw-alias-state-warn-label); }
+.ds-ha-notice.ok .ds-ha-notice-dot { background: var(--dsw-alias-state-success-primary); }
+.ds-ha-notice-body { flex: 1; min-width: 0; }
+.ds-ha-notice-title { font-size: 13px; font-weight: 600; }
+.ds-ha-notice-detail { margin-top: 2px; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; word-break: break-word; }
+.ds-ha-notice-hint { color: var(--dsw-alias-label-tertiary); font-size: 11px; white-space: nowrap; flex: none; margin-top: 1px; }
+.ds-ha-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 14px; background: var(--dsw-alias-bg-layer-1); overflow: hidden; }
+.ds-ha-stat { padding: 13px 18px; min-width: 0; }
+.ds-ha-stat + .ds-ha-stat { border-left: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-stat-label { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.ds-ha-stat-row { display: flex; align-items: baseline; gap: 8px; margin-top: 2px; min-width: 0; }
+.ds-ha-stat-value { font-size: 24px; font-weight: 650; line-height: 1.15; letter-spacing: -0.3px; flex: none; }
+.ds-ha-stat-sub { color: var(--dsw-alias-label-secondary); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ds-ha-main { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.ds-ha-col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.ds-ha-feed, .ds-ha-list { display: flex; flex-direction: column; }
+.ds-ha-feed-row, .ds-ha-row { padding: 9px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l1); min-width: 0; }
+.ds-ha-feed-row:first-child, .ds-ha-row:first-child { padding-top: 0; }
+.ds-ha-feed-row:last-child, .ds-ha-row:last-child { padding-bottom: 0; border-bottom: none; }
+button.ds-ha-feed-row { display: block; width: 100%; box-sizing: border-box; text-align: left; font: inherit; color: inherit; background: transparent; border: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l1); cursor: pointer; }
+button.ds-ha-feed-row:hover .ds-ha-feed-text { color: var(--dsw-alias-label-primary); }
+button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; border-radius: 6px; }
+.ds-ha-modal.is-event { width: min(640px, 100%); }
+.ds-ha-event-intent-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+.ds-ha-detail-block .ds-ha-detail-grid { margin-top: 10px; }
+.ds-ha-finding-row { display: block; width: 100%; box-sizing: border-box; text-align: left; font: inherit; color: inherit; background: transparent; border: 0; border-bottom: 0.5px solid var(--dsw-alias-border-l1); padding: 9px 0; cursor: pointer; }
+.ds-ha-finding-row:first-child { padding-top: 0; }
+.ds-ha-finding-row:last-child { border-bottom: none; padding-bottom: 0; }
+.ds-ha-finding-row:hover .ds-ha-row-title { color: var(--dsw-alias-state-business-primary); }
+.ds-ha-feed-meta { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; }
+.ds-ha-feed-time { color: var(--dsw-alias-label-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ds-ha-feed-kind { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.ds-ha-feed-text { color: var(--dsw-alias-label-secondary); font-size: 12px; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ds-ha-row-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.ds-ha-row-title { font-size: 13px; font-weight: 500; color: var(--dsw-alias-label-primary); word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ds-ha-row-sub { color: var(--dsw-alias-label-secondary); font-size: 12px; margin-top: 3px; word-break: break-word; line-height: 1.45; }
+.ds-ha-row-sub.dim { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.ds-ha-tag { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 5px; font-size: 11px; white-space: nowrap; background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-secondary); flex: none; }
+.ds-ha-tag.danger { color: var(--dsw-alias-state-error-primary); }
+.ds-ha-tag.warn { color: var(--dsw-alias-state-warn-label); }
+.ds-ha-tag.ok { color: var(--dsw-alias-state-success-primary); }
+.ds-ha-tag.info { color: var(--dsw-alias-state-business-primary); }
+.ds-ha-pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.ds-ha-pill { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 11px; white-space: nowrap; }
+.ds-ha-pill.ok { color: var(--dsw-alias-state-success-primary); }
+.ds-ha-meta-line { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.ds-ha-intent-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ds-ha-intent-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; color: var(--dsw-alias-label-tertiary); }
+.ds-ha-progress { height: 4px; border-radius: 2px; background: var(--dsw-alias-bg-layer-3); overflow: hidden; margin-top: 7px; }
+.ds-ha-progress-bar { height: 100%; background: var(--dsw-alias-state-business-primary); }
+.ds-ha-progress-bar.warn { background: var(--dsw-alias-state-warn-label); }
+.ds-ha-progress-bar.danger { background: var(--dsw-alias-state-error-primary); }
+.ds-ha-cover-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-bottom: 10px; margin-bottom: 4px; border-bottom: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-cover-cell { text-align: center; min-width: 0; }
+.ds-ha-cover-num { font-weight: 600; font-size: 18px; line-height: 1.2; }
+.ds-ha-cover-label { color: var(--dsw-alias-label-tertiary); font-size: 11px; margin-top: 2px; }
+.ds-ha-timeline-row { display: flex; gap: 10px; padding: 7px 0; border-bottom: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-timeline-row:first-child { padding-top: 0; }
+.ds-ha-timeline-row:last-child { border-bottom: none; padding-bottom: 0; }
+.ds-ha-timeline-ts { color: var(--dsw-alias-label-tertiary); font-size: 11px; flex: none; width: 78px; padding-top: 1px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ds-ha-timeline-text { color: var(--dsw-alias-label-secondary); font-size: 12px; word-break: break-word; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ds-ha-empty { color: var(--dsw-alias-label-tertiary); font-size: 12px; padding: 6px 0; }
+.ds-ha-error { border: 0.5px solid var(--dsw-alias-state-error-primary); border-radius: 12px; padding: 14px 16px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); }
+.ds-ha-error-title { font-weight: 600; margin-bottom: 4px; }
+.ds-ha-error-detail { color: var(--dsw-alias-label-secondary); font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.ds-ha-modal-mask { position: fixed; inset: 0; z-index: 100; background: rgba(15, 23, 42, 0.38); display: flex; align-items: center; justify-content: center; padding: 28px; box-sizing: border-box; }
+.ds-ha-modal { width: min(720px, 100%); max-height: min(84vh, 760px); overflow: auto; box-sizing: border-box; background: var(--dsw-alias-bg-layer-1); border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 16px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.24); padding: 20px 22px; color: var(--dsw-alias-label-primary); }
+.ds-ha-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; }
+.ds-ha-modal-heading { min-width: 0; }
+.ds-ha-modal-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.ds-ha-modal-title { margin: 0; font-size: 16px; font-weight: 620; line-height: 1.45; word-break: break-word; }
+.ds-ha-modal-close { border: 0; background: transparent; color: var(--dsw-alias-label-tertiary); font-size: 20px; line-height: 1; padding: 2px 6px; border-radius: 6px; cursor: pointer; flex: none; }
+.ds-ha-modal-close:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.ds-ha-modal-body { margin-top: 14px; }
+.ds-ha-modal-section-label { font-size: 11px; color: var(--dsw-alias-label-tertiary); margin-bottom: 4px; }
+.ds-ha-modal-summary { margin: 0; font-size: 13px; line-height: 1.65; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; word-break: break-word; }
+.ds-ha-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin-top: 14px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-detail-item { min-width: 0; }
+.ds-ha-detail-label { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.ds-ha-detail-value { font-size: 12px; color: var(--dsw-alias-label-primary); margin-top: 1px; word-break: break-word; white-space: pre-wrap; }
+.ds-ha-detail-block { margin-top: 12px; padding-top: 10px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-detail-block ul { margin: 4px 0 0; padding-left: 18px; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.6; }
+.ds-ha-detail-block p { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+.ds-ha-modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-btn-ghost { height: 28px; border-radius: 8px; border: 0.5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 12px; padding: 0 12px; cursor: pointer; flex: none; }
+.ds-ha-btn-ghost:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.ds-ha-loading { padding: 40px 0; text-align: center; color: var(--dsw-alias-label-tertiary); }
+.ds-ha-next-action { color: var(--dsw-alias-label-tertiary); font-size: 11px; padding: 0 2px; }
+@media (max-width: 1000px) {
+  .ds-ha-main { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 720px) {
+  .ds-ha-stats { grid-template-columns: minmax(0, 1fr); }
+  .ds-ha-stat + .ds-ha-stat { border-left: none; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+  .ds-ha-detail-grid { grid-template-columns: minmax(0, 1fr); }
+  .ds-ha-modal-mask { padding: 14px; }
+}
+@media (max-width: 480px) {
+  .ds-ha-root { padding: 16px 14px 48px; }
+}
+`
+
+    function transportRequest(path, options) {
+      const transport = window.__DSH_TRANSPORT__
+      if (transport && typeof transport.fetch === 'function') {
+        return transport.fetch(path.replace(/^\//, ''), options || {})
+      }
+      return window.fetch(path, Object.assign({ credentials: 'same-origin' }, options || {}))
+    }
+
+    async function readJsonResponse(response) {
+      const text = await response.text()
+      let data = {}
+      try { data = text ? JSON.parse(text) : {} } catch (error) { data = { message: text } }
+      if (!response.ok) {
+        const message = (data && (data.message || data.error)) || ('HTTP ' + response.status)
+        const error = new Error(message)
+        error.status = response.status
+        error.code = data && data.error
+        throw error
+      }
+      return data
+    }
+
+    async function getJson(path) {
+      let response
+      try {
+        response = await transportRequest(path, { method: 'GET', headers: { accept: 'application/json' } })
+      } catch (error) {
+        response = await window.fetch(path, { method: 'GET', credentials: 'same-origin', headers: { accept: 'application/json' } })
+      }
+      return readJsonResponse(response)
+    }
+
+    async function postJson(path, body) {
+      const options = {
+        method: 'POST',
+        headers: { accept: 'application/json', 'content-type': 'application/json' },
+        body: JSON.stringify(body || {}),
+      }
+      let response
+      try {
+        response = await transportRequest(path, options)
+      } catch (error) {
+        response = await window.fetch(path, Object.assign({ credentials: 'same-origin' }, options))
+      }
+      return readJsonResponse(response)
+    }
+
+    function pad2(value) {
+      return String(value).padStart(2, '0')
+    }
+
+    function localDateKey(value) {
+      const d = value instanceof Date ? value : new Date(value)
+      if (Number.isNaN(d.getTime())) return ''
+      return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate())
+    }
+
+    function fmtShortDateTime(value) {
+      if (!value) return ''
+      const d = new Date(value)
+      if (Number.isNaN(d.getTime())) return String(value)
+      return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes())
+    }
+
+    function timelineStamp(e) {
+      if (e && e.ts_iso) {
+        const d = new Date(e.ts_iso)
+        if (!Number.isNaN(d.getTime())) {
+          if (localDateKey(d) === localDateKey(new Date())) return pad2(d.getHours()) + ':' + pad2(d.getMinutes())
+          return fmtShortDateTime(e.ts_iso)
+        }
+      }
+      return (e && e.ts) || ''
+    }
+
+    function fmtFullDateTime(value) {
+      if (!value) return ''
+      const d = new Date(value)
+      if (Number.isNaN(d.getTime())) return String(value)
+      return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds())
+    }
+
+    function eventKey(e) {
+      return [e && e.ts_iso, e && e.ts, e && e.kind, e && e.actor, e && e.text].join('|')
+    }
+
+    function cleanEventText(e) {
+      const actor = String((e && e.actor) || '')
+      let txt = String((e && e.text) || '')
+      if (actor && txt.startsWith(actor)) txt = txt.slice(actor.length).trim()
+      return txt
+    }
+
+    function intentCode(summary) {
+      const m = String(summary || '').trim().match(/^(I\d+)\b/i)
+      return m ? m[1].toUpperCase() : ''
+    }
+
+    function findIntentForEvent(e, intents) {
+      const list = Array.isArray(intents) ? intents : []
+      const txt = cleanEventText(e)
+      const direct = txt.match(/intent-[a-z0-9]+/i)
+      if (direct) {
+        const hit = list.find(i => i.id === direct[0] || i.id.startsWith(direct[0]))
+        if (hit) return hit
+      }
+      const upper = txt.toUpperCase()
+      let best = null
+      for (const i of list) {
+        const code = intentCode(i.summary)
+        if (!code) continue
+        const found = new RegExp('(^|[^A-Z0-9])' + code + '([^0-9]|$)').test(upper)
+        if (found && (!best || code.length > intentCode(best.summary).length)) best = i
+      }
+      if (best) return best
+      const norm = txt.replace(/\s+/g, '').toUpperCase()
+      for (const i of list) {
+        const summ = String(i.summary || '').replace(/\s+/g, '')
+        if (summ.length >= 16) {
+          const head = summ.slice(0, Math.min(48, summ.length)).toUpperCase()
+          if (norm.includes(head)) return i
+        }
+      }
+      return null
+    }
+
+    function eventKindLabel(kind) {
+      const map = {
+        fact_recorded: '写入证据',
+        intent_claimed: '领取意图',
+        intent_finished: '完成意图',
+        intent_dispatched: '派发意图',
+        message: '消息',
+      }
+      return map[String(kind || '')] || String(kind || '')
+    }
+
+    function fmtElapsed(seconds) {
+      const total = Math.max(0, Math.floor(Number(seconds) || 0))
+      if (total < 60) return total + ' 秒'
+      if (total < 3600) return Math.floor(total / 60) + ' 分 ' + (total % 60) + ' 秒'
+      return Math.floor(total / 3600) + ' 小时 ' + Math.floor((total % 3600) / 60) + ' 分'
+    }
+
+    
+    function severityTone(value) {
+      const s = String(value || '').toLowerCase()
+      if (/critical|high|严重|高危|danger/.test(s)) return 'danger'
+      if (/medium|中危|warn/.test(s)) return 'warn'
+      if (/low|低危|info/.test(s)) return 'info'
+      return ''
+    }
+
+    function severityLabel(value) {
+      const s = String(value || '').toLowerCase()
+      if (/critical|high|严重|高危|danger/.test(s)) return '高危'
+      if (/medium|中危|warn/.test(s)) return '警告'
+      if (/low|低危|info/.test(s)) return '提示'
+      return value || '提示'
+    }
+
+    function gapReasonLabel(reason) {
+      const raw = String(reason || '').trim()
+      const map = {
+        params_untested: '参数级判据未覆盖',
+        untested_endpoint: '未测端点',
+        untested_host: '未测主机',
+        untested_class: '未测漏洞类',
+        coverage_gap: '覆盖缺口',
+      }
+      return map[raw] || raw || '覆盖缺口'
+    }
+
+    function shortGapRef(ref) {
+      const s = String(ref || '').trim()
+      if (!s) return ''
+      if (/^https?:\/\//i.test(s)) return s
+      const parts = s.split(',').map(x => x.trim()).filter(Boolean)
+      if (parts.length > 3) return '涉及 ' + parts.length + ' 个参数/端点标识（明细见 Armament 仪表盘）'
+      return s.length > 160 ? s.slice(0, 160) + '…' : s
+    }
+
+    function intentTone(status, statusCn) {
+      const s = String(status || '') + ' ' + String(statusCn || '')
+      if (/running|claimed|leased|执行|运行/.test(s)) return 'ok'
+      if (/paused|blocked|暂停|阻塞/.test(s)) return 'warn'
+      if (/failed|error|失败/.test(s)) return 'danger'
+      if (/done|completed|已完成|完成/.test(s)) return 'info'
+      return ''
+    }
+
+    function Tag(props) {
+      return h('span', { className: 'ds-ha-tag ' + (props.tone || '') }, props.children)
+    }
+
+    function ArmamentView(props) {
+      const sessionId = props && props.sessionId ? String(props.sessionId) : ''
+      const [health, setHealth] = useState(null)
+      const [targets, setTargets] = useState([])
+      const [target, setTarget] = useState('')
+      const [snap, setSnap] = useState(null)
+      const [error, setError] = useState('')
+      const [loading, setLoading] = useState(true)
+      const [refreshNonce, setRefreshNonce] = useState(0)
+      const [fetchedAt, setFetchedAt] = useState('')
+      const [selectedFindingId, setSelectedFindingId] = useState('')
+      const [selectedEventKey, setSelectedEventKey] = useState('')
+      const [autoDispatch, setAutoDispatch] = useState(null)
+      const targetRef = useRef('')
+      targetRef.current = target
+
+      const loadTargets = useCallback(async (prefer) => {
+        const data = await getJson('/api/armament/targets?fresh=1')
+        const list = Array.isArray(data.targets) ? data.targets : []
+        setTargets(list)
+        if (!prefer || !list.some(t => t.name === prefer)) {
+          const current = list.find(t => t.current) || list[0]
+          if (current) setTarget(prev => prev || current.name)
+          else setTarget('')
+        } else {
+          setTarget(prefer)
+        }
+        return list
+      }, [])
+
+      useEffect(() => {
+        let stopped = false
+        const boot = async () => {
+          try {
+            const [healthData, list, sessionData] = await Promise.all([
+              getJson('/api/armament/health'),
+              getJson('/api/armament/targets?fresh=1'),
+              sessionId ? getJson('/api/armament/session?session=' + encodeURIComponent(sessionId)) : Promise.resolve(null),
+            ])
+            if (stopped) return
+            setHealth(healthData)
+            const safeList = Array.isArray(list.targets) ? list.targets : []
+            setTargets(safeList)
+            const bound = sessionData && safeList.find(t => t.name === sessionData.target)
+            const saved = safeList.find(t => t.name === targetRef.current)
+            const current = bound || saved || safeList.find(t => t.current) || safeList[0]
+            if (current) setTarget(current.name)
+          } catch (err) {
+            if (!stopped) setError(err.message || String(err))
+          }
+        }
+        void boot()
+        return () => { stopped = true }
+      }, [sessionId])
+
+      useEffect(() => {
+        if (!target) return undefined
+        let stopped = false
+        let timer
+        setLoading(true)
+        const tick = async () => {
+          try {
+            const query = sessionId
+              ? 'session=' + encodeURIComponent(sessionId)
+              : 't=' + encodeURIComponent(target)
+            const [data, autoData] = await Promise.all([
+              getJson('/api/armament/snapshot?' + query),
+              sessionId
+                ? getJson('/api/armament/autodispatch?session=' + encodeURIComponent(sessionId)).catch(() => null)
+                : Promise.resolve(null),
+            ])
+            if (stopped) return
+            setSnap(data.snapshot || null)
+            if (autoData) setAutoDispatch(autoData)
+            setError('')
+            setLoading(false)
+            setFetchedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
+            timer = window.setTimeout(tick, 2000)
+          } catch (err) {
+            if (stopped) return
+            setError(err.message || String(err))
+            setLoading(false)
+            timer = window.setTimeout(tick, 3500)
+          }
+        }
+        void tick()
+        return () => {
+          stopped = true
+          window.clearTimeout(timer)
+        }
+      }, [target, refreshNonce, sessionId])
+
+      useEffect(() => {
+        if (!selectedFindingId && !selectedEventKey) return undefined
+        const onKeyDown = (event) => {
+          if (event.key === 'Escape') {
+            setSelectedFindingId('')
+            setSelectedEventKey('')
+          }
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [selectedFindingId, selectedEventKey])
+
+      const manualRefresh = useCallback(() => {
+        setRefreshNonce(v => v + 1)
+        setLoading(true)
+      }, [])
+
+      const onTargetChange = useCallback(async (event) => {
+        const next = event.target.value
+        if (!next) return
+        if (sessionId) {
+          try {
+            await postJson('/api/armament/session', { session: sessionId, target: next })
+          } catch (err) {
+            setError(err.message || String(err))
+            return
+          }
+        }
+        setTarget(next)
+        setSnap(null)
+        setError('')
+        setSelectedFindingId('')
+        setSelectedEventKey('')
+      }, [sessionId])
+
+            const dshWorkers = snap && Array.isArray(snap.dsh_workers) ? snap.dsh_workers : []
+      const dshActive = dshWorkers.filter(w => w.status === 'running')
+      const intentStatus = snap ? Object.entries(snap.intent_counts.by_status || {}) : []
+      const findings = snap && Array.isArray(snap.findings) ? snap.findings.slice() : []
+      const sortedFindings = findings.sort((a, b) => Number(b.reportable) - Number(a.reportable)).slice(0, 6)
+      const selectedFinding = selectedFindingId && snap && Array.isArray(snap.findings)
+        ? snap.findings.find(f => f.id === selectedFindingId) || null
+        : null
+      const intents = snap && Array.isArray(snap.intents) ? snap.intents : []
+      const sortedIntents = intents.slice().sort((a, b) => {
+        const rank = (x) => /running|claimed|leased|执行|运行/.test((x.status || '') + (x.status_cn || '')) ? 0 : (/paused|blocked|暂停|阻塞/.test((x.status || '') + (x.status_cn || '')) ? 1 : 2)
+        return rank(a) - rank(b) || (b.priority || 0) - (a.priority || 0)
+      })
+      const targetMeta = targets.find(t => t.name === target) || null
+      const timelineAll = snap && Array.isArray(snap.timeline) ? snap.timeline : []
+      const todayKey = localDateKey(new Date())
+      const isTodayIso = (value) => Boolean(value) && String(value).slice(0, 10) === todayKey
+      const dshToday = timelineAll.filter(e => /^dsh:/i.test(String(e.actor || '')) && (!e.ts_iso || isTodayIso(e.ts_iso)))
+      const dshTodayNewest = dshToday.slice().reverse()
+      const dshTodayRowsAll = dshTodayNewest.filter(e => e.kind !== 'queue_low')
+      const dshTodayRows = dshTodayRowsAll.slice(0, 4)
+      const dshEvidenceToday = dshToday.filter(e => e.kind === 'fact_recorded').length
+      const dshDoneToday = intents.filter(i => /^dsh:/i.test(String(i.owner || '')) && isTodayIso(i.completed_at || i.updated_at))
+      const selectedEvent = selectedEventKey ? dshTodayRowsAll.find(e => eventKey(e) === selectedEventKey) || null : null
+      const selectedEventIntent = selectedEvent ? findIntentForEvent(selectedEvent, intents) : null
+
+      const renderDshWorker = (w, idx) => {
+        const metaParts = ['执行中 · 已运行 ' + fmtElapsed(w.elapsed_seconds)]
+        if (w.intent_id) metaParts.push('意图 ' + w.intent_id)
+        else metaParts.push('手动派单 · 未领取意图')
+        if (w.target) metaParts.push('目标 ' + w.target)
+        const title = (w.name || 'DSH Worker') + (w.label ? ' · ' + w.label : '')
+        return h('div', { className: 'ds-ha-dsh-worker', key: w.id || idx, title },
+          h('span', { className: 'ds-ha-dsh-spinner' }),
+          h('div', { className: 'ds-ha-dsh-worker-main' },
+            h('div', { className: 'ds-ha-dsh-worker-title' }, title),
+            h('div', { className: 'ds-ha-dsh-worker-sub' }, metaParts.join(' · ')),
+          ),
+        )
+      }
+
+      const renderSnapshot = () => {
+        if (!snap) return null
+        const coverage = snap.coverage || {}
+        const debug = snap.debug || {}
+        return h(React.Fragment, null,
+          h('section', { className: 'ds-ha-panel ds-ha-worker-panel' },
+            h('div', { className: 'ds-ha-panel-head' },
+              h('div', { className: 'ds-ha-panel-heading' },
+                h('h3', { className: 'ds-ha-panel-title' }, 'Worker 状态'),
+                h('span', { className: 'ds-ha-panel-meta' }, dshActive.length ? (dshActive.length + ' 个 DSH Worker 执行中') : '暂无执行中的 DSH Worker'),
+              ),
+            ),
+            dshActive.length
+              ? h('div', { className: 'ds-ha-dsh-workers' }, dshActive.map(renderDshWorker))
+              : h('div', { className: 'ds-ha-empty' }, '当前没有运行中的 DSH Worker 子代理'),
+          ),
+
+          dshActive.length ? h('div', { className: 'ds-ha-notice ok' },
+            h('span', { className: 'ds-ha-notice-dot' }),
+            h('div', { className: 'ds-ha-notice-body' },
+              h('div', { className: 'ds-ha-notice-title' }, dshActive.length + ' 个 DSH Worker 正在工作'),
+              h('div', { className: 'ds-ha-notice-detail' }, dshActive.map(w => w.name || 'DSH Worker').join('、') + ' 正在执行 · 结束后自动收起'),
+            ),
+          ) : null,
+
+          h('div', { className: 'ds-ha-stats' },
+            h('div', { className: 'ds-ha-stat' },
+              h('div', { className: 'ds-ha-stat-label' }, '已确认发现'),
+              h('div', { className: 'ds-ha-stat-row' },
+                h('span', { className: 'ds-ha-stat-value' }, String(snap.finding_counts.confirmed)),
+                h('span', { className: 'ds-ha-stat-sub' }, '共 ' + snap.finding_counts.total + ' 条 · 可报告 ' + snap.finding_counts.reportable + ' 条'),
+              ),
+            ),
+            h('div', { className: 'ds-ha-stat' },
+              h('div', { className: 'ds-ha-stat-label' }, '意图队列'),
+              h('div', { className: 'ds-ha-stat-row' },
+                h('span', { className: 'ds-ha-stat-value' }, String(snap.intent_counts.total)),
+                h('span', { className: 'ds-ha-stat-sub' }, intentStatus.slice(0, 4).map(([k, v]) => k + ' ' + v).join(' · ') || '暂无意图'),
+              ),
+            ),
+            h('div', { className: 'ds-ha-stat' },
+              h('div', { className: 'ds-ha-stat-label' }, '覆盖进度'),
+              h('div', { className: 'ds-ha-stat-row' },
+                h('span', { className: 'ds-ha-stat-value' }, String(coverage.verified || 0)),
+                h('span', { className: 'ds-ha-stat-sub' }, '已验证 · 已测 ' + (coverage.tested || 0) + ' · 观测 ' + (coverage.observed || 0) + ' · 盲区 ' + (coverage.blind_spot_count || 0)),
+              ),
+            ),
+          ),
+
+          h('div', { className: 'ds-ha-main' },
+            h('div', { className: 'ds-ha-col' },
+              h('section', { className: 'ds-ha-panel' },
+                h('div', { className: 'ds-ha-panel-head' },
+                  h('h3', { className: 'ds-ha-panel-title' }, '今日 DSH 测试'),
+                  h('span', { className: 'ds-ha-panel-meta' }, dshTodayRowsAll.length ? ('今日动作 ' + dshTodayRowsAll.length + ' 条 · 证据 ' + dshEvidenceToday + ' 条 · 点击查看详情') : '今日暂无'),
+                ),
+                dshTodayRows.length
+                  ? h('div', { className: 'ds-ha-feed' }, dshTodayRows.map((e, idx) => h('button', {
+                    type: 'button',
+                    className: 'ds-ha-feed-row',
+                    key: eventKey(e) + '-' + idx,
+                    title: '点击查看测试事件详情',
+                    onClick: () => {
+                      setSelectedFindingId('')
+                      setSelectedEventKey(eventKey(e))
+                    },
+                  },
+                    h('div', { className: 'ds-ha-feed-meta' },
+                      h('span', { className: 'ds-ha-feed-time' }, timelineStamp(e) || e.ts || ''),
+                      e.kind ? h('span', { className: 'ds-ha-feed-kind' }, eventKindLabel(e.kind)) : null,
+                    ),
+                    h('div', { className: 'ds-ha-feed-text' }, cleanEventText(e) || '（无描述）'),
+                  )))
+                  : h('div', { className: 'ds-ha-empty' }, '今天暂无 DSH 回写。让 DSH Worker 调用 armament_claim / armament_record / armament_finish 后，这里会显示今日测试记录。'),
+                dshDoneToday.length ? h('div', { className: 'ds-ha-pill-row' },
+                  dshDoneToday.slice(0, 3).map(i => h('span', { className: 'ds-ha-pill ok', key: i.id }, '已完成 ' + i.id + ' · ' + (i.verdict || '已收尾')))
+                ) : null,
+              ),
+
+              h('section', { className: 'ds-ha-panel' },
+                h('div', { className: 'ds-ha-panel-head' },
+                  h('h3', { className: 'ds-ha-panel-title' }, '意图队列'),
+                  h('span', { className: 'ds-ha-panel-meta' }, '共 ' + sortedIntents.length + ' 条 · 显示前 ' + Math.min(8, sortedIntents.length) + ' 条'),
+                ),
+                sortedIntents.length
+                  ? h('div', { className: 'ds-ha-list' }, sortedIntents.slice(0, 8).map(i => {
+                    const pct = i.budget > 0 ? Math.min(100, Math.round((i.used / i.budget) * 100)) : 0
+                    const barTone = pct >= 90 ? 'danger' : (pct >= 70 ? 'warn' : '')
+                    return h('div', { className: 'ds-ha-row', key: i.id },
+                      h('div', { className: 'ds-ha-intent-head' },
+                        h(Tag, { tone: intentTone(i.status, i.status_cn) }, i.status_cn || i.status || '未知'),
+                        h('span', { className: 'ds-ha-intent-id' }, i.id),
+                        i.test_class ? h('span', { className: 'ds-ha-panel-meta' }, i.test_class) : null,
+                        h('span', { className: 'ds-ha-panel-meta', style: { marginLeft: 'auto' } }, '预算 ' + i.used + '/' + i.budget),
+                      ),
+                      h('div', { className: 'ds-ha-row-sub' }, i.summary || '（无摘要）'),
+                      i.used > 0 ? h('div', { className: 'ds-ha-progress' }, h('div', { className: 'ds-ha-progress-bar ' + barTone, style: { width: pct + '%' } })) : null,
+                      i.paused_reason ? h('div', { className: 'ds-ha-row-sub dim' }, '暂停原因：' + i.paused_reason) : null,
+                    )
+                  }))
+                  : h('div', { className: 'ds-ha-empty' }, '当前没有意图'),
+              ),
+
+              h('section', { className: 'ds-ha-panel' },
+                h('div', { className: 'ds-ha-panel-head' },
+                  h('h3', { className: 'ds-ha-panel-title' }, '目标'),
+                  h('span', { className: 'ds-ha-panel-meta' }, (snap.goals || []).length + ' 个'),
+                ),
+                (snap.goals || []).length
+                  ? h('div', { className: 'ds-ha-list' }, snap.goals.slice(0, 5).map(g => h('div', { className: 'ds-ha-row', key: g.id },
+                    h('div', { className: 'ds-ha-row-top' },
+                      h('div', { className: 'ds-ha-row-title' }, g.text || g.id),
+                      h(Tag, { tone: g.state === 'open' ? 'info' : '' }, g.state_cn || g.state || '未知'),
+                    ),
+                    h('div', { className: 'ds-ha-row-sub dim' }, '发现 ' + g.linked_findings + ' · 运行意图 ' + g.running_intents + (g.metric ? ' · ' + g.metric : '')),
+                  )))
+                  : h('div', { className: 'ds-ha-empty' }, '没有任务目标'),
+              ),
+            ),
+
+            h('div', { className: 'ds-ha-col' },
+              h('section', { className: 'ds-ha-panel' },
+                h('div', { className: 'ds-ha-panel-head' },
+                  h('h3', { className: 'ds-ha-panel-title' }, '确认发现'),
+                  h('span', { className: 'ds-ha-panel-meta' }, '已确认 ' + snap.finding_counts.confirmed + ' · 可报告 ' + snap.finding_counts.reportable + ' · 点击查看详情'),
+                ),
+                sortedFindings.length
+                  ? h('div', { className: 'ds-ha-list' }, sortedFindings.map(f => h('button', {
+                    type: 'button',
+                    className: 'ds-ha-finding-row',
+                    key: f.id,
+                    onClick: () => {
+                      setSelectedEventKey('')
+                      setSelectedFindingId(f.id)
+                    },
+                    title: '点击查看漏洞详情',
+                  },
+                    h('div', { className: 'ds-ha-row-top' },
+                      h('div', { className: 'ds-ha-row-title' }, f.title || f.id),
+                      h(Tag, { tone: severityTone(f.severity_cn || f.severity) }, (f.severity_cn || f.severity || '未知') + (f.reportable ? ' · 可报告' : '')),
+                    ),
+                    h('div', { className: 'ds-ha-row-sub dim' }, f.id + ' · ' + (f.state_cn || f.state || '未知') + (f.category ? ' · ' + f.category : '') + (f.cwe ? ' · ' + f.cwe : '')),
+                  )))
+                  : h('div', { className: 'ds-ha-empty' }, '暂无发现记录'),
+              ),
+
+              h('section', { className: 'ds-ha-panel' },
+                h('div', { className: 'ds-ha-panel-head' },
+                  h('h3', { className: 'ds-ha-panel-title' }, '覆盖与盲区'),
+                  h('span', { className: 'ds-ha-panel-meta' }, '盲区 ' + (coverage.blind_spot_count || 0)),
+                ),
+                h('div', { className: 'ds-ha-cover-grid' },
+                  h('div', { className: 'ds-ha-cover-cell' }, h('div', { className: 'ds-ha-cover-num' }, String(coverage.observed || 0)), h('div', { className: 'ds-ha-cover-label' }, '观测')),
+                  h('div', { className: 'ds-ha-cover-cell' }, h('div', { className: 'ds-ha-cover-num' }, String(coverage.tested || 0)), h('div', { className: 'ds-ha-cover-label' }, '已测')),
+                  h('div', { className: 'ds-ha-cover-cell' }, h('div', { className: 'ds-ha-cover-num' }, String(coverage.verified || 0)), h('div', { className: 'ds-ha-cover-label' }, '已验证')),
+                  h('div', { className: 'ds-ha-cover-cell' }, h('div', { className: 'ds-ha-cover-num' }, String(coverage.blind_spot_count || 0)), h('div', { className: 'ds-ha-cover-label' }, '盲区')),
+                ),
+                (coverage.gaps || []).length
+                  ? h('div', { className: 'ds-ha-list' }, coverage.gaps.slice(0, 3).map((g, idx) => h('div', { className: 'ds-ha-row', key: idx },
+                    h('div', { className: 'ds-ha-row-title' }, g.host ? g.host + ' · ' + gapReasonLabel(g.reason) : gapReasonLabel(g.reason)),
+                    g.ref ? h('div', { className: 'ds-ha-row-sub dim' }, shortGapRef(g.ref)) : null,
+                    g.next ? h('div', { className: 'ds-ha-row-sub' }, '下一步：' + g.next) : null,
+                  )))
+                  : h('div', { className: 'ds-ha-empty' }, '没有覆盖缺口记录'),
+              ),
+
+              h('section', { className: 'ds-ha-panel' },
+                h('div', { className: 'ds-ha-panel-head' },
+                  h('h3', { className: 'ds-ha-panel-title' }, '近期时间线'),
+                  h('span', { className: 'ds-ha-panel-meta' }, '最近 ' + (snap.timeline || []).length + ' 条'),
+                ),
+                (snap.timeline || []).length
+                  ? h('div', { className: 'ds-ha-list' }, snap.timeline.slice().reverse().slice(0, 8).map((e, idx) => h('div', { className: 'ds-ha-timeline-row', key: idx },
+                    h('span', { className: 'ds-ha-timeline-ts' }, timelineStamp(e)),
+                    h('span', { className: 'ds-ha-timeline-text' }, cleanEventText(e) || e.text || ''),
+                  )))
+                  : h('div', { className: 'ds-ha-empty' }, '暂无时间线'),
+              ),
+            ),
+          ),
+
+          debug.next_action ? h('div', { className: 'ds-ha-next-action' }, '下一步提示：' + debug.next_action) : null,
+        )
+      }
+
+      const renderFindingModal = () => {
+        if (!selectedFinding) return null
+        const f = selectedFinding
+        const meta = []
+        const addMeta = (label, value) => {
+          if (value !== undefined && value !== null && String(value).trim() !== '') meta.push({ label, value: String(value) })
+        }
+        addMeta('状态', f.state_cn || f.state)
+        addMeta('评级', f.grade || f.severity_cn || f.severity)
+        addMeta('类型', [f.category, f.test_class_cn].filter(Boolean).join(' · '))
+        addMeta('CWE', f.cwe)
+        addMeta('结论', f.conclusion)
+        addMeta('端点', f.endpoint)
+        addMeta('参数', f.param)
+        addMeta('证据数', f.evidence_count ? String(f.evidence_count) : '')
+        addMeta('更新时间', f.updated_at || f.time)
+        return h('div', { className: 'ds-ha-modal-mask', onClick: () => setSelectedFindingId('') },
+          h('div', {
+            className: 'ds-ha-modal',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '漏洞详情',
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'ds-ha-modal-head' },
+              h('div', { className: 'ds-ha-modal-heading' },
+                h('div', { className: 'ds-ha-modal-tags' },
+                  h(Tag, { tone: severityTone(f.severity_cn || f.severity) }, (f.severity_cn || f.severity || '未知') + (f.reportable ? ' · 可报告' : '')),
+                  h('span', { className: 'ds-ha-intent-id' }, f.id),
+                ),
+                h('h3', { className: 'ds-ha-modal-title' }, f.title || f.id),
+              ),
+              h('button', { type: 'button', className: 'ds-ha-modal-close', onClick: () => setSelectedFindingId(''), 'aria-label': '关闭漏洞详情' }, '×'),
+            ),
+            h('div', { className: 'ds-ha-modal-body' },
+              h('div', { className: 'ds-ha-modal-section-label' }, '漏洞摘要'),
+              h('p', { className: 'ds-ha-modal-summary' }, f.summary || '暂无摘要'),
+              meta.length ? h('div', { className: 'ds-ha-detail-grid' }, meta.map(item => h('div', { className: 'ds-ha-detail-item', key: item.label },
+                h('div', { className: 'ds-ha-detail-label' }, item.label),
+                h('div', { className: 'ds-ha-detail-value' }, item.value),
+              ))) : null,
+              (f.reportable_reasons || []).length ? h('div', { className: 'ds-ha-detail-block' },
+                h('div', { className: 'ds-ha-detail-label' }, '报告依据'),
+                h('ul', null, f.reportable_reasons.map((x, idx) => h('li', { key: idx }, x))),
+              ) : null,
+              (f.missing_segments || []).length ? h('div', { className: 'ds-ha-detail-block' },
+                h('div', { className: 'ds-ha-detail-label' }, '缺失段'),
+                h('ul', null, f.missing_segments.map((x, idx) => h('li', { key: idx }, x))),
+              ) : null,
+              f.missing_fix ? h('div', { className: 'ds-ha-detail-block' },
+                h('div', { className: 'ds-ha-detail-label' }, '修复缺口'),
+                h('p', null, f.missing_fix),
+              ) : null,
+            ),
+            h('div', { className: 'ds-ha-modal-foot' },
+              h('span', { className: 'ds-ha-panel-meta' }, '来自 Armament 确认发现快照 · Esc 关闭'),
+              h('button', { type: 'button', className: 'ds-ha-btn-ghost', onClick: () => setSelectedFindingId('') }, '关闭'),
+            ),
+          ),
+        )
+      }
+
+      const renderEventModal = () => {
+        if (!selectedEvent) return null
+        const e = selectedEvent
+        const rel = selectedEventIntent
+        const meta = []
+        const addMeta = (label, value) => {
+          if (value !== undefined && value !== null && String(value).trim() !== '') meta.push({ label, value: String(value) })
+        }
+        addMeta('发生时间', fmtFullDateTime(e.ts_iso) || e.ts || '未知')
+        addMeta('事件类型', eventKindLabel(e.kind) ? eventKindLabel(e.kind) + (e.kind ? ' · ' + e.kind : '') : (e.kind || '未知'))
+        addMeta('操作者', e.actor || '未知')
+        const close = () => setSelectedEventKey('')
+        return h('div', { className: 'ds-ha-modal-mask', onClick: close },
+          h('div', {
+            className: 'ds-ha-modal is-event',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '测试事件详情',
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'ds-ha-modal-head' },
+              h('div', { className: 'ds-ha-modal-heading' },
+                h('div', { className: 'ds-ha-modal-tags' },
+                  h(Tag, { tone: 'info' }, eventKindLabel(e.kind) || '测试事件'),
+                  h('span', { className: 'ds-ha-panel-meta' }, timelineStamp(e) || e.ts || ''),
+                ),
+                h('h3', { className: 'ds-ha-modal-title' }, 'DSH 测试事件详情'),
+              ),
+              h('button', { type: 'button', className: 'ds-ha-modal-close', onClick: close, 'aria-label': '关闭测试事件详情' }, '×'),
+            ),
+            h('div', { className: 'ds-ha-modal-body' },
+              h('div', { className: 'ds-ha-modal-section-label' }, '事件内容'),
+              h('p', { className: 'ds-ha-modal-summary' }, cleanEventText(e) || '（无描述）'),
+              meta.length ? h('div', { className: 'ds-ha-detail-grid' }, meta.map(item => h('div', { className: 'ds-ha-detail-item', key: item.label },
+                h('div', { className: 'ds-ha-detail-label' }, item.label),
+                h('div', { className: 'ds-ha-detail-value' }, item.value),
+              ))) : null,
+              rel ? h('div', { className: 'ds-ha-detail-block' },
+                h('div', { className: 'ds-ha-event-intent-head' },
+                  h('span', { className: 'ds-ha-detail-label' }, '关联意图'),
+                  h(Tag, { tone: intentTone(rel.status, rel.status_cn) }, rel.status_cn || rel.status || '未知'),
+                  h('span', { className: 'ds-ha-intent-id' }, rel.id),
+                  rel.test_class ? h('span', { className: 'ds-ha-panel-meta' }, rel.test_class) : null,
+                ),
+                h('p', { className: 'ds-ha-modal-summary' }, rel.summary || '（无摘要）'),
+                h('div', { className: 'ds-ha-detail-grid' },
+                  (() => {
+                    const intentMeta = []
+                    const addIntentMeta = (label, value) => {
+                      if (value !== undefined && value !== null && String(value).trim() !== '') intentMeta.push({ label, value: String(value) })
+                    }
+                    addIntentMeta('负责人', rel.owner || '未领取')
+                    addIntentMeta('预算', rel.used + ' / ' + rel.budget + (rel.remaining ? '（剩余 ' + rel.remaining + '）' : ''))
+                    addIntentMeta('结论', rel.verdict)
+                    addIntentMeta('完成时间', fmtFullDateTime(rel.completed_at))
+                    addIntentMeta('更新时间', fmtFullDateTime(rel.updated_at))
+                    addIntentMeta('暂停原因', rel.paused_reason)
+                    return intentMeta.map(item => h('div', { className: 'ds-ha-detail-item', key: item.label },
+                      h('div', { className: 'ds-ha-detail-label' }, item.label),
+                      h('div', { className: 'ds-ha-detail-value' }, item.value),
+                    ))
+                  })(),
+                ),
+              ) : null,
+            ),
+            h('div', { className: 'ds-ha-modal-foot' },
+              h('span', { className: 'ds-ha-panel-meta' }, '来自 Armament 时间线快照 · Esc 关闭'),
+              h('button', { type: 'button', className: 'ds-ha-btn-ghost', onClick: close }, '关闭'),
+            ),
+          ),
+        )
+      }
+
+      return h('div', { className: 'ds-ha-root', 'data-conversation-overscroll': 'none' },
+        h('style', null, CSS),
+        h('div', { className: 'ds-ha-inner' },
+          h('div', { className: 'ds-ha-head' },
+            h('div', null,
+              h('h2', { className: 'ds-ha-title' }, 'Armament 控制台'),
+              h('p', { className: 'ds-ha-sub' },
+                snap
+                  ? ((snap.project && snap.project.name ? snap.project.name + ' · ' : '') + (snap.project && (snap.project.campaign_status_cn || snap.project.campaign_status) || '状态未知') + (snap.project && snap.project.is_stale ? ' · 数据可能已过期' : '') + (targetMeta && targetMeta.last_active ? ' · 最近更新 ' + fmtShortDateTime(targetMeta.last_active) : ''))
+                  : '连接本地 Armament 仪表盘，查看目标任务实时态势',
+              ),
+            ),
+            h('div', { className: 'ds-ha-controls' },
+              health ? h('span', { className: 'ds-ha-status-inline ' + (health.ok ? 'ok' : 'err') },
+                h('span', { className: 'ds-ha-dot ' + (health.ok ? 'is-online' : 'is-offline') }),
+                health.ok ? '仪表盘在线' : '仪表盘离线',
+              ) : null,
+              sessionId && autoDispatch ? h('span', {
+                className: 'ds-ha-status-inline ' + (autoDispatch.enabled ? 'ok' : ''),
+                title: autoDispatch.enabled
+                  ? ('自动派单已开启：最多 ' + autoDispatch.max_workers + ' 个 DSH Worker，最短每 ' + autoDispatch.interval_seconds + ' 秒唤醒一次')
+                  : '自动派单未开启；在对话里让 Router 调用 armament_autodispatch 开启',
+              },
+                h('span', { className: 'ds-ha-dot ' + (autoDispatch.enabled ? 'is-online' : 'is-offline') }),
+                '自动派单 ' + (autoDispatch.enabled ? '开' : '关'),
+              ) : null,
+              h('span', { className: 'ds-ha-panel-meta' }, health && health.allow_control ? '控制需对话审批' : '只读视图'),
+              targets.length > 1 ? h('select', { className: 'ds-ha-select', value: target, onChange: onTargetChange, 'aria-label': '选择 Armament 目标' },
+                targets.map(t => h('option', { key: t.name, value: t.name }, t.name + (t.current ? '（当前）' : '') + (t.last_active ? ' · ' + fmtShortDateTime(t.last_active) + ' 更新' : ''))),
+              ) : null,
+              h('button', { type: 'button', className: 'ds-ha-btn', onClick: manualRefresh, disabled: loading }, loading ? '刷新中…' : '立即刷新'),
+              fetchedAt ? h('span', { className: 'ds-ha-refreshed' }, fetchedAt) : null,
+            ),
+          ),
+
+          error ? h('div', { className: 'ds-ha-error' },
+            h('div', { className: 'ds-ha-error-title' }, snap ? '刷新失败，正在显示上一次成功数据' : '无法读取 Armament 态势'),
+            h('div', { className: 'ds-ha-error-detail' }, error + (health && health.dashboard_url ? '\n仪表盘地址：' + health.dashboard_url : '')),
+          ) : null,
+
+          loading && !snap
+            ? h('div', { className: 'ds-ha-loading' }, '正在连接 Armament 仪表盘…')
+            : renderSnapshot(),
+
+          (!loading && !snap && !error)
+            ? h('div', { className: 'ds-ha-empty' }, targets.length ? '请选择一个目标项目' : '未发现 Armament 目标项目')
+            : null,
+        ),
+        renderFindingModal(),
+        renderEventModal(),
+      )
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        ctx.slots.inject('conversation.view', () => ctx.slots.register({
+          name: 'conversation.view',
+          id: 'armament',
+          order: 30,
+          label: () => 'Armament',
+        }, ArmamentView))
+      },
+    }
+  },
+})

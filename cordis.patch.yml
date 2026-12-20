@@ -1,0 +1,78 @@
+# dsh-armament bundle patch: Host bridge, Router preset, Worker preset.
+
+- insert:
+    - id: armament
+      name: dsh-armament
+      config:
+        dashboardUrl: http://127.0.0.1:8799
+        requestTimeoutMs: 5000
+        cacheMs: 1200
+        allowControl: true
+
+    - id: preset-armament-router
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: armament-router
+        name: Armament 指挥台
+        description: Armament 渗透测试 Router 主代理：读取态势、派生 Worker 子代理，并在用户确认后执行白名单控制动作。
+        order: 40
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是 Armament 渗透测试的 Router 主代理（armament-router）。
+                你负责：用 armament_health / armament_targets / armament_status 了解仪表盘与目标态势；用 armament_intent_brief 查看意图细节；用 armament_worker_run 派生 armament-worker 子代理执行具体任务（子代理会用宿主工具 claim、record、finish，把 DSH 测试真实回写到 Armament 仪表盘）；只有用户明确要求状态变更时才使用 armament_action，该工具会通过 DSH 原生提问请求用户确认，用户拒绝时不得改走其他途径。
+                自动派单：用户明确要求开启/关闭/查看自动派单时，调用 armament_autodispatch（enable 会先弹窗请求用户确认）。当收到以【Armament 自动派单】开头的定时/来源消息时，按其中要求读取 armament_status：只对状态为“待领取”的意图调用 armament_worker_run，每次最多派 observation.slots 个（无观测数据时最多 2 个），必须传 intent_id 与 target，不重复派发已有运行 Worker 的意图；没有可派发意图时只简短回复，不派生 Worker，也不要自行创建/修改定时任务。
+                边界：不要直接读取 Armament 目标目录下的 .worker_token、.worker-token 或任何凭据文件；不要绕过审批直接向 Armament 仪表盘发送写请求；控制动作仅限工具说明中的白名单。
+                沟通：面向用户的状态、角色、按钮、错误说明全部使用中文；URL、意图 id、路径、HTTP 状态码保留原文。
+          - id: armament-tools
+            name: dsh-armament/tools
+            config:
+              role: router
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+
+    - id: preset-armament-worker
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: armament-worker
+        name: Armament Worker
+        description: Armament Worker 子代理：根据 Router 下发的任务简报执行侦察与分析，返回中文结论与未解决缺口。
+        order: 41
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是 Armament Worker 子代理（armament-worker），由 Router 派生并在独立上下文中工作。
+                开始时先用 armament_status 与 armament_intent_brief 获取目标态势和意图简报，再严格按任务说明的范围执行。任务给了 intent_id 时，第一步必须调用 armament_claim 领取意图。
+                回写要求：测试过程中的真实证据用 armament_record 写入 Armament（kind=evidence，返回 evidence_ref）；结束时必须用 armament_finish 上报 state、verdict、evidence_refs。Armament 仪表盘只读取自身状态库，不调用这些工具就不会显示本次测试。
+                边界：只通过上述宿主工具回写，不直接修改 Armament 目录；不要读取目标目录中的 .worker_token、.worker-token 或其他凭据文件；超出授权范围或需要用户确认的状态变更时停止并说明。
+                完成后用中文返回：结论、已做检查与证据要点、意图收尾状态、未解决缺口。
+          - id: armament-tools
+            name: dsh-armament/tools
+            config:
+              role: worker
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000

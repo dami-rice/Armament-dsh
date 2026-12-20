@@ -1,0 +1,115 @@
+# dsh-armament
+
+DeepSeek Harness（DSH）插件：把 Armament v8.4.6 的本地仪表盘接入 DSH，提供会话内全中文态势视图与面向 Router / Worker 的受控工具。
+
+## 组成
+
+- Host 插件 `dsh-armament`：提供 `armament` 服务，并注册 `/api/armament/*` 回环路由（仅访问已认证 Peer）。
+- Client 插件 `client.js`：在会话 `conversation.view` 插槽注册「Armament」页签，展示目标、横幅、KPI、角色、Worker、意图队列、覆盖盲区、阻塞、确认发现与时间线。
+- 工具子插件 `dsh-armament/tools`：由两个 Agent 预设分别挂载。
+  - `armament-router`（Armament 指挥台）：`armament_health`、`armament_targets`、`armament_status`、`armament_intent_brief`、`armament_worker_run`、`armament_autodispatch`、`armament_action`。
+  - `armament-worker`（Armament Worker）：只读态势与意图简报工具、回写工具（`armament_claim`、`armament_heartbeat`、`armament_record`、`armament_finish`）+ shell/文件/网页工具。
+- 桥接只调用 Armament 仪表盘 HTTP API，不读取目标目录里的 `.worker_token` 等凭据文件；返回前按白名单裁剪字段，移除证据路径、LLM 运行时配置等内部信息。
+
+## Worker 回写（0.1.4 修复仪表盘看不到 DSH 测试）
+
+- 仪表盘只读 Armament 目标目录里的状态库，DSH 会话本身不是它的数据源。Worker 子代理通过宿主工具把结果写入 Armament 的官方 `body_api`：
+  - `armament_claim` → 仪表盘 `POST /api/dsh/claim` → `body_api.intent_claim`，将意图 owner 设为 `dsh:<worker>`，状态变为 running。
+  - `armament_record` → `POST /api/dsh/record` → `body_api.record(kind=evidence|fact)`，写入 `evidence/body/BR-*.json` 并触发事件。
+  - `armament_heartbeat` → `POST /api/dsh/heartbeat` → `body_api.intent_heartbeat`。
+  - `armament_finish` → `POST /api/dsh/finish` → `body_api.intent_finish`，意图变为 done/exhausted/blocked 并在时间线留痕。
+- owner 标识由 DSH 宿主从 `exec.agent` 推导（不接收模型伪造的 target/owner/token）；不向 DSH 暴露任何 Armament 角色 token。写入仍受 `allowControl` 总开关控制。
+- `armament_worker_run` 的提示词与 Worker 预设已要求：有 `intent_id` 时先 claim、测试中 record、结束前 finish，否则仪表盘不会出现该次测试记录。
+
+## 可见性修复（0.1.5）
+
+- 目标下拉框与标题副行显示各目标的 `last_active`（如 `12-20 14:53 更新`），避免只看到目标名里的创建日期 `20261219` 而误以为没有今天的测试。
+- 左栏顶部新增「今日 DSH 测试记录」卡片：只汇总今天 `dsh:` Worker 的 `armament_claim` / `armament_record` / `armament_finish` 事件、证据条数与已完成意图；日期由快照 `ts_iso` 与意图 `completed_at` 判断。
+- 时间线透传 `ts_iso`，跨天事件显示 `MM-DD HH:MM`，当日事件显示 `HH:MM`。
+
+## 布局重排（0.1.6–0.1.7）
+
+- `Worker 状态` 提升为标题下方第一块内容：5 个 Worker 横向卡片展示在线/空闲/执行中与当前意图，Planner/Verifier/Watchdog 收进同一行状态 chips。
+- 精简视觉层级：去掉重复彩色 pill 与嵌套边框，统一卡片圆角/分隔线/字号；KPI 合并为一条三列统计栏；列表改为轻量分隔行。
+- 主内容保持两列：左列今日 DSH 测试、需要你处理、意图队列、目标；右列确认发现、覆盖与盲区、近期时间线；目标选择与刷新收进标题右侧。
+
+## 漏洞详情与处置入口（0.1.8）
+
+- 移除「需要你处理」阻塞卡片：需要处置时直接在 DSH 对话框让 Agent 调用 `armament_action`，经 DSH 原生确认弹窗批准后执行。
+- 「确认发现」条目可点击，弹出漏洞详情（标题、摘要、评级/状态/类型/CWE/结论/端点/参数/证据数/更新时间，以及报告依据、缺失段、修复缺口）。快照白名单新增这些字段，仍不返回 `evidence_paths`。
+
+## 今日测试详情与只读收敛（0.1.9）
+
+- 「今日 DSH 测试」每条记录可点击，弹窗展示完整事件内容、发生时间、事件类型、操作者；能匹配到意图时附带意图状态、摘要、负责人、预算、结论与时间。
+- 顶部提示横幅不再渲染「提醒 Planner 补单」等操作项：页面只做只读展示，需提醒 Planner / 追加预算 / 暂停意图等处置统一在对话中由 Agent 调用 `armament_action` 并经原生弹窗确认。
+
+## 一对话一项目（0.2.0）
+
+- 每个 DSH 会话通过 `conversation.view` 的 `sessionId` 绑定一个 Armament 目标项目，映射持久化在 `~/.dsh/armament/session-bindings.json`；首次打开自动绑定全局 current 目标，切换目标只更新当前对话。
+- 新增 `/api/armament/session`（GET 获取并自动绑定 / POST 切换绑定）；`/api/armament/snapshot` 与 `/api/armament/stream` 支持 `session` 参数，按会话解析项目并只返回该对话派出的 DSH Worker。
+- `armament_status` / `armament_intent_brief` / `armament_worker_run` / `armament_action` 以及 Worker 回写工具默认跟随调用会话绑定的项目；`armament_worker_run` 会把目标写进 Worker 提示词，要求子代理显式传 target。
+
+## 自动派单（0.3.0）
+
+- 新增 Router 工具 `armament_autodispatch(action=status|enable|disable)`：用户明确要求时开启/关闭/查看当前对话的自动派单；`enable` 先经 DSH 原生弹窗确认，再为当前会话创建一个绑定到该会话的 DSH Schedule 任务，映射持久化在 `~/.dsh/armament/auto-dispatch.json`。
+- DSH 会话是回合制的，不会因为队列里出现待领取意图就自动唤醒 Router。0.3.0 新增宿主侧 `AutoDispatchManager`：默认每 15 秒用轻量 HTTP 检查已开启会话的 Armament 快照；只有当存在“待领取”（`proposed`）意图、该意图没有运行中的 DSH Worker、且自动派发并发未满（默认最多 2 个、节流默认 60 秒）时，才通过 `ctx.schedule.submit()` 向该会话的 Schedule 任务提交一条来源观测。Schedule 服务随后把存储的派单指令和观测数据投递到会话收件箱，Router 被唤醒并在对话框中自动调用 `armament_worker_run` 派发 Worker。队列为空或并发已满时不消耗模型回合。
+- Schedule 任务本身保留每天一次的兜底 recurrence（`every_seconds=86400`），真实触发由宿主条件投递驱动；在 DSH「自动化任务」页面可见，也可由用户暂停/删除（删除后插件会自动停用本地自动派单）。
+- `armament_worker_run` 增加防重复/状态保护：指定 `intent_id` 时先查当前会话是否有同意图运行中的 DSH Worker；并在目标快照里校验该意图仍为“待领取”，否则不派生 Worker。
+- 新增只读接口 `GET /api/armament/autodispatch?session=...`（`state=1` 附带当前待领取/运行中数量）；Armament 页签顶部显示「自动派单 开/关」小状态，不提供页面写按钮，开关仍走对话确认。
+- Router 预设提示词补充自动派单行为约束：收到【Armament 自动派单】消息时只对“待领取”意图调用 `armament_worker_run`，不重复派发、不自行改定时任务。
+
+## 健康文本清理（0.1.13）
+
+- `armament_health` 的快照文本同步清理：不再输出 Planner/Verifier/Watchdog、旧角色槽位与旧版待派单横幅，只保留目标、发现、意图、覆盖、DSH Worker 与待处理项。
+
+## 独立分支清理（0.1.12）
+
+- 清理 DSH 页签中的旧 Armament 角色残留：移除旧角色槽位卡片/统计脚注、Planner/Verifier 状态 chips、旧版 Planner 待派单横幅及其样式与渲染代码。
+- Worker 面板现在只展示 DSH Worker 子代理：执行中显示蓝色卡片，空闲时显示空状态；绿色横幅只在有 DSH Worker 执行时出现，结束后自动收起。
+
+## 横幅同步（0.1.11）
+
+- DSH Worker 执行中时，横幅同步切换为「N 个 DSH Worker 正在工作」，并注明 Armament 旧角色队列统计不含 DSH 子代理，避免顶部与横幅互相矛盾。
+
+## DSH Worker 实时可见性与看门狗收敛（0.1.10）
+
+- `armament_worker_run` 派生的 DSH Worker 子代理会在插件内登记运行态，经快照的 `dsh_workers` 返回并在「Worker 状态」面板置顶展示（名称、任务短标题、已运行时间、目标、意图/手动派单），结束时自动收敛；手动派单（未带 `intent_id`）也能显示“正在工作”，不再只读 Armament 的 5 个旧角色槽位。
+- 旧 Armament 角色槽位只在确实有执行中槽位时展示卡片，空闲时折叠为一行说明；修复 planner `queue` 为对象时被误归一化为 `0` 的问题，并正确归一化 `idle_workers`/`online_workers`/`running_workers` 列表长度。
+- 移除 Watchdog chip：`host_watch` 属于旧 Armament Python 角色运行时的看门狗（campaign tick、旧角色租约与唤醒），DSH Super-agent 子代理生命周期不依赖它，显示“未运行”只会误导；后端字段仍保留兼容。
+
+## 控制动作与审批
+
+`armament_action` 只允许 5 个动作：`intent_budget`、`intent_pause`、`worker_add`、`planner_remind`、`mission_update`。调用时先通过 DSH 原生 `userQuestions.ask` 请求用户确认；用户同意后签发 120 秒有效、只能使用一次的 `action_ref` 并立即执行，执行结果写入 `~/.dsh/armament/audit.jsonl`。
+
+`/api/armament/action` 是 POST handler 路由（不用仅支持 GET/HEAD 的 `resource`），没有有效 `actionRef` 时返回 `403 APPROVAL_REQUIRED`。`/api/project/*`、`/api/trash/*`、`/api/role/rotate` 永不代理。`allowControl: false` 可整体禁用控制动作。
+
+## 配置
+
+在 `cordis.patch.yml` 的 `armament` 行调整：
+
+```yaml
+- id: armament
+  config:
+    dashboardUrl: http://127.0.0.1:8799
+    requestTimeoutMs: 5000
+    cacheMs: 1200
+    allowControl: true
+    # 可选：自动派单状态文件与宿主巡检间隔（毫秒）
+    # autoDispatchFile: C:\Users\<你>\.dsh\armament\auto-dispatch.json
+    # autoDispatchPollMs: 15000
+```
+
+## 本地测试
+
+```powershell
+node --test tests/bridge.test.mjs
+node --check index.js; node --check service.js; node --check autodispatch.js; node --check tools.js; node --check client.js
+```
+
+## 当前版本限制（P1 待补）
+
+- 当前实现是可安装、可验证的首版：真实仪表盘快照、全中文视图、工具注册、Worker 派生、按会话绑定项目、宿主条件触发自动派单、带审批的白名单控制动作已打通。
+- 已在 DSH 0.3.0-rc.4 实测：`Armament 指挥台` / `Armament Worker` 预设挂载、`armament_health` 工具、`armament_worker_run` 派生 Worker、`armament_action` 原生确认弹窗（取消分支不发送写请求）、会话 `Armament` 页签渲染真实快照。
+- 自动派单依赖 DSH 宿主运行和宿主 Schedule 服务；DSH 关闭时不巡检。每会话的自动派单任务本身保留每天一次的兜底触发，若当天队列为空会唤醒一次 Router 做空检查。
+- 完整事件网关（SSE 事件持久化/断线重放、多 Worker 对账、完整投递留痕）、Worker 崩溃/跨进程冷恢复、宿主内 token 换取全链路、原生 approval 深度整合和页面内控制按钮仍属于后续迭代。
+- 工具目前只返回文本摘要；`/api/armament/stream` 已提供基础 SSE 摘要流，前端页签使用 2 秒轮询。

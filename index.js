@@ -1,0 +1,340 @@
+/**
+ * dsh-armament Host half: owns the bridge service and its loopback HTTP routes.
+ * The Client half (client.js) renders the Armament view; the tools half
+ * (tools.js) is mounted inside the Armament presets.
+ */
+import { ArmamentService, BridgeError, normalizeTargets } from './service.js'
+import { AutoDispatchManager } from './autodispatch.js'
+
+export const name = 'armament'
+export const inject = ['webServer']
+
+export function apply(ctx, config = {}) {
+  const service = new ArmamentService({
+    dashboardUrl: config.dashboardUrl ?? 'http://127.0.0.1:8799',
+    requestTimeoutMs: config.requestTimeoutMs ?? 5000,
+    cacheMs: config.cacheMs ?? 1200,
+    allowControl: config.allowControl !== false,
+    auditFile: config.auditFile,
+    bindingsFile: config.bindingsFile,
+    logger: ctx.logger,
+  })
+  const autoDispatch = new AutoDispatchManager({
+    service,
+    getSchedule: () => (typeof ctx.get === 'function' ? ctx.get('schedule') : undefined) ?? ctx.schedule,
+    file: config.autoDispatchFile,
+    pollMs: config.autoDispatchPollMs,
+    logger: ctx.logger,
+  })
+  service.autoDispatch = autoDispatch
+
+  ctx.provide('armament', service)
+
+  const sendJson = (res, status, payload) => {
+    if (res.headersSent || res.destroyed) return
+    const body = JSON.stringify(payload)
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': Buffer.byteLength(body),
+    })
+    res.end(body)
+  }
+
+  const sendError = (res, error) => {
+    if (error instanceof BridgeError) {
+      sendJson(res, error.status ?? 502, { ok: false, error: error.code, message: error.message })
+      return
+    }
+    ctx.logger?.warn?.(`dsh-armament: request failed: ${error?.stack ?? error}`)
+    sendJson(res, 500, { ok: false, error: 'INTERNAL_ERROR', message: String(error?.message ?? error) })
+  }
+
+  const readJsonBody = (req, limit = 32 * 1024) => new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > limit) {
+        reject(new BridgeError('BODY_TOO_LARGE', `请求体超过 ${limit} 字节限制`, 413))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim()
+      if (!raw) return resolve({})
+      try {
+        const parsed = JSON.parse(raw)
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new BridgeError('BAD_REQUEST', '请求体必须是 JSON 对象', 400))
+          return
+        }
+        resolve(parsed)
+      } catch {
+        reject(new BridgeError('BAD_REQUEST', '请求体不是合法 JSON', 400))
+      }
+    })
+    req.on('error', (error) => reject(new BridgeError('BAD_REQUEST', `读取请求体失败：${error?.message ?? error}`, 400)))
+  })
+
+  const register = (route, label) => {
+    const disposer = ctx.webServer.register(route)
+    if (typeof ctx.effect === 'function') ctx.effect(() => disposer, label)
+    return disposer
+  }
+
+  register({
+    kind: 'exact',
+    path: '/api/armament/health',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader?.('allow', 'GET, HEAD')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 GET' })
+        return
+      }
+      try {
+        const payload = await service.health()
+        sendJson(res, 200, payload)
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/health')
+
+  register({
+    kind: 'exact',
+    path: '/api/armament/targets',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader?.('allow', 'GET, HEAD')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 GET' })
+        return
+      }
+      try {
+        const fresh = new URL(req.url ?? '/', 'http://dsh.invalid').searchParams.get('fresh') === '1'
+        sendJson(res, 200, await service.targets({ fresh }))
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/targets')
+
+  register({
+    kind: 'exact',
+    path: '/api/armament/session',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        try {
+          const url = new URL(req.url ?? '/', 'http://dsh.invalid')
+          const sessionId = url.searchParams.get('session') ?? ''
+          if (!sessionId.trim()) {
+            sendJson(res, 400, { ok: false, error: 'NO_SESSION', message: '缺少 session 参数' })
+            return
+          }
+          sendJson(res, 200, { ok: true, ...(await service.sessionInfo(sessionId)) })
+        } catch (error) {
+          sendError(res, error)
+        }
+        return
+      }
+      if (req.method !== 'POST') {
+        res.setHeader?.('allow', 'GET, HEAD, POST')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 GET/POST' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const sessionId = typeof body.session === 'string' ? body.session : ''
+        const target = typeof body.target === 'string' ? body.target : ''
+        if (!sessionId.trim()) {
+          sendJson(res, 400, { ok: false, error: 'NO_SESSION', message: '缺少 session' })
+          return
+        }
+        if (!target.trim()) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_PARAMS', message: '缺少 target' })
+          return
+        }
+        const bound = await service.bindSession(sessionId, target)
+        await autoDispatch.syncTarget(sessionId, bound.target_name || target).catch(() => {})
+        sendJson(res, 200, { ok: true, ...bound })
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/session')
+
+  register({
+    kind: 'exact',
+    path: '/api/armament/autodispatch',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader?.('allow', 'GET, HEAD')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 GET' })
+        return
+      }
+      try {
+        const url = new URL(req.url ?? '/', 'http://dsh.invalid')
+        const sessionId = url.searchParams.get('session') ?? ''
+        if (!sessionId.trim()) {
+          sendJson(res, 400, { ok: false, error: 'NO_SESSION', message: '缺少 session 参数' })
+          return
+        }
+        const withState = url.searchParams.get('state') === '1'
+        sendJson(res, 200, await autoDispatch.status(sessionId, { withState }))
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/autodispatch')
+
+  register({
+    kind: 'exact',
+    path: '/api/armament/snapshot',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader?.('allow', 'GET, HEAD')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 GET' })
+        return
+      }
+      try {
+        const url = new URL(req.url ?? '/', 'http://dsh.invalid')
+        const target = url.searchParams.get('t') ?? undefined
+        const sessionId = url.searchParams.get('session') ?? ''
+        const fresh = url.searchParams.get('fresh') === '1'
+        sendJson(res, 200, { ok: true, snapshot: await service.snapshot(target, { fresh, sessionId }) })
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/snapshot')
+
+  // POST action routes must use a Node handler: `resource` only admits GET/HEAD.
+  register({
+    kind: 'exact',
+    path: '/api/armament/action',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        res.setHeader?.('allow', 'POST')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 POST' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const actionRef = typeof body.actionRef === 'string' ? body.actionRef : ''
+        if (!actionRef) {
+          sendJson(res, 403, {
+            ok: false,
+            error: 'APPROVAL_REQUIRED',
+            message: '控制操作必须由已获用户批准的一次性 actionRef 触发；当前页面为只读视图。',
+          })
+          return
+        }
+        const outcome = await service.executeActionRef(actionRef)
+        sendJson(res, 200, outcome)
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/action')
+
+  register({
+    kind: 'exact',
+    path: '/api/armament/stream',
+    auth: 'required',
+    handler(req, res) {
+      if (req.method !== 'GET') {
+        res.setHeader?.('allow', 'GET')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 GET' })
+        return
+      }
+      const url = new URL(req.url ?? '/', 'http://dsh.invalid')
+      const target = url.searchParams.get('t') ?? undefined
+      const sessionId = url.searchParams.get('session') ?? ''
+      const requested = Number(url.searchParams.get('interval') ?? 2000)
+      const intervalMs = Number.isFinite(requested) ? Math.min(10000, Math.max(1000, Math.floor(requested))) : 2000
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+        connection: 'keep-alive',
+        'x-accel-buffering': 'no',
+      })
+      res.flushHeaders?.()
+      let closed = false
+      let busy = false
+      let timer = null
+      let kickoff = null
+      const send = (event, data) => {
+        if (closed || res.destroyed) return
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+      }
+      const cleanup = () => {
+        if (closed) return
+        closed = true
+        if (timer) clearInterval(timer)
+        if (kickoff) clearTimeout(kickoff)
+        if (!res.destroyed) res.end()
+      }
+      req.on('close', cleanup)
+      res.on('close', cleanup)
+      send('hello', { ok: true, plugin: 'dsh-armament', interval_ms: intervalMs, session_id: sessionId })
+      const tick = async () => {
+        if (closed || busy) return
+        busy = true
+        try {
+          const snapshot = await service.snapshot(target, { sessionId })
+          send('snapshot', {
+            ok: true,
+            generated_at: snapshot.generated_at,
+            target_name: snapshot.target_name,
+            session_id: snapshot.session_id || sessionId,
+            source_schema: snapshot.source_schema,
+            banner: snapshot.banner,
+            project: snapshot.project,
+            finding_counts: snapshot.finding_counts,
+            intent_counts: snapshot.intent_counts,
+            roles: snapshot.roles,
+            coverage: {
+              observed: snapshot.coverage.observed,
+              tested: snapshot.coverage.tested,
+              verified: snapshot.coverage.verified,
+              blind_spot_count: snapshot.coverage.blind_spot_count,
+            },
+            dsh_workers: snapshot.dsh_workers || [],
+            debug: snapshot.debug,
+          })
+        } catch (error) {
+          if (error instanceof BridgeError && error.status === 403) {
+            send('error', { ok: false, error: error.code, message: error.message })
+            cleanup()
+            return
+          }
+          send('error', { ok: false, error: error instanceof BridgeError ? error.code : 'INTERNAL_ERROR', message: error?.message ?? String(error) })
+        } finally {
+          busy = false
+        }
+      }
+      kickoff = setTimeout(() => { void tick() }, 100)
+      timer = setInterval(() => { void tick() }, intervalMs)
+    },
+  }, 'armament: /api/armament/stream')
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => {
+      autoDispatch.start()
+      return () => autoDispatch.stop()
+    }, 'armament: auto-dispatch')
+  } else {
+    autoDispatch.start()
+  }
+
+  // Keep normalizeTargets exported from this module's import graph for tests.
+  void normalizeTargets
+}
