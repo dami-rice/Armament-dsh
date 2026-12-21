@@ -1,0 +1,114 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "recon-coverage/v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "target",
+    "assets_total",
+    "endpoints_total",
+    "endpoints_tested",
+    "params_total",
+    "params_tested",
+    "out_of_scope_refs",
+    "gaps",
+    "coverage_ratio"
+  ],
+  "properties": {
+    "schema": {
+      "const": "recon-coverage/v1"
+    },
+    "target": {
+      "type": "string"
+    },
+    "assets_total": {
+      "type": "integer"
+    },
+    "endpoints_total": {
+      "type": "integer"
+    },
+    "endpoints_reached": {
+      "type": "integer"
+    },
+    "endpoints_tested": {
+      "type": "integer"
+    },
+    "endpoints_with_params": {
+      "type": "integer"
+    },
+    "params_total": {
+      "type": "integer"
+    },
+    "params_tested": {
+      "type": "integer"
+    },
+    "out_of_scope_refs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref",
+          "source",
+          "reason"
+        ]
+      }
+    },
+    "unknown": {
+      "type": "array"
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "next": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "reason",
+          "next"
+        ]
+      }
+    },
+    "coverage_ratio": {
+      "type": "object",
+      "required": [
+        "endpoints",
+        "params"
+      ],
+      "properties": {
+        "endpoints": {
+          "type": "number"
+        },
+        "params": {
+          "type": "number"
+        }
+      }
+    }
+  }
+}

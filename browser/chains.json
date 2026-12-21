@@ -1,0 +1,21 @@
+{
+  "schema": "browser-chains/v1",
+  "chains": [
+    {
+      "id": "home-flow",
+      "goal": "首页与登录入口可见性",
+      "steps": [
+        {"method": "GET", "url": "/", "note": "首页"},
+        {"method": "GET", "url": "/login", "note": "登录页"}
+      ]
+    },
+    {
+      "id": "actuator-flow",
+      "goal": "管理端点可见性",
+      "steps": [
+        {"method": "GET", "url": "/actuator", "note": "actuator 索引"},
+        {"method": "GET", "url": "/actuator/health", "note": "健康检查"}
+      ]
+    }
+  ]
+}

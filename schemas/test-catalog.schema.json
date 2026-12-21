@@ -1,0 +1,122 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "test-catalog/v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "tests"
+  ],
+  "properties": {
+    "schema": {
+      "const": "test-catalog/v1"
+    },
+    "version": {
+      "type": "string"
+    },
+    "tests": {
+      "type": "array",
+      "minItems": 10,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "test_class",
+          "name",
+          "polarity",
+          "applicable",
+          "expected_signal",
+          "ruled_out_signal",
+          "risk",
+          "gate",
+          "budget",
+          "canary_ref",
+          "oracle",
+          "card"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "test_class": {
+            "enum": [
+              "sqli",
+              "xss",
+              "ssrf",
+              "idor",
+              "traversal",
+              "cmdi"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "polarity": {
+            "enum": [
+              "positive",
+              "negative"
+            ]
+          },
+          "applicable": {
+            "type": "object",
+            "required": [
+              "methods",
+              "locations"
+            ],
+            "properties": {
+              "methods": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "locations": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "content_types": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "expected_signal": {
+            "type": "string"
+          },
+          "ruled_out_signal": {
+            "type": "string"
+          },
+          "risk": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "gate": {
+            "type": "string"
+          },
+          "budget": {
+            "type": "integer"
+          },
+          "canary_ref": {
+            "type": "string"
+          },
+          "oracle": {
+            "type": "string"
+          },
+          "canary": {
+            "type": "object"
+          },
+          "card": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

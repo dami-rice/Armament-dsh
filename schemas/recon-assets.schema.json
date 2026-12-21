@@ -1,0 +1,58 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "recon-assets/v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "target",
+    "items"
+  ],
+  "properties": {
+    "schema": {
+      "const": "recon-assets/v1"
+    },
+    "target": {
+      "type": "string"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "hosts",
+          "kind",
+          "source",
+          "evidence"
+        ]
+      }
+    }
+  }
+}

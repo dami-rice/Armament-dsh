@@ -1,0 +1,335 @@
+{
+  "schema": "test-catalog/v1",
+  "version": "5.2.0",
+  "tests": [
+    {
+      "id": "sqli.error",
+      "test_class": "sqli",
+      "name": "SQLi 错误签名+布尔差异（positive）",
+      "polarity": "positive",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "body",
+          "path"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "baseline 稳定；单引号 canary 两次出现同一新错误签名；算术等价/不等价 canary 产生可复现布尔差异；两类同时成立才 confirmed",
+      "ruled_out_signal": "baseline 不稳定→open_proof_gap；仅一类→open_proof_gap；无签名无差异→ruled_out",
+      "risk": "high",
+      "gate": "GATE-2",
+      "budget": 6,
+      "canary_ref": "canary/sqli-error-v1",
+      "oracle": "oracles.sqli:SqliOracle",
+      "card": "sqli"
+    },
+    {
+      "id": "sqli.boolean",
+      "test_class": "sqli",
+      "name": "SQLi 布尔差异负控（negative）",
+      "polarity": "negative",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "body",
+          "path"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "同 sqli.error 判定；用于稳定回显、无差异端点的排除",
+      "ruled_out_signal": "无错误签名差异且无布尔差异且 baseline 稳定→ruled_out",
+      "risk": "medium",
+      "gate": "GATE-2",
+      "budget": 6,
+      "canary_ref": "canary/sqli-boolean-v1",
+      "oracle": "oracles.sqli:SqliOracle",
+      "card": "sqli"
+    },
+    {
+      "id": "xss.reflect",
+      "test_class": "xss",
+      "name": "XSS 惰性 marker 反射（positive）",
+      "polarity": "positive",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "body"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "纯字母数字 marker 原样反射且上下文为 HTML 文本/脚本内（可执行、未编码）→confirmed",
+      "ruled_out_signal": "无反射→ruled_out；注释等不可执行上下文→ruled_out；属性内→open_proof_gap",
+      "risk": "medium",
+      "gate": "GATE-2",
+      "budget": 2,
+      "canary_ref": "canary/xss-marker-v1",
+      "oracle": "oracles.xss:XssOracle",
+      "card": "xss"
+    },
+    {
+      "id": "xss.filtered",
+      "test_class": "xss",
+      "name": "XSS 过滤负控（negative）",
+      "polarity": "negative",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "body"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "同 xss.reflect 判定；用于被过滤/编码端点的排除",
+      "ruled_out_signal": "marker 未原样反射（过滤/编码/丢弃）→ruled_out",
+      "risk": "low",
+      "gate": "GATE-2",
+      "budget": 2,
+      "canary_ref": "canary/xss-marker-v1",
+      "oracle": "oracles.xss:XssOracle",
+      "card": "xss"
+    },
+    {
+      "id": "ssrf.callback",
+      "test_class": "ssrf",
+      "name": "SSRF 本地回连（positive，仅 lab）",
+      "polarity": "positive",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "body"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "lab callback listener 收到带 token 的服务端回连→confirmed；非 lab 不执行",
+      "ruled_out_signal": "无回连且响应表明未解析→ruled_out；无回连原因不明→open_proof_gap",
+      "risk": "high",
+      "gate": "GATE-2",
+      "budget": 1,
+      "canary_ref": "canary/ssrf-callback-v1",
+      "oracle": "oracles.ssrf:SsrfOracle",
+      "card": "ssrf"
+    },
+    {
+      "id": "ssrf.no_callback",
+      "test_class": "ssrf",
+      "name": "SSRF 无回连负控（negative，仅 lab）",
+      "polarity": "negative",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "body"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "同 ssrf.callback 判定；用于忽略 url 参数端点的排除",
+      "ruled_out_signal": "无回连且响应 ignored→ruled_out",
+      "risk": "low",
+      "gate": "GATE-2",
+      "budget": 1,
+      "canary_ref": "canary/ssrf-callback-v1",
+      "oracle": "oracles.ssrf:SsrfOracle",
+      "card": "ssrf"
+    },
+    {
+      "id": "idor.diff",
+      "test_class": "idor",
+      "name": "IDOR 跨角色差异（positive）",
+      "polarity": "positive",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "path",
+          "body"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "用户提供双角色双对象；role_a 读 object_b 与 role_b 授权响应一致且区别于自身对象→confirmed",
+      "ruled_out_signal": "跨角色 401/403→ruled_out；缺角色/对象→open_proof_gap",
+      "risk": "high",
+      "gate": "GATE-2",
+      "budget": 3,
+      "canary_ref": "canary/idor-roles-v1",
+      "oracle": "oracles.idor:IdorOracle",
+      "card": "idor"
+    },
+    {
+      "id": "idor.same",
+      "test_class": "idor",
+      "name": "IDOR 访问控制负控（negative）",
+      "polarity": "negative",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "path",
+          "body"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "同 idor.diff 判定；用于访问控制生效端点的排除",
+      "ruled_out_signal": "跨角色访问被拒（401/403）→ruled_out",
+      "risk": "low",
+      "gate": "GATE-2",
+      "budget": 3,
+      "canary_ref": "canary/idor-roles-v1",
+      "oracle": "oracles.idor:IdorOracle",
+      "card": "idor"
+    },
+    {
+      "id": "traversal.marker",
+      "test_class": "traversal",
+      "name": "路径遍历 marker（positive，仅 lab）",
+      "polarity": "positive",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "path",
+          "body"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "../marker.txt 读到 docroot 外 lab marker 内容→confirmed；不读系统文件",
+      "ruled_out_signal": "越界被规范化/拒绝(400/403/404)→ruled_out；无 marker→open_proof_gap",
+      "risk": "high",
+      "gate": "GATE-2",
+      "budget": 2,
+      "canary_ref": "canary/traversal-marker-v1",
+      "oracle": "oracles.traversal:TraversalOracle",
+      "canary": {
+        "marker": "ORACLE-TRAVERSAL-MARKER-7f3a9c"
+      },
+      "card": "traversal"
+    },
+    {
+      "id": "traversal.normalized",
+      "test_class": "traversal",
+      "name": "路径规范化负控（negative，仅 lab）",
+      "polarity": "negative",
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "path",
+          "body"
+        ],
+        "content_types": [
+          "text/html",
+          "application/json",
+          "*"
+        ]
+      },
+      "expected_signal": "同 traversal.marker 判定；用于规范化生效端点的排除",
+      "ruled_out_signal": "越界路径被规范化/拒绝且未读到 marker→ruled_out",
+      "risk": "low",
+      "gate": "GATE-2",
+      "budget": 2,
+      "canary_ref": "canary/traversal-marker-v1",
+      "oracle": "oracles.traversal:TraversalOracle",
+      "canary": {
+        "marker": "ORACLE-TRAVERSAL-MARKER-7f3a9c"
+      },
+      "card": "traversal"
+    },
+    {
+      "applicable": {
+        "methods": [
+          "GET",
+          "HEAD"
+        ],
+        "locations": [
+          "query",
+          "body"
+        ],
+        "content_types": [
+          "*"
+        ]
+      },
+      "risk": "high",
+      "gate": "GATE-2",
+      "budget": 3,
+      "oracle": "oracles.cmdi:CmdiOracle",
+      "id": "cmdi.echo",
+      "test_class": "cmdi",
+      "name": "命令注入（id/echo 回显）",
+      "polarity": "positive",
+      "expected_signal": "追加 `;id` 出现 uid=，或 `;echo <随机标记>` 出现该标记；两类至少一类可复现",
+      "ruled_out_signal": "三类响应完全一致 -> ruled_out；只有响应变化无明确信号 -> open_proof_gap",
+      "canary_ref": "",
+      "card": "cmdi"
+    }
+  ]
+}

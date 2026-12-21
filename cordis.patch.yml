@@ -4,7 +4,10 @@
     - id: armament
       name: dsh-armament
       config:
-        dashboardUrl: http://127.0.0.1:8799
+        # 默认零配置：自动使用包内 Python 框架并拉起/复用本地仪表盘。
+        # 如需外部仪表盘或自定义数据目录，可按需覆盖：
+        # dashboardUrl / autoStartDashboard / dashboardPort / workspace / pythonPath / dataDir
+        autoStartDashboard: true
         requestTimeoutMs: 5000
         cacheMs: 1200
         allowControl: true

@@ -3,15 +3,24 @@
  * The Client half (client.js) renders the Armament view; the tools half
  * (tools.js) is mounted inside the Armament presets.
  */
+import { join, resolve } from 'node:path'
 import { ArmamentService, BridgeError, normalizeTargets } from './service.js'
 import { AutoDispatchManager } from './autodispatch.js'
+import { defaultArmamentDataDir } from './dashboard_host.js'
 
 export const name = 'armament'
 export const inject = ['webServer']
 
 export function apply(ctx, config = {}) {
+  const dataDir = resolve(String(config.dataDir || defaultArmamentDataDir()))
   const service = new ArmamentService({
-    dashboardUrl: config.dashboardUrl ?? 'http://127.0.0.1:8799',
+    // 不写死外部仪表盘：未配置时由插件按需拉起内置 Armament 仪表盘（默认 8799，占用则换空闲端口）。
+    dashboardUrl: config.dashboardUrl,
+    autoStartDashboard: config.autoStartDashboard !== false,
+    dashboardPort: config.dashboardPort,
+    dashboardStartTimeoutMs: config.dashboardStartTimeoutMs,
+    workspace: config.workspace ?? config.workspaceDir,
+    dataDir,
     requestTimeoutMs: config.requestTimeoutMs ?? 5000,
     cacheMs: config.cacheMs ?? 1200,
     allowControl: config.allowControl !== false,
@@ -25,7 +34,7 @@ export function apply(ctx, config = {}) {
   const autoDispatch = new AutoDispatchManager({
     service,
     getSchedule: () => (typeof ctx.get === 'function' ? ctx.get('schedule') : undefined) ?? ctx.schedule,
-    file: config.autoDispatchFile,
+    file: config.autoDispatchFile || join(dataDir, 'auto-dispatch.json'),
     pollMs: config.autoDispatchPollMs,
     logger: ctx.logger,
   })
@@ -330,6 +339,7 @@ export function apply(ctx, config = {}) {
   }, 'armament: /api/armament/stream')
 
   if (typeof ctx.effect === 'function') {
+    ctx.effect(() => () => service.dispose(), 'armament: dashboard host')
     ctx.effect(() => {
       autoDispatch.start()
       return () => autoDispatch.stop()

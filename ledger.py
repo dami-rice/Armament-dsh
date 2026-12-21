@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""ledger.py —— probe-ledger.jsonl 是请求记录与意图预算的唯一来源。
+
+规则（2026-12-16 预算模型）：
+- 只有 probe.py 与通用 HTTP adapter 记账；不要用 ``>>`` 手工追加；
+- 追加用 ``flock + 单次 write``，避免两个进程并发粘出 ``}{"method"...``；
+- **预算是每个 intent 的配额（quota_probes）**，不是整个渗透测试的总上限；
+  未指定 intent 的手工/取证请求不受全局预算限制；
+- 整个渗透测试没有总请求数预算，只有用户叫停或达到用户设定的目标才停止；
+- tested_urls 只从账本重建，不手工维护。
+"""
+import argparse
+import json
+import os
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+try:
+    import fcntl
+except Exception:  # 非 POSIX 环境退化为单进程写
+    fcntl = None
+
+try:  # Windows 文件锁；与 fcntl 二选一
+    import msvcrt
+except Exception:
+    msvcrt = None
+
+# 意图级预算默认值。预算只是"这个意图最多发多少次请求"的配额，按预计发包
+# 次数分配；单个 intent 起步价 100，常规 100–300，利用链 300+。
+DEFAULT_INTENT_BUDGET = 200
+MIN_INTENT_BUDGET = 100
+
+
+class _FileLock:
+    """fcntl（POSIX）/ msvcrt（Windows）统一封装；都不可用时退化为单进程写。"""
+
+    def __init__(self, f):
+        self.f = f
+        self.kind = "fcntl" if fcntl else ("msvcrt" if msvcrt else "none")
+
+    def __enter__(self):
+        if self.kind == "fcntl":
+            fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+        elif self.kind == "msvcrt":
+            # Windows 的 msvcrt.LK_LOCK 在拿不到锁时会 sleep 1 秒再重试，
+            # 5 路并发 burst 会被串成 1s/2s/3s/4s 的阶梯，服务端接收差
+            # 直接失真。这里改用非阻塞 LK_NBLCK + 毫秒级自旋。
+            deadline = time.time() + 30.0
+            while True:
+                try:
+                    self.f.seek(0)
+                    msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.time() >= deadline:
+                        raise
+                    time.sleep(0.001)
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if self.kind == "fcntl":
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_UN)
+            elif self.kind == "msvcrt":
+                self.f.seek(0)
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_UNLCK, 1)
+        finally:
+            return False
+
+import target_paths
+
+
+@contextmanager
+def exclusive(target, name="exchange"):
+    """target 级跨进程互斥：串行化 read-modify-write（exchange/goals/graph）。
+
+    graph.py / goals.py 也复用它；锁文件放在 target/.locks/，不进证据目录。
+    """
+    p = Path(target_paths.target_dir(target)) / ".locks" / ("%s.lock" % name)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    f = p.open("a+b")
+    try:
+        f.seek(0)
+        with _FileLock(f):
+            yield
+    finally:
+        f.close()
+
+
+def _read_json(path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def append(target, rec):
+    """一条请求一条记录；失败不静默吞掉，由调用方决定是否终止。"""
+    p = target_paths.ledger_path(target)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    row = {
+        "ts": rec.get("ts") if rec.get("ts") is not None else round(time.time(), 3),
+        "ts_iso": rec.get("ts_iso") or time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "method": str(rec.get("method") or "GET").upper(),
+        "url": rec.get("url") or "",
+        "status": rec.get("status"),
+        "bytes": int(rec.get("bytes") or 0),
+        "via": rec.get("via") or "probe.py",
+        "source": rec.get("source") or "framework",
+        "evidence": rec.get("evidence") or "",
+        "note": rec.get("note") or "",
+    }
+    # v7.7.3 FI-08：intent_id 以前在这里被丢掉，导致"按 intent 数探针"根本
+    # 数不出来（只能数全量），配额/用量表全是摆设。可选字段原样保留。
+    for _k in ("intent_id", "resp_evidence", "duration_ms", "verdict", "via",
+              "role", "agent", "role_source", "attribution", "fork_id", "class",
+              "grant_id", "max_body", "env", "body_sha", "dedupe_key",
+              "dedupe_of", "role_token_hash", "pii", "pii_hits"):
+        if rec.get(_k) not in (None, ""):
+            row[_k] = rec.get(_k)
+    # v8.1.1 P3：任何进账本的请求都要有归属。没 intent 就是 none（人工侦察/
+    # 取证须显式 manual），不再静默留空——实测 939/1259 行没有归属。
+    if not row.get("attribution"):
+        row["attribution"] = ("intent"
+                              if str(row.get("intent_id") or "").strip()
+                              else "none")
+    data = json.dumps(row, ensure_ascii=False) + "\n"
+    with p.open("a", encoding="utf-8") as f:
+        with _FileLock(f):
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    # B2：这条记账已经消耗掉对应预留，尽快释放，避免剩余额度被占死。
+    try:
+        clear_reservation(target, row["method"], row["url"])
+    except Exception:
+        pass
+    return row
+
+
+def _parse_line(line):
+    line = (line or "").strip()
+    if not line:
+        return []
+    try:
+        return [json.loads(line)]
+    except Exception:
+        # 并发写粘连：按 "}{" 切开再逐条解析，能救的先救，救不回的交给 traffic-repair
+        out = []
+        for chunk in line.replace("}{", "}\n{").splitlines():
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            try:
+                out.append(json.loads(chunk))
+            except Exception:
+                continue
+        return out
+
+
+_READ_CACHE = {}
+
+
+def read(target):
+    p = target_paths.ledger_path(target)
+    if not p.exists():
+        return []
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        cached = _READ_CACHE.get(key)
+        if cached is not None:
+            return cached
+    except OSError:
+        key = None
+    rows = []
+    for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        rows.extend(_parse_line(line))
+    if key is not None:
+        if len(_READ_CACHE) >= 16:
+            _READ_CACHE.clear()
+        _READ_CACHE[key] = rows
+    return rows
+
+
+def budget_contract(target):
+    """v8.1.1 P2：预算合同（单源 + 分歧可见）。
+
+    权威源 = mission.budget.max_probes；scope.max_probes 只作镜像/兼容字段。
+    两处都 >0 且不相等时 diverged=True —— 调用方必须拦（budget_guard），
+    不再像 v8.1.0 那样静默取较大者继续跑。
+
+    返回 {"max", "source", "source_text", "scope_max", "mission_max", "diverged"}。
+    """
+    scope = _read_json(target_paths.scope_path(target), {}) or {}
+    scope_max = int(scope.get("max_probes") or 0)
+    mission_max, mission_info = 0, {}
+    try:
+        import mission
+        b = mission.budget_limit(target)
+        mission_max = int(b.get("max") or 0)
+        mission_info = b or {}
+    except Exception:
+        mission_info = {}
+    diverged = bool(scope_max > 0 and mission_max > 0 and scope_max != mission_max)
+    if mission_max > 0:
+        best, source = mission_max, str(mission_info.get("source") or "mission")
+    elif scope_max > 0:
+        best, source = scope_max, "scope"
+    else:
+        best, source = 0, "none"
+    return {"max": best, "source": source,
+            "source_text": (mission_info or {}).get("source_text") or "",
+            "scope_max": scope_max, "mission_max": mission_max,
+            "diverged": diverged,
+            "ack": (scope.get("budget_ack") or {})}
+
+
+def _budget_max(target):
+    """兼容旧调用：返回 (max, source, info)。分歧信息用 budget_contract。"""
+    c = budget_contract(target)
+    return c["max"], c["source"], c
+
+
+def budget_guard(target):
+    """DEPRECATED（2026-12-16）：旧版全局预算口径分歧闸。
+
+    现在预算是按 intent 分配的配额，不存在"全渗透 max_probes"，因此
+    mission/scope 里的旧 max_probes 冲突不再阻止发包。保留函数仅为兼容旧调用。
+    """
+    return None
+
+
+def _intent_quota(target, intent_id):
+    """读取 graph intent 节点的配额与状态；失败返回 (0, "")。"""
+    iid = str(intent_id or "").strip()
+    if not iid:
+        return 0, ""
+    try:
+        import graph as graph_mod
+        node = graph_mod.load(target).get(iid)
+        if not isinstance(node, dict) or node.get("kind") != "intent":
+            return 0, ""
+        pl = node.get("payload") or {}
+        quota = int(pl.get("quota_probes") or pl.get("budget") or 0)
+        return max(0, quota), str(node.get("state") or "")
+    except Exception:
+        return 0, ""
+
+
+def intent_budget(target, intent_id, rows=None, reservations=None, node=None):
+    """单个 intent 的预算视图：quota / used / reserved / remaining。
+
+    used 统计该 intent 的配额消耗：攻击探针 + 失败取证的盲探（class 非
+    evidence_fetch）；只有成功取回 2xx/3xx 的静态资源（class=evidence_fetch）
+    不消耗意图配额。quota=0 表示旧数据未设配额（不限）。
+    node 可由调用方传入已加载的 graph 节点，避免逐 intent 重复读整份 graph。
+    """
+    iid = str(intent_id or "").strip()
+    if isinstance(node, dict) and node.get("kind") == "intent":
+        pl = node.get("payload") or {}
+        quota = int(pl.get("quota_probes") or pl.get("budget") or 0)
+        quota = max(0, quota)
+        state = str(node.get("state") or "")
+    else:
+        quota, state = _intent_quota(target, iid)
+    if rows is None:
+        rows = read(target)
+    if reservations is None:
+        reservations = _reservations(target)
+    used = sum(1 for r in rows
+               if str(r.get("intent_id") or "") == iid
+               and r.get("class") != "evidence_fetch")
+    used_evidence = sum(1 for r in rows
+                        if str(r.get("intent_id") or "") == iid
+                        and r.get("class") == "evidence_fetch")
+    used_evidence_miss = sum(1 for r in rows
+                             if str(r.get("intent_id") or "") == iid
+                             and r.get("class") == "evidence_probe")
+    held = sum(int(v.get("need") or 0) for v in reservations.values()
+               if str(v.get("intent_id") or "") == iid)
+    remaining = max(0, quota - used - held) if quota > 0 else None
+    return {"intent_id": iid, "state": state, "quota": quota,
+            "used": used, "used_evidence": used_evidence,
+            "used_evidence_miss": used_evidence_miss,
+            "reserved": held, "remaining": remaining}
+
+
+def intent_budgets(target):
+    """全部 intent 的预算状态列表（供 dashboard / brief 使用）。"""
+    rows = read(target)
+    reservations = _reservations(target)
+    out = []
+    try:
+        import graph as graph_mod
+        nodes = graph_mod.load(target)
+    except Exception:
+        nodes = {}
+    for nid, node in (nodes or {}).items():
+        if node.get("kind") != "intent":
+            continue
+        pl = node.get("payload") or {}
+        info = intent_budget(target, nid, rows=rows, reservations=reservations, node=node)
+        info["summary"] = str(pl.get("summary") or pl.get("title") or "")[:240]
+        info["priority"] = int(node.get("priority") or 0)
+        info["owner"] = str(node.get("owner") or "")
+        out.append(info)
+    order = {"running": 0, "open": 1, "paused": 2, "blocked": 3,
+             "exhausted": 4, "stopped": 5, "done": 6, "deleted": 7}
+    out.sort(key=lambda x: (order.get(str(x.get("state") or ""), 9),
+                            x.get("intent_id") or ""))
+    return out
+
+
+def budget(target):
+    """预算视图（2026-12-16 起：per-intent 配额模型）。
+
+    整个渗透测试没有总请求数上限；旧的 mission/scope max_probes、
+    total_probe_ceiling、evidence_fetch_max 不再作为闸门，只在 legacy_* 字段
+    里保留给旧报表读。调用方应读取 intents[] 展示每个意图的配额/已用/剩余。
+    """
+    scope = _read_json(target_paths.scope_path(target), {}) or {}
+    contract = budget_contract(target)
+    rows = read(target)
+    used_attack = sum(1 for r in rows if r.get("class") != "evidence_fetch")
+    used_evidence = sum(1 for r in rows if r.get("class") == "evidence_fetch")
+    used = len(rows)
+    held = reserved(target)
+    intents = intent_budgets(target)
+    allocated = sum(int(i.get("quota") or 0) for i in intents)
+    intent_used = sum(int(i.get("used") or 0) for i in intents)
+    return {"mode": "per_intent",
+            "used": used, "max": 0, "remaining": None,
+            "reserved": held, "source": "per_intent",
+            "source_text": "预算按 intent 分配；整个渗透测试没有总请求数上限",
+            "used_attack": used_attack, "used_evidence": used_evidence,
+            "intents": intents, "intent_allocated": allocated,
+            "intent_used": intent_used,
+            # 旧版字段仅作兼容展示，不再参与任何拦截
+            "legacy_max": contract.get("max") or 0,
+            "legacy_source": contract.get("source") or "none",
+            "scope_max": contract.get("scope_max"),
+            "mission_max": contract.get("mission_max"),
+            "diverged": contract.get("diverged"),
+            "evidence_max": 0, "evidence_remaining": None,
+            "total_ceiling": 0, "total_remaining": None,
+            "legacy_evidence_max": int(scope.get("evidence_fetch_max") or 500),
+            "legacy_total_ceiling": int(scope.get("total_probe_ceiling") or 2000),
+            "extensions": scope.get("budget_extensions") or []}
+
+
+def evidence_guard(target):
+    """DEPRECATED（2026-12-16）：旧的取证额度/总量硬顶。
+
+    整个渗透测试没有总预算，取证抓取也不做全局硬拦（仍有限速、scope 与
+    去重保护）。保留函数仅为兼容旧调用，一律返回 None。
+    """
+    return None
+
+
+# ---- v8.1.2：通道健康度与边际收益 ----
+CHANNEL_WINDOW = 20
+
+
+def _row_host(row):
+    """从账本行提取规范化 host（不含端口，小写）。"""
+    raw = str((row or {}).get("url") or "").strip()
+    if raw:
+        try:
+            from urllib.parse import urlparse
+            h = urlparse(raw).hostname or ""
+            if h:
+                return h.lower().strip(".")
+        except Exception:
+            pass
+    return str((row or {}).get("host") or "").strip().lower().strip(".")
+
+
+GATEWAY_BAD_STATUS = (502, 503, 504, 520, 521, 522, 523, 524)
+
+
+def _channel_row_bad(r):
+    """v8.4.6：只把“连接层/网关层不可达”算坏；目标自己的 301/401/403/500
+    是可达响应，不能触发 PAUSED_CHANNEL，也不能截断 ok_streak。"""
+    if str((r or {}).get("class") or "").lower() == "channel":
+        return True
+    status = (r or {}).get("status")
+    if status in (0, None, ""):
+        return True
+    try:
+        return int(status) in GATEWAY_BAD_STATUS
+    except Exception:
+        return True
+
+
+def _channel_stats(rows, window=CHANNEL_WINDOW):
+    tail = list(rows)[-max(1, int(window or CHANNEL_WINDOW)):]
+    n = len(tail)
+    bad = sum(1 for r in tail if _channel_row_bad(r))
+    streak = 0
+    for r in reversed(list(rows)):
+        if _channel_row_bad(r):
+            break
+        try:
+            code = int(r.get("status"))
+        except Exception:
+            break
+        if 100 <= code < 600:
+            streak += 1
+        else:
+            break
+    ratio = (float(bad) / n) if n else 0.0
+    return {"n": n, "unreachable": bad, "ratio": round(ratio, 3),
+            "ok_streak": streak, "window": int(window or CHANNEL_WINDOW),
+            "paused": bool(n >= 5 and ratio >= 0.6)}
+
+
+def channel_health(target, window=CHANNEL_WINDOW, host=""):
+    """通道健康：默认全局；传 host 时只统计该 host 的窗口。
+
+    返回 n / unreachable / ratio / ok_streak（末尾连续可达响应条数：
+    2xx/3xx/4xx/应用 5xx 均算可达；连接失败与网关 5xx 截断）/ paused。
+    """
+    rows = read(target)
+    host_q = str(host or "").strip().lower().strip(".")
+    if host_q:
+        rows = [r for r in rows if _row_host(r) == host_q]
+    stats = _channel_stats(rows, window=window)
+    out = {"schema": "channel-health/v1"}
+    if host_q:
+        out["host"] = host_q
+    out.update(stats)
+    return out
+
+
+def channel_health_by_host(target, window=CHANNEL_WINDOW):
+    """按 host 分桶的通道健康统计；避免单个坏 host 拖垮全部目标。"""
+    rows = read(target)
+    buckets = {}
+    for r in rows:
+        h = _row_host(r) or "_unknown"
+        buckets.setdefault(h, []).append(r)
+    out = {}
+    for h, hrows in sorted(buckets.items()):
+        stats = _channel_stats(hrows, window=window)
+        stats["host"] = h
+        out[h] = stats
+    return {"schema": "channel-health-by-host/v1", "window": int(window or CHANNEL_WINDOW),
+            "hosts": out, "paused_hosts": sorted(h for h, s in out.items() if s.get("paused"))}
+
+
+def yield_stats(target, threshold=40):
+    """边际收益：最近多少条探针没有新增 confirmed（finding 数不变）。"""
+    rows = read(target)
+    try:
+        import state
+        conn = state.connect_readonly(target)
+        try:
+            confirmed = conn.execute(
+                "SELECT COUNT(*) FROM findings WHERE status='confirmed'").fetchone()[0]
+        finally:
+            conn.close()
+    except Exception:
+        confirmed = -1
+    # 找最后一条 note 里带 confirmed 标记的行号；没有就按总数算。
+    last_hit = -1
+    for i, r in enumerate(rows):
+        note = str(r.get("note") or "")
+        if "confirmed" in note or r.get("class") == "confirmed":
+            last_hit = i
+    since = len(rows) - (last_hit + 1)
+    return {"schema": "yield/v1", "probes": len(rows), "confirmed": confirmed,
+            "since_last_confirmed": since,
+            "threshold": int(threshold or 40),
+            "low_yield": bool(since >= int(threshold or 40))}
+
+
+def stats(target):
+    """v8.0.6：按 role/agent 统计账本行数，供角色表发包数对账。
+
+    角色表里的“发包数”不得取自述；统一用本函数/CLI 从 probe-ledger.jsonl 派生。
+    """
+    rows = read(target)
+    by_role, by_agent = {}, {}
+    by_attribution, by_role_source = {}, {}
+    by_fork = {}
+    for r in rows:
+        role = str(r.get("role") or "unknown")
+        agent = str(r.get("agent") or "unknown")
+        attr = str(r.get("attribution") or "none")
+        src = str(r.get("role_source") or "unknown")
+        fork = str(r.get("fork_id") or "").strip() or "root"
+        by_role[role] = by_role.get(role, 0) + 1
+        by_agent[agent] = by_agent.get(agent, 0) + 1
+        by_attribution[attr] = by_attribution.get(attr, 0) + 1
+        by_role_source[src] = by_role_source.get(src, 0) + 1
+        by_fork[fork] = by_fork.get(fork, 0) + 1
+    return {"schema": "probe-ledger-stats/v1", "total": len(rows),
+            "by_role": by_role, "by_agent": by_agent,
+            "by_role_source": by_role_source,
+            "by_attribution": by_attribution, "by_fork": by_fork,
+            "unattributed": int(by_attribution.get("none") or 0),
+            "unknown_role": int(by_role.get("unknown") or 0),
+            "unknown_agent": int(by_agent.get("unknown") or 0),
+            "warnings": ([{"code": "ROLE_UNKNOWN_HIGH",
+                           "ratio": round((by_role.get("unknown") or 0) / len(rows), 4),
+                           "hint": "账本里 role=unknown 超过 5%，检查调用方是否传了 --role/--agent"}]
+                         if rows and (by_role.get("unknown") or 0) / len(rows) > 0.05
+                         else [])}
+
+
+# ---- v7.3 B2：发送前预算预留（占坑），记账或超时后释放 ----
+RESERVATIONS = "budget-reservations.json"
+
+
+def _res_path(target):
+    return Path(target_paths.target_dir(target)) / ".locks" / RESERVATIONS
+
+
+def _reservations(target, now=None):
+    now = time.time() if now is None else now
+    data = _read_json(_res_path(target), {}) or {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items()
+            if isinstance(v, dict) and float(v.get("until") or 0) > now}
+
+
+def _write_reservations(target, data):
+    p = _res_path(target)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name("%s.tmp.%d" % (p.name, os.getpid()))
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def reserved(target):
+    return sum(int(v.get("need") or 0) for v in _reservations(target).values())
+
+
+def reserve(target, need=1, key="", ttl=180.0, evidence=False, intent_id=""):
+    """发送前占坑：只检查该 intent 的配额，不再检查全渗透总预算。
+
+    v8.1.1 P7 的取证额度/总硬顶已在 2026-12-16 退场：整个渗透测试没有请求
+    总数预算，只由用户停止或达到目标结束。这里保留占用文件是为了并发占坑，
+    防止两个 Worker 同时把同一 intent 的配额打穿。
+    """
+    need = max(1, int(need or 1))
+    iid = str(intent_id or "").strip()
+    with exclusive(target, "budget"):
+        now = time.time()
+        data = _reservations(target, now)
+        if not evidence and iid:
+            quota, state = _intent_quota(target, iid)
+            if quota > 0:
+                used = sum(1 for r in read(target)
+                           if str(r.get("intent_id") or "") == iid
+                           and r.get("class") != "evidence_fetch")
+                active = sum(int(v.get("need") or 0) for v in data.values()
+                             if str(v.get("intent_id") or "") == iid)
+                if used + active + need > quota:
+                    raise ValueError(
+                        "INTENT_BUDGET_EXCEEDED: intent %s 配额不足 "
+                        "(used=%d reserved=%d need=%d quota=%d)；"
+                        "接近突破可由 Planner 追加：body.py intent budget "
+                        "--id %s --extend N --reason \"原因\""
+                        % (iid, used, active, need, quota, iid))
+        rid = key or ("R-%d-%d" % (os.getpid(), time.time_ns()))
+        base = rid
+        n = 0
+        while rid in data:
+            n += 1
+            rid = "%s-%d" % (base, n)
+        data[rid] = {"need": need, "until": now + float(ttl), "ts": now,
+                     "key": key, "intent_id": iid, "evidence": bool(evidence)}
+        _write_reservations(target, data)
+        return rid
+
+
+def release(target, rid):
+    if not rid:
+        return
+    with exclusive(target, "budget"):
+        data = _reservations(target)
+        if data.pop(rid, None) is not None:
+            _write_reservations(target, data)
+
+
+def clear_reservation(target, method, url):
+    """记账成功后，按 method+url 释放对应预留。"""
+    key = "probe|%s|%s" % (str(method or "GET").upper(), url or "")
+    with exclusive(target, "budget"):
+        data = _reservations(target)
+        for rid in [k for k, v in data.items() if v.get("key") == key]:
+            data.pop(rid, None)
+        _write_reservations(target, data)
+
+
+def _manual_rows(target):
+    root = target_paths._p(target) / "evidence" / "manual"
+    if not root.exists():
+        return []
+    rows = []
+    for f in sorted(root.glob("*.json")):
+        data = _read_json(f, [])
+        items = data if isinstance(data, list) else [data]
+        for r in items:
+            if isinstance(r, dict):
+                rows.append(r)
+    return rows
+
+
+def tested_urls(target):
+    out = {}
+    for r in read(target):
+        url = str(r.get("url") or "").strip()
+        if url:
+            out[url] = r.get("status")
+    for r in _manual_rows(target):
+        url = str(r.get("url") or "").strip()
+        if url:
+            out[url] = r.get("status")
+    return out
+
+
+def rebuild_tested_urls(target, out=None):
+    target = target_paths._p(target)
+    rows = read(target)
+    data = tested_urls(target)
+    payload = {
+        "schema": "tested-urls/v2",
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "target": str(target),
+        "count": len(data),
+        "ledger_rows": len(rows),
+        "difference_reason": "",
+        "urls": data,
+    }
+    p = Path(out) if out else (target / "tested-urls.json")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload
+
+
+def main():
+    ap = argparse.ArgumentParser(description="probe-ledger：预算唯一来源")
+    ap.add_argument("--target", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("show")
+    sub.add_parser("budget")
+    sub.add_parser("stats")
+    sub.add_parser("rebuild")
+    args = ap.parse_args()
+    if args.cmd == "show":
+        print(json.dumps(read(args.target), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "budget":
+        print(json.dumps(budget(args.target), ensure_ascii=False))
+        return 0
+    if args.cmd == "stats":
+        print(json.dumps(stats(args.target), ensure_ascii=False))
+        return 0
+    if args.cmd == "rebuild":
+        data = rebuild_tested_urls(args.target)
+        print(json.dumps({k: data[k] for k in ("count", "ledger_rows")}, ensure_ascii=False))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

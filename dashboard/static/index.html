@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Armament 控制台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- 顶栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">A</div>
+      <div class="brand-name">Armament <span>/ 控制台</span></div>
+    </div>
+    <div class="top-actions">
+      <button class="btn btn-ghost" id="budget-top" type="button">+ 预算</button>
+      <button class="btn btn-ghost" id="add-worker-top" type="button">+ Worker</button>
+      <button class="btn btn-ghost" id="edit-mission-top" type="button">编辑任务</button>
+      <button class="btn btn-ghost" id="refresh-btn" type="button">刷新</button>
+    </div>
+  </header>
+
+  <!-- 项目选择条（需求 2.1：项目切换下拉 + 状态胶囊） -->
+  <div class="projectbar">
+    <div class="project-select-wrap">
+      <button class="project-select" id="project-select" type="button" aria-haspopup="listbox" aria-expanded="false">
+        <span class="status-dot dot-green" id="project-dot"></span>
+        <span id="project-name">加载中…</span>
+        <span class="caret">▾</span>
+      </button>
+      <div class="project-menu hidden" id="project-menu" role="listbox" aria-label="切换项目"></div>
+    </div>
+    <button class="btn btn-ghost btn-small hidden" id="project-trash-btn" type="button" title="删除项目（移到回收站，可恢复）">移到回收站</button>
+    <button class="btn btn-ghost btn-small" id="trash-btn" type="button" title="查看回收站，恢复或彻底删除项目">回收站</button>
+    <span class="status-pill pill-blue" id="campaign-pill">运行中 · 2 个 Worker 执行</span>
+    <span class="projectbar-spacer"></span>
+    <span class="muted small" id="updated-at">更新于 18:27:49</span>
+  </div>
+
+  <!-- 状态横幅（需求 2.2） -->
+  <div class="banner banner-info" id="status-banner" role="status">
+    <div class="banner-main">
+      <div class="banner-title" id="banner-title">运行中：Planner 在线，2 个 Worker 执行中，队列 5 条</div>
+      <div class="banner-detail" id="banner-detail">最近一次动作：20 秒前 Planner 派了 1 条意图给 Worker-2</div>
+    </div>
+    <button class="btn btn-primary hidden" id="banner-action" type="button"></button>
+  </div>
+
+  <!-- 主区域 2 列（需求 2.3） -->
+  <main class="main-grid">
+    <!-- 左列 62% -->
+    <div class="col-left">
+      <!-- 角色区 -->
+      <section class="panel" aria-label="角色区">
+        <div class="panel-head">
+          <h2 class="panel-title">角色与执行</h2>
+          <span class="muted small" id="role-summary">Planner 在线 · 2 执行 / 1 空闲</span>
+        </div>
+
+        <!-- Planner 卡片 -->
+        <div class="planner-card" id="planner-card">
+          <div class="planner-main">
+            <div class="planner-head">
+              <span class="status-dot dot-green" id="planner-dot"></span>
+              <span class="planner-name">规划者 Planner</span>
+              <span class="state-label" id="planner-state">在线 · 正在调度</span>
+            </div>
+            <div class="planner-meta" id="planner-meta">队列 2 执行中 / 5 待领取 / 1 空闲 Worker</div>
+            <div class="planner-last" id="planner-last">20 秒前派了 1 条意图</div>
+            <div class="planner-last" id="planner-reminder">最近提醒：尚未提醒 Planner</div>
+          </div>
+          <div class="planner-actions">
+            <button class="btn btn-small hidden" id="rotate-planner" type="button">重签</button>
+          </div>
+        </div>
+
+        <!-- Verifier 卡片 -->
+        <div class="planner-card verifier-card" id="verifier-card">
+          <div class="planner-main">
+            <div class="planner-head">
+              <span class="status-dot dot-gray" id="verifier-dot"></span>
+              <span class="planner-name">验证者 Verifier</span>
+              <span class="state-label" id="verifier-state">未就位</span>
+            </div>
+            <div class="planner-meta" id="verifier-meta">在线 · 等待复核任务</div>
+            <div class="planner-last" id="verifier-last">最近活动：—</div>
+          </div>
+        </div>
+
+        <!-- Worker 卡片网格 -->
+        <div class="worker-grid" id="worker-grid"></div>
+      </section>
+
+      <!-- 目标与进展 -->
+      <section class="panel" aria-label="目标与进展">
+        <div class="panel-head">
+          <h2 class="panel-title">目标与进展</h2>
+          <button class="link-btn" id="edit-mission-goal" type="button">编辑任务 ↗</button>
+        </div>
+        <div class="goal-list" id="goal-list"></div>
+      </section>
+
+      <!-- 次级 Tab（需求 2.4） -->
+      <section class="panel" aria-label="次级视图">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="findings" role="tab" type="button">漏洞与证据</button>
+          <button class="tab" data-tab="coverage" role="tab" type="button">覆盖度</button>
+          <button class="tab" data-tab="timeline" role="tab" type="button">消息与时间线</button>
+        </div>
+        <div class="tab-content" id="tab-content"></div>
+      </section>
+    </div>
+
+    <!-- 右列 38% -->
+    <div class="col-right">
+      <section class="panel" aria-label="需要你处理">
+        <div class="panel-head">
+          <h2 class="panel-title">需要你处理</h2>
+          <span class="count-badge" id="blocker-count">2</span>
+        </div>
+        <div class="action-hint">带操作按钮的事项可直接处理；其余是待 Agent 继续推进的工作缺口，可点「提醒 Planner 处理」写入 Planner 收件箱，或点「复制给 Agent」粘贴到对话中。</div>
+        <div class="action-list" id="action-list"></div>
+      </section>
+
+      <section class="panel" aria-label="最近发现">
+        <div class="panel-head">
+          <h2 class="panel-title">最近发现</h2>
+          <span class="link-btn" id="see-all-findings" type="button">查看全部 ↗</span>
+        </div>
+        <div class="recent-findings" id="recent-findings"></div>
+      </section>
+
+      <section class="panel" aria-label="覆盖度摘要">
+        <div class="panel-head">
+          <h2 class="panel-title">覆盖度摘要</h2>
+          <button class="link-btn" id="coverage-detail" type="button">查看明细 ↗</button>
+        </div>
+        <div class="coverage-summary" id="coverage-summary"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Worker 详情抽屉（需求三） -->
+  <div class="backdrop hidden" id="backdrop"></div>
+  <aside class="drawer hidden" id="worker-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" tabindex="-1">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title-row">
+          <span class="status-dot dot-green" id="drawer-dot"></span>
+          <h2 id="drawer-title">Worker-1</h2>
+          <span class="state-label" id="drawer-state">执行中</span>
+        </div>
+        <div class="drawer-sub" id="drawer-sub">在线 · 12 秒前心跳</div>
+      </div>
+      <button class="icon-btn" id="drawer-close" type="button" aria-label="关闭抽屉">✕</button>
+    </div>
+    <div class="drawer-actions" id="drawer-actions">
+      <button class="btn btn-small" data-action="extend" type="button">+100 预算</button>
+      <button class="btn btn-small" type="button">暂停</button>
+      <button class="btn btn-small" type="button">提醒 Planner 补单</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <!-- 追加预算浮层（需求 4.1） -->
+  <div class="modal-wrap hidden" id="budget-modal" role="dialog" aria-modal="true" aria-labelledby="budget-title">
+    <div class="modal">
+      <div class="modal-head"><h2 id="budget-title">追加预算</h2><button class="icon-btn modal-close" type="button" aria-label="关闭">✕</button></div>
+      <div class="modal-body">
+        <div class="form-row"><label>目标意图</label><div class="form-value" id="budget-intent">登录接口参数落地与差异验证</div></div>
+        <div class="form-row"><label>当前配额</label><div class="form-value" id="budget-current">已用 184 / 配额 200 次</div></div>
+        <div class="form-row"><label>追加数量</label>
+          <div class="chip-row">
+            <button class="chip active" data-extend="100" type="button">+100</button>
+            <button class="chip" data-extend="200" type="button">+200</button>
+            <button class="chip" data-extend="custom" type="button">自定义</button>
+          </div>
+          <input class="input hidden" id="budget-custom" type="number" min="100" step="100" placeholder="输入 ≥100 的整数">
+          <div class="form-hint">追加后预估配额：<b id="budget-preview">300</b> 次</div>
+        </div>
+        <div class="form-row"><label>原因</label><input class="input" id="budget-reason" value="用户从控制台追加"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost modal-close" type="button">取消</button>
+        <button class="btn btn-primary" id="budget-confirm" type="button">确认追加</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 增加 Worker 弹窗（需求 4.2） -->
+  <div class="modal-wrap hidden" id="worker-modal" role="dialog" aria-modal="true" aria-labelledby="worker-modal-title">
+    <div class="modal">
+      <div class="modal-head"><h2 id="worker-modal-title">增加 Worker</h2><button class="icon-btn modal-close" type="button" aria-label="关闭">✕</button></div>
+      <div class="modal-body">
+        <p class="modal-note" id="worker-modal-note">将新增 1 个 Worker 槽位并生成一次性启动卡。Leader 自动拉起守护在线时会自动创建独立 Worker 子代理；不在线时进入待拉起队列，等 Leader 拉起。</p>
+        <div class="callout" id="worker-modal-hint">点击「拉起 Worker」后，Dashboard 负责发卡并通知 Leader 拉起守护；真正上线以子代理执行 hello 为准，控制台不会假装离线 Worker 已在线。</div>
+        <div class="form-row"><label>拉起链路</label>
+          <pre class="code-preview" id="worker-card-preview">Leader 拉起守护消费 pending 卡 → 写入 roles/&lt;agent_slot&gt;.json → 创建 Worker 子代理执行 hello → 自动在线</pre>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost modal-close" type="button">取消</button>
+        <button class="btn btn-primary" id="worker-confirm" type="button">拉起 Worker</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 编辑任务合同弹窗（需求 4.3） -->
+  <div class="modal-wrap hidden wide" id="mission-modal" role="dialog" aria-modal="true" aria-labelledby="mission-title">
+    <div class="modal">
+      <div class="modal-head">
+        <div><h2 id="mission-title">编辑任务合同</h2><div class="modal-sub">版本 3 · 上次编辑 17:50 由 user</div></div>
+        <button class="icon-btn modal-close" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body mission-body">
+        <div class="mission-section">
+          <h3>1. 目标 Goals</h3>
+          <div id="mission-goals"></div>
+          <button class="link-btn" type="button">+ 新增目标</button>
+        </div>
+        <div class="mission-section">
+          <h3>2. 测试范围与允许行为</h3>
+          <div class="form-row"><label>资产范围（host:port / 域名 / URL）</label>
+            <div class="tag-editor" id="mission-hosts"></div>
+            <div class="small muted">支持 localhost:8000、www.example.com（默认 https:443）或 https://www.example.com；回车添加后统一显示为 host:port。</div>
+          </div>
+          <div class="form-row"><label>允许 HTTP 方法</label>
+            <div class="tag-editor" id="mission-methods"></div>
+          </div>
+          <div class="callout amber">只允许添加用户明确授权范围；新增写方法需二次确认。</div>
+        </div>
+        <div class="mission-section">
+          <h3>3. 禁止行为</h3>
+          <div class="tag-editor" id="mission-forbidden"></div>
+        </div>
+        <div class="mission-section">
+          <h3>4. 注意事项 / 证据要求</h3>
+          <textarea class="textarea" id="mission-notes" rows="3"></textarea>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost modal-close" type="button">取消</button>
+        <button class="btn btn-primary" id="mission-save" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 删除项目确认弹窗（软删除到回收站） -->
+  <div class="modal-wrap hidden" id="trash-modal" role="dialog" aria-modal="true" aria-labelledby="trash-title">
+    <div class="modal">
+      <div class="modal-head"><h2 id="trash-title">删除项目（移到回收站）</h2><button class="icon-btn modal-close" type="button" aria-label="关闭">✕</button></div>
+      <div class="modal-body">
+        <p class="modal-note">项目目录会整体移动到共享库的回收站，不会立即物理删除，证据和报告都会保留；之后可在「回收站」恢复到原路径，或在回收站内彻底删除。</p>
+        <div class="form-row"><label>项目</label><div class="form-value" id="trash-project-name"></div></div>
+        <div class="form-row"><label>路径</label><div class="form-value" id="trash-project-path" style="word-break: break-all;"></div></div>
+        <div class="callout amber">删除后该项目不再出现在项目列表和仪表盘；如果当前有 Agent 正在执行，建议先确认任务状态。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost modal-close" type="button">取消</button>
+        <button class="btn btn-danger" id="trash-confirm" type="button">确认移到回收站</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 回收站弹窗 -->
+  <div class="modal-wrap wide hidden" id="trashbin-modal" role="dialog" aria-modal="true" aria-labelledby="trashbin-title">
+    <div class="modal">
+      <div class="modal-head">
+        <div><h2 id="trashbin-title">回收站</h2><div class="modal-sub" id="trashbin-sub">项目被删除后保留在这里，可恢复到原路径或彻底删除</div></div>
+        <button class="icon-btn modal-close" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="modal-body" id="trashbin-body"></div>
+      <div class="modal-foot">
+        <button class="btn btn-danger" id="trash-empty-btn" type="button">清空回收站</button>
+        <button class="btn btn-ghost modal-close" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 彻底删除确认弹窗 -->
+  <div class="modal-wrap hidden" id="purge-modal" role="dialog" aria-modal="true" aria-labelledby="purge-title">
+    <div class="modal">
+      <div class="modal-head"><h2 id="purge-title">彻底删除</h2><button class="icon-btn modal-close" type="button" aria-label="关闭">✕</button></div>
+      <div class="modal-body">
+        <p class="modal-note" id="purge-note">彻底删除会直接从磁盘移除目录，不进入系统回收站，删除后无法恢复。</p>
+        <div class="form-row"><label>项目</label><div class="form-value" id="purge-project-name"></div></div>
+        <div class="form-row"><label>回收站路径</label><div class="form-value" id="purge-project-path" style="word-break: break-all;"></div></div>
+        <div class="callout amber">此操作不可撤销；若只是暂时不需要该项目，请使用「恢复」或保留在回收站。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost modal-close" type="button">取消</button>
+        <button class="btn btn-danger" id="purge-confirm" type="button">确认彻底删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 保存确认弹窗 -->
+  <div class="modal-wrap hidden" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal">
+      <div class="modal-head"><h2 id="confirm-title">确认变更</h2></div>
+      <div class="modal-body">
+        <div class="change-list" id="change-list"></div>
+        <label class="checkbox-row"><input type="checkbox" id="confirm-scope"> <span>我确认这是用户授权范围内的修改</span></label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" id="confirm-cancel" type="button">取消</button>
+        <button class="btn btn-primary" id="confirm-save" type="button">确认保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 证据抽屉（复用现有概念） -->
+  <aside class="drawer hidden" id="evidence-drawer" role="dialog" aria-modal="true" aria-labelledby="evidence-title" tabindex="-1">
+    <div class="drawer-head">
+      <div><h2 id="evidence-title">漏洞证据</h2><div class="drawer-sub" id="evidence-sub"></div></div>
+      <button class="icon-btn" id="evidence-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="drawer-body" id="evidence-body"></div>
+  </aside>
+
+  <!-- 覆盖度抽屉 -->
+  <aside class="drawer hidden" id="coverage-drawer" role="dialog" aria-modal="true" aria-labelledby="coverage-title" tabindex="-1">
+    <div class="drawer-head">
+      <div><h2 id="coverage-title">覆盖度明细</h2><div class="drawer-sub">按主机聚合 · 默认最多 20 组</div></div>
+      <button class="icon-btn" id="coverage-close" type="button" aria-label="关闭">✕</button>
+    </div>
+    <div class="drawer-body" id="coverage-body"></div>
+  </aside>
+
+  <!-- 调试：仅本机排障信息 -->
+  <details class="debug-box" id="debug-box">
+    <summary>调试</summary>
+    <div class="small muted">Armament v8.4.2 · Dashboard V3 · 仅监听 127.0.0.1 · 凭据字段不进入快照与页面</div>
+  </details>
+
+  <!-- Toast -->
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

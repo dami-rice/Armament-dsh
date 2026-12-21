@@ -1,9 +1,12 @@
 {
   "name": "dsh-armament",
-  "version": "0.4.5",
-  "private": true,
+  "version": "0.5.0",
   "type": "module",
-  "description": "Armament dashboard view and Router/Worker tools for DeepSeek Harness.",
+  "description": "Armament DSH 插件与内置 Python 框架：单包安装即可直接创建项目、派发 Worker 并自动拉起本地仪表盘。",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hdfaisuaj/Armament-dsh.git"
+  },
   "exports": {
     ".": "./index.js",
     "./tools": "./tools.js",
@@ -11,16 +14,45 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
+  "scripts": {
+    "test": "node --test tests/bridge.test.mjs"
+  },
   "files": [
     "index.js",
     "service.js",
+    "dashboard_host.js",
     "autodispatch.js",
     "tools.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "docs",
+    "*.py",
+    "*.sh",
+    "*.md",
+    "requirements.txt",
+    "VERSION",
+    "adapters",
+    "agent",
+    "agents",
+    "browser",
+    "capture",
+    "catalog",
+    "core",
+    "dashboard",
+    "knowledge",
+    "oracles",
+    "prompts",
+    "recon",
+    "references",
+    "reporting",
+    "schemas",
+    "scripts",
+    "sidecar",
+    "skills",
+    "!**/__pycache__/**"
   ],
   "dsh": {
     "bundle": {

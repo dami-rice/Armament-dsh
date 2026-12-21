@@ -2,9 +2,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { once } from 'node:events'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { ArmamentService, BridgeError, buildControlRequest, normalizeBaseUrl, normalizeSnapshot, workerPermissionCheck } from '../service.js'
 import { AutoDispatchManager, isClaimableIntent } from '../autodispatch.js'
 import { apply as applyHost } from '../index.js'
@@ -522,7 +524,7 @@ test('createProject bootstraps an isolated project for one conversation and bind
   try {
     const svc = new ArmamentService({
       dashboardUrl: url, cacheMs: 10, bindingsFile, auditFile,
-      frameworkDir: armDir, pythonPath: process.execPath, projectTimeoutMs: 15000,
+      frameworkDir: armDir, pythonPath: process.execPath, verifyPythonVersion: false, projectTimeoutMs: 15000,
       logger: { warn() {} },
     })
     const created = await svc.createProject({
@@ -596,7 +598,7 @@ test('createIntent passes the Planner role gate, creates a claimable intent, and
   try {
     const svc = new ArmamentService({
       dashboardUrl: url, cacheMs: 10, bindingsFile, auditFile,
-      frameworkDir: armDir, pythonPath: process.execPath, projectTimeoutMs: 15000,
+      frameworkDir: armDir, pythonPath: process.execPath, verifyPythonVersion: false, projectTimeoutMs: 15000,
       logger: { warn() {} },
     })
     await svc.createProject({ sessionId: 'sess-new', name: 'pay-lab-20261220', scope: 'localhost:8080', objective: '黑盒测试', allowWrite: true })
@@ -682,6 +684,8 @@ if (argv.includes('mission') && argv.includes('bootstrap')) {
   fs.mkdirSync(target, { recursive: true })
   fs.writeFileSync(path.join(target, 'target.json'), JSON.stringify({ name: path.basename(target), lab: argv.includes('--lab'), allow_write: argv.includes('--allow-write') }, null, 2))
   console.log(JSON.stringify({ ok: true, schema: 'mission-bootstrap/v1' }))
+} else if (argv.includes('status')) {
+  console.log(JSON.stringify({ ok: true, workers: ['Worker-1', 'Worker-2'] }))
 } else if (argv.includes('rotate')) {
   const role = argv[argv.lastIndexOf('--role') + 1]
   console.log(JSON.stringify({ ok: true, card: { must_run: [process.execPath, __filename, '--target', target, '--role', role, 'role', 'hello'] } }))
@@ -982,4 +986,76 @@ test('AutoDispatchManager wakes Router immediately on worker finish, coalesces w
   const synced = await manager.syncTarget('sess-finish-1', 'beta-20261220')
   assert.equal(synced.target, 'beta-20261220')
   assert.match(schedule.tasks.get(enabled.schedule_id).title, /beta-20261220/)
+})
+
+test('single-package layout: root package bundles JS plugin + Python framework and excludes tests/caches', async () => {
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'))
+  assert.equal(pkg.name, 'dsh-armament')
+  assert.equal(pkg.version, '0.5.0')
+  const files = pkg.files
+  for (const required of ['index.js', 'service.js', 'dashboard_host.js', 'autodispatch.js', 'tools.js', 'client.js', 'cordis.patch.yml', '*.py', 'dashboard']) {
+    assert.ok(files.includes(required), `files 缺少 ${required}`)
+  }
+  assert.ok(files.includes('!**/__pycache__/**'))
+  assert.equal(files.some(f => /(^|\/)tests(\/?$|_)/.test(f)), false)
+  assert.ok(existsSync(join(repoRoot, 'body.py')))
+  assert.ok(existsSync(join(repoRoot, 'dashboard', 'server.py')))
+  assert.ok(existsSync(join(repoRoot, 'tests', 'bridge.test.mjs')))
+  assert.equal(existsSync(join(repoRoot, 'tests_v869')), false) // 纯净仓库不携带本地回归套件；测试套件留在开发环境
+  assert.equal(existsSync(join(repoRoot, 'archive')), false)
+})
+
+test('service defaults to bundled framework root, managed workspace/data dir and bundled body.py', async () => {
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-defaults-'))
+  const svc = new ArmamentService({
+    dashboardUrl: 'http://127.0.0.1:9', dataDir: join(dir, 'data'),
+    pythonPath: process.execPath, verifyPythonVersion: false, logger: { warn() {} },
+  })
+  assert.equal(resolve(svc.frameworkDir), repoRoot)
+  assert.equal(svc.workspaceDir, resolve(join(dir, 'data', 'workspace')))
+  assert.equal(svc.auditFile, join(resolve(join(dir, 'data')), 'audit.jsonl'))
+  assert.equal(svc.bindingsFile, join(resolve(join(dir, 'data')), 'session-bindings.json'))
+  assert.equal(svc.autoStartDashboard, false)
+  const tooling = await svc._resolveTooling('')
+  assert.equal(resolve(tooling.bodyPath), resolve(join(repoRoot, 'body.py')))
+  assert.equal(tooling.python, process.execPath)
+})
+
+test('autoStartDashboard reuses healthy external dashboard and dispose does not stop it', async () => {
+  let hits = 0
+  const { server, url } = await startServer((req, res) => {
+    if (req.url?.startsWith('/api/health')) {
+      hits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, service: 'apf-dashboard', version: '0.3.0', readonly: false, manage: true, pid: 7777 }))
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: false }))
+  })
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-reuse-'))
+  const svc = new ArmamentService({
+    dashboardUrl: url,
+    autoStartDashboard: true,
+    dataDir: join(dir, 'data'),
+    workspace: join(dir, 'workspace'),
+    pythonPath: process.execPath,
+    verifyPythonVersion: false,
+    logger: { warn() {} },
+  })
+  try {
+    const health = await svc.health()
+    assert.equal(health.ok, true)
+    assert.equal(health.dashboard_url, url)
+    assert.equal(health.dashboard.managed, false)
+    assert.equal(health.dashboard.pid, 7777)
+    assert.ok(hits >= 2)
+    await svc.dispose()
+    const after = await fetch(`${url}/api/health`)
+    assert.equal(after.status, 200)
+  } finally {
+    server.close()
+  }
 })

@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""dashboard.actions —— 本地控制台写接口的业务实现（v8.4）。
+
+所有函数都在本机 target 目录上操作，返回 JSON 可序列化 dict。
+控制台操作者记为 dashboard-user，写入审计事件（events.jsonl）与
+控制台动作日志（state/dashboard-actions.jsonl）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import body_api  # noqa: E402
+import events  # noqa: E402
+import goals as goals_mod  # noqa: E402
+import ledger  # noqa: E402
+import roles_runtime  # noqa: E402
+import target_paths  # noqa: E402
+
+ALLOWED_METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
+
+
+def _normalize_scope_host(raw, existing_scheme_by_host=None, default_scheme="http"):
+    """把 host:port / 域名 / URL 规范化为 (host:port, scheme)。
+
+    - www.example.com -> www.example.com:443 (https)
+    - https://www.example.com -> www.example.com:443 (https)
+    - http://example.com -> example.com:80 (http)
+    - localhost:8081 -> localhost:8081，保留既有/默认 scheme（默认 http）
+    """
+    exist = existing_scheme_by_host if isinstance(existing_scheme_by_host, dict) else {}
+    v = str(raw or "").strip()
+    if not v:
+        raise ValueError("资产范围不能为空")
+    if any(ch.isspace() for ch in v):
+        raise ValueError("资产范围不能包含空格：%s" % v)
+    has_scheme = "://" in v
+    if has_scheme:
+        parsed = urlsplit(v)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            raise ValueError("只支持 http/https 资产范围：%s" % v)
+    else:
+        parsed = urlsplit("//" + v)
+        scheme = ""
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host:
+        raise ValueError("无法识别资产范围：%s" % v)
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("资产范围端口无效：%s" % v)
+    if not has_scheme:
+        if port is not None:
+            key = ("[%s]:%d" % (host, port)) if ":" in host else ("%s:%d" % (host, port))
+            if key in exist:
+                scheme = str(exist.get(key) or default_scheme)
+            elif port == 443:
+                scheme = "https"
+            elif port == 80:
+                scheme = "http"
+            else:
+                scheme = str(default_scheme or "http")
+        else:
+            is_local = (host == "localhost" or bool(re.fullmatch(r"\d+\.\d+\.\d+\.\d+", host))
+                        or ":" in host)
+            scheme = str(exist.get(host) or (default_scheme if is_local else "https") or "http")
+        if port is None:
+            port = 443 if scheme == "https" else 80
+    else:
+        if port is None:
+            port = 443 if scheme == "https" else 80
+    if port < 1 or port > 65535:
+        raise ValueError("资产范围端口超出范围：%s" % v)
+    host_out = ("[%s]" % host) if ":" in host and not host.startswith("[") else host
+    return "%s:%d" % (host_out, port), scheme
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _atomic_json(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _audit(target, action, detail=None):
+    try:
+        p = Path(target_paths.target_dir(target)) / "state" / "dashboard-actions.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        row = {"ts": _now(), "by": "dashboard-user", "action": action,
+               "detail": detail or {}}
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _spawn_pending_path(target):
+    return Path(target_paths.target_dir(target)) / "state" / "dashboard-spawn-pending.json"
+
+
+def _leader_consumer_path(target):
+    return Path(target_paths.target_dir(target)) / "state" / "leader-spawn-consumer.json"
+
+
+@contextmanager
+def _spawn_lock(target):
+    """与 spawn_consumer.py 共用同一把跨进程读改写锁。"""
+    lock_path = Path(target_paths.target_dir(target)) / ".dashboard-spawn.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(lock_path), "a+", encoding="utf-8") as fh:
+        with ledger._FileLock(fh):
+            yield
+
+
+def _leader_consumer_status(target, max_age=90.0):
+    """读取 Leader 自动拉起守护心跳；不在线时 auto_spawn=False。"""
+    hb = _read_json(_leader_consumer_path(target), {}) or {}
+    try:
+        age = max(0.0, time.time() - float(hb.get("last_seen_epoch") or 0))
+    except Exception:
+        age = 1e12
+    alive = bool(hb) and age <= float(max_age)
+    return {
+        "alive": alive,
+        "consumer": str(hb.get("consumer") or ""),
+        "state": str(hb.get("state") or ""),
+        "last_seen": str(hb.get("last_seen") or ""),
+        "age_seconds": None if age > 1e11 else round(age, 1),
+    }
+
+
+def _write_spawn_pending(target, role, card, action="add_worker"):
+    p = _spawn_pending_path(target)
+    now = _now()
+    with _spawn_lock(target):
+        data = _read_json(p, {}) or {}
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault("schema", "dashboard-spawn-pending/v1")
+        cards = data.get("cards") if isinstance(data.get("cards"), dict) else {}
+        # 只保存 Leader 拉起所需的启动卡；控制台快照永不返回 nonce。
+        saved = dict(card)
+        saved["role"] = str(role)
+        saved["request_id"] = os.urandom(8).hex()
+        saved["requested_at"] = now
+        saved["requested_action"] = str(action or "add_worker")
+        cards[str(role)] = saved
+        data["cards"] = cards
+        data["updated_at"] = now
+        _atomic_json(p, data)
+    return saved
+
+
+def adjust_budget(target, intent_id, extend=100, reason="用户从控制台追加", resume=False):
+    iid = str(intent_id or "").strip()
+    if not iid:
+        raise ValueError("缺少 intent_id")
+    try:
+        ext = int(extend)
+    except Exception:
+        raise ValueError("追加数量必须是整数")
+    if ext <= 0:
+        raise ValueError("追加数量必须 > 0")
+    out = body_api.intent_budget_adjust(
+        str(target), iid, extend=ext,
+        reason=(str(reason or "").strip() or "用户从控制台追加"),
+        by="dashboard-user", resume=bool(resume))
+    _audit(target, "budget_adjust", {"intent_id": iid, "extend": ext,
+                                     "reason": reason, "resume": bool(resume)})
+    return {"schema": "dashboard-action/v1", "ok": True, "action": "budget_adjust",
+            "intent_id": iid, "old_quota": out.get("old_quota"),
+            "quota": out.get("quota"), "delta": out.get("delta"),
+            "state": out.get("state")}
+
+
+def pause_intent(target, intent_id, reason="用户从控制台暂停"):
+    iid = str(intent_id or "").strip()
+    if not iid:
+        raise ValueError("缺少 intent_id")
+    out = body_api.intent_pause(str(target), iid, reason=str(reason or ""),
+                                by="dashboard-user")
+    _audit(target, "intent_pause", {"intent_id": iid, "reason": reason})
+    return {"schema": "dashboard-action/v1", "ok": True, "action": "intent_pause",
+            "intent_id": iid, "state": "paused" if out.get("ok") else "unknown"}
+
+
+def add_worker(target, n=1, session=""):
+    try:
+        n = max(1, min(8, int(n or 1)))
+    except Exception:
+        n = 1
+    out = roles_runtime.add_workers(str(target), n=n, session=str(session or ""))
+    added = out.get("added") or []
+    if added:
+        try:
+            roles_runtime.mark_spawn(str(target), added, ttl=300)
+        except Exception:
+            pass
+    for card in (out.get("cards") or []):
+        _write_spawn_pending(target, card.get("role") or "", card, action="add_worker")
+    events.append(target, "worker_added",
+                  {"added": added, "workers": out.get("workers") or []},
+                  actor="dashboard-user")
+    _audit(target, "add_worker", {"added": added})
+    consumer = _leader_consumer_status(target)
+    auto = bool(consumer.get("alive"))
+    if auto:
+        message = ("已生成启动卡并通知 Leader 自动拉起守护（%s）；守护会创建独立 Worker 子代理，"
+                   "hello 后自动在线。" % (consumer.get("consumer") or "leader-watch"))
+    else:
+        message = ("已生成启动卡并写入 state/dashboard-spawn-pending.json；"
+                   "未检测到 Leader 自动拉起守护在线，等待 Leader 拉起；hello 后自动变为在线。")
+    return {"schema": "dashboard-action/v1", "ok": True, "action": "add_worker",
+            "added": added, "workers": out.get("workers") or [],
+            "worker_pool_size": out.get("worker_pool_size"),
+            "pending": True, "auto_spawn": auto,
+            "leader_consumer": consumer,
+            "message": message}
+
+
+def rotate_role(target, role, agent="", ttl=0):
+    role = str(role or "").strip()
+    if not role:
+        raise ValueError("缺少 role")
+    out = roles_runtime.rotate(str(target), role, agent=str(agent or ""), ttl=ttl or None)
+    card = out.get("card") or {}
+    if card:
+        _write_spawn_pending(target, card.get("role") or role, card, action="rotate_role")
+    events.append(target, "role_changed",
+                  {"role": role, "action": "rotate",
+                   "pending": bool(out.get("spawning"))},
+                  actor="dashboard-user")
+    _audit(target, "rotate_role", {"role": role, "agent": str(agent or "")})
+    consumer = _leader_consumer_status(target)
+    auto = bool(consumer.get("alive"))
+    if auto:
+        message = ("已重签 %s 并通知 Leader 自动拉起守护（%s）；新代理 hello 后自动在线。"
+                   % (role, consumer.get("consumer") or "leader-watch"))
+    else:
+        message = "已重签 %s 并生成启动卡；未检测到 Leader 自动拉起守护，等待 Leader 拉起后在线。" % role
+    return {"schema": "dashboard-action/v1", "ok": True, "action": "rotate_role",
+            "role": role, "agent_slot": out.get("agent_slot") or agent,
+            "prompt_rev": card.get("prompt_rev") or roles_runtime.PROMPT_REV,
+            "pending": True, "auto_spawn": auto,
+            "leader_consumer": consumer,
+            "message": message}
+
+
+def remind_planner(target, message="", kind="remind"):
+    text = str(message or "").strip()
+    if not text:
+        text = ("[remind] 控制台提醒：请立刻查看队列与最新事件，补足可领取意图；"
+                "如低收益请换攻击面或发阻塞清单。")
+    rec = {}
+    msg_err = ""
+    try:
+        import msg as msg_mod
+        rec = msg_mod.append(str(target), "status", "dashboard-user", "Planner",
+                             text, ref="dashboard-remind") or {}
+    except Exception as exc:  # noqa: BLE001
+        msg_err = str(exc)
+    deduped = bool(rec.get("deduped"))
+    seq = int(rec.get("seq") or 0)
+    if not deduped:
+        events.append(target, "control",
+                      {"action": "remind_planner", "text": text[:300],
+                       "message_seq": seq},
+                      actor="dashboard-user")
+        _audit(target, "remind_planner", {"text": text[:300], "message_seq": seq})
+    if msg_err:
+        msg_txt = "提醒未写入 Planner 收件箱：%s" % msg_err
+    elif deduped:
+        msg_txt = "刚提醒过，同一条消息已在 Planner 收件箱（seq %d），未重复写入" % seq
+    else:
+        msg_txt = "已写入 Planner 收件箱（seq %d）；Planner 读取/响应后卡片状态会自动更新" % seq
+    return {"schema": "dashboard-action/v1", "ok": not bool(msg_err),
+            "action": "remind_planner", "message_seq": seq,
+            "deduped": deduped, "message": msg_txt}
+
+
+def update_mission(target, payload, by="dashboard-user"):
+    """编辑任务合同：目标/范围 hosts/允许方法/禁止行为/注意事项。
+
+    修改范围属于授权变更：控制台要求前端二次确认；后端只校验格式与写审计。
+    写入 mission.json（contract + version）、scope.json、goals.json、
+    constraints.json（dashboard-mission 来源的 keyword deny）。
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("任务合同必须是对象")
+    tpath = Path(target_paths.target_dir(target))
+    mission_p = target_paths.mission_json_path(target)
+    scope_p = tpath / "scope.json"
+    goals_p = tpath / "goals.json"
+
+    mission = _read_json(mission_p, {}) or {}
+    if not isinstance(mission, dict):
+        mission = {}
+    scope = _read_json(scope_p, {}) or {}
+    if not isinstance(scope, dict):
+        scope = {}
+    goals_doc = goals_mod._read(str(target)) if hasattr(goals_mod, "_read") else _read_json(goals_p, {})
+    if not isinstance(goals_doc, dict):
+        goals_doc = {"schema": getattr(goals_mod, "SCHEMA", "goals/v1"), "goals": []}
+
+    # ---- goals ----
+    goals_in = payload.get("goals")
+    old_goals = list(goals_doc.get("goals") or [])
+    old_by_id = {str(g.get("id") or ""): g for g in old_goals if isinstance(g, dict)}
+    if isinstance(goals_in, list):
+        new_goals = []
+        for idx, g in enumerate(goals_in):
+            if not isinstance(g, dict):
+                continue
+            text = str(g.get("text") or "").strip()
+            if not text:
+                continue
+            metric = str(g.get("metric") or "").strip()
+            gid = str(g.get("id") or "").strip()
+            if gid and gid in old_by_id:
+                merged = dict(old_by_id[gid])
+                merged["text"] = text
+                merged["metric"] = metric
+                new_goals.append(merged)
+            else:
+                fresh = goals_mod._goal(text, metric=metric)
+                new_goals.append(fresh)
+        if not new_goals:
+            raise ValueError("任务合同至少保留 1 个目标")
+        goals_doc["goals"] = new_goals
+
+    # ---- scope ----
+    hosts_in = payload.get("hosts")
+    methods_in = payload.get("allow_methods")
+    if isinstance(hosts_in, list):
+        hosts = []
+        old_scheme_map = scope.get("scheme_by_host") if isinstance(scope.get("scheme_by_host"), dict) else {}
+        new_scheme_map = {}
+        default_scheme = str(scope.get("scheme") or "http")
+        for h in hosts_in:
+            try:
+                v, scheme = _normalize_scope_host(h, old_scheme_map, default_scheme)
+            except ValueError as exc:
+                raise ValueError(str(exc))
+            if v not in hosts:
+                hosts.append(v)
+                new_scheme_map[v] = scheme
+        if not hosts:
+            raise ValueError("范围至少保留 1 个 host:port")
+        scope["hosts"] = hosts
+        scope["scheme_by_host"] = {
+            k: str(v) for k, v in old_scheme_map.items() if k in hosts
+        }
+        scope["scheme_by_host"].update(new_scheme_map)
+        # 清掉不在新 hosts 中的 host_policies，避免旧授权残留。
+        hp = scope.get("host_policies")
+        if isinstance(hp, dict):
+            scope["host_policies"] = {k: v for k, v in hp.items() if k in hosts}
+    if isinstance(methods_in, list):
+        methods = []
+        for m in methods_in:
+            v = str(m or "").strip().upper()
+            if not v:
+                continue
+            if v not in ALLOWED_METHODS:
+                raise ValueError("不支持的 HTTP 方法：%s" % v)
+            if v not in methods:
+                methods.append(v)
+        if not methods:
+            raise ValueError("允许方法至少保留 1 个")
+        scope["allowed_methods"] = methods
+
+    # ---- forbidden → constraints(dashboard-mission keyword deny) ----
+    forbidden_in = payload.get("forbidden")
+    forbidden = []
+    if isinstance(forbidden_in, list):
+        for x in forbidden_in:
+            v = str(x or "").strip()
+            if v and v not in forbidden:
+                forbidden.append(v[:120])
+        try:
+            import constraints as cons_mod
+            cons = cons_mod.load(str(target))
+            deny = []
+            for r in (cons.get("deny") or []):
+                if isinstance(r, dict) and str(r.get("source") or "") == "dashboard-mission" \
+                        and str(r.get("kind") or "") == "keyword":
+                    continue
+                deny.append(r)
+            cons["deny"] = deny
+            cons_mod.save(str(target), cons)
+            for v in forbidden:
+                cons_mod.add(str(target), "keyword", v, side="deny",
+                             why="控制台任务合同禁止行为",
+                             source="dashboard-mission")
+        except Exception as exc:
+            raise ValueError("同步禁止行为约束失败：%s" % exc)
+
+    # ---- notes / version ----
+    notes = str(payload.get("notes") or "").strip() if "notes" in payload else ""
+    contract = mission.get("contract") if isinstance(mission.get("contract"), dict) else {}
+    if "notes" in payload:
+        contract["notes"] = notes
+    contract["goals"] = [{"id": g.get("id"), "text": g.get("text"), "metric": g.get("metric") or ""}
+                         for g in (goals_doc.get("goals") or [])]
+    contract["scope"] = {"hosts": list(scope.get("hosts") or []),
+                         "allow_methods": list(scope.get("allowed_methods") or [])}
+    contract["forbidden"] = forbidden
+    try:
+        old_ver = int(mission.get("version") or 1)
+    except Exception:
+        old_ver = 1
+    mission["contract"] = contract
+    mission["forbidden"] = forbidden
+    mission["version"] = old_ver + 1
+    mission["updated_at"] = _now()
+    mission["updated_by"] = str(by or "dashboard-user")
+
+    with ledger.exclusive(str(target), "mission"):
+        _atomic_json(mission_p, mission)
+        _atomic_json(scope_p, scope)
+        _atomic_json(goals_p, goals_doc)
+    events.append(target, "mission_updated",
+                  {"version": mission["version"], "hosts": scope.get("hosts") or [],
+                   "allow_methods": scope.get("allowed_methods") or [],
+                   "forbidden": forbidden},
+                  actor=by)
+    _audit(target, "update_mission", {"version": mission["version"],
+                                      "hosts": scope.get("hosts") or [],
+                                      "methods": scope.get("allowed_methods") or []})
+    return {"schema": "dashboard-action/v1", "ok": True, "action": "update_mission",
+            "version": mission["version"],
+            "message": "任务合同已保存为版本 %d" % mission["version"]}
+
+
+# ---------------------------------------------------------------------------
+# DSH Worker 回写接口（v8.4.6-dsh）
+# 这些接口只服务 DSH 宿主工具，不接受任意模型输入直接构造命令；所有写入都
+# 通过 Armament body_api 完成（复用 intent owner / evidence seal / event 机制），
+# 让 DSH Worker 的领取、证据与收尾真实出现在仪表盘时间线和意图状态里。
+# ---------------------------------------------------------------------------
+DSH_AGENT_RE = re.compile(r"^dsh:[A-Za-z0-9_.-]{1,112}$")
+DSH_SENSITIVE_KEYS = {
+    "token", "role_token", "role-token", "authorization", "cookie", "set-cookie",
+    "password", "passwd", "api_key", "apikey", "secret", "worker_token",
+    "worker-token", "credential", "credentials",
+}
+
+
+def _dsh_agent(raw):
+    agent = str(raw or "").strip()
+    if not DSH_AGENT_RE.fullmatch(agent):
+        raise ValueError("agent 必须是 dsh:<字母数字._->（3-118 字符）")
+    return agent
+
+
+def _dsh_intent_id(raw):
+    iid = str(raw or "").strip()
+    if not iid or len(iid) > 120 or any(ch.isspace() for ch in iid):
+        raise ValueError("缺少或非法的 intent_id")
+    return iid
+
+
+def _dsh_clean_value(value, depth=0):
+    """裁剪 DSH 回写载荷并剔除凭据字段，防止证据里写入不必要的秘密。"""
+    if depth > 4:
+        return "[已截断]"
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:4000]
+    if isinstance(value, list):
+        return [_dsh_clean_value(v, depth + 1) for v in value[:30]]
+    if isinstance(value, dict):
+        out = {}
+        for k, v in list(value.items())[:40]:
+            key = str(k)
+            if key.strip().lower() in DSH_SENSITIVE_KEYS:
+                continue
+            out[key[:80]] = _dsh_clean_value(v, depth + 1)
+        return out
+    return str(value)[:500]
+
+
+def dsh_claim(target, intent_id, agent, ttl=0):
+    target = str(target)
+    iid = _dsh_intent_id(intent_id)
+    agent = _dsh_agent(agent)
+    try:
+        ttl_i = int(ttl) if ttl not in (None, "") else 0
+    except Exception:
+        ttl_i = 0
+    # DSH Worker 默认不设自动过期租约（ttl=0）；由 Worker finish / 手动处置收尾，避免长任务被误回收。
+    ttl_i = 0 if ttl_i <= 0 else min(7200, ttl_i)
+    out = body_api.intent_claim(target, iid, agent, ttl=ttl_i)
+    node = out.get("node") or {}
+    payload = node.get("payload") or {}
+    _audit(target, "dsh_claim", {"intent_id": iid, "agent": agent, "ttl": ttl_i})
+    return {
+        "schema": "dashboard-dsh-claim/v1", "ok": True, "action": "dsh_claim",
+        "intent_id": node.get("id") or iid,
+        "owner": node.get("owner") or agent,
+        "state": node.get("state") or "running",
+        "summary": str(payload.get("summary") or "")[:600],
+        "quota": payload.get("quota", payload.get("budget", 0)),
+        "used": payload.get("used", 0),
+        "remaining": payload.get("remaining", None),
+        "lease_until": node.get("lease_until") or payload.get("lease_until") or "",
+        "ttl": ttl_i,
+    }
+
+
+def dsh_heartbeat(target, intent_id, agent, ttl=0):
+    target = str(target)
+    iid = _dsh_intent_id(intent_id)
+    agent = _dsh_agent(agent)
+    try:
+        ttl_i = int(ttl) if ttl not in (None, "") else 0
+    except Exception:
+        ttl_i = 0
+    ttl_i = 0 if ttl_i <= 0 else min(7200, ttl_i)
+    out = body_api.intent_heartbeat(target, iid, agent, ttl=ttl_i)
+    _audit(target, "dsh_heartbeat", {"intent_id": iid, "agent": agent, "ttl": ttl_i})
+    return {
+        "schema": "dashboard-dsh-heartbeat/v1", "ok": bool(out.get("ok", True)),
+        "action": "dsh_heartbeat", "intent_id": iid, "owner": agent,
+        "lease_until": (out.get("node") or {}).get("lease_until") or "",
+    }
+
+
+def dsh_record(target, intent_id, agent, kind="evidence", payload=None,
+               related_intent_id="", force_new_finding=False):
+    target = str(target)
+    # Router 直接回写发现/独立复核证据时可以不挂 intent；Worker 仍会带自己的 intent_id，
+    # body_api.record 会在有 intent_id 时执行 owner 校验。
+    raw_iid = str(intent_id or "").strip()
+    iid = _dsh_intent_id(raw_iid) if raw_iid else ""
+    rel_raw = str(related_intent_id or "").strip()
+    rel_iid = _dsh_intent_id(rel_raw) if rel_raw else ""
+    agent = _dsh_agent(agent)
+    k = str(kind or "evidence").strip().lower()
+    if k == "find":
+        k = "finding"
+    if k not in ("evidence", "fact", "finding"):
+        raise ValueError("DSH 回写 kind 只允许 evidence / fact / finding")
+    if not isinstance(payload, dict):
+        raise ValueError("payload 必须是对象")
+    clean = _dsh_clean_value(payload)
+    title = str(clean.get("title") or "").strip()
+    summary = str(clean.get("summary") or clean.get("note") or "").strip()
+    if not title:
+        raise ValueError("记录证据/发现需要 title")
+    if not summary:
+        raise ValueError("记录证据/发现需要 summary")
+    clean["title"] = title[:300]
+    clean["summary"] = summary[:4000]
+    clean.setdefault("source", "dsh-armament")
+    if k == "finding":
+        if not iid:
+            clean["discovered_by"] = agent
+        clean.setdefault("role", "Worker")
+        # DSH 只能写“发现候选”，已确认结论必须走 Verifier 独立复核，防止 Worker 自证污染计数。
+        clean["status"] = "open_proof_gap"
+        clean.setdefault("note", summary[:2000])
+        if force_new_finding:
+            clean["force_new_finding"] = True
+        ev = clean.get("evidence") if clean.get("evidence") is not None else clean.get("evidence_refs")
+        clean["evidence"] = _dsh_evidence_refs(ev)
+        cat = str(clean.get("category") or clean.get("vulnclass") or "").strip()
+        if cat:
+            clean["category"] = cat[:80]
+            clean.setdefault("vulnclass", cat[:80])
+        clean.setdefault("endpoint", str(clean.get("url") or "")[:400])
+    else:
+        clean.setdefault("role", "Worker")
+    raw_json = json.dumps(clean, ensure_ascii=False)
+    if len(raw_json) > 12000:
+        raise ValueError("证据载荷过大（上限 12000 字符），请精简后再记录")
+    out = body_api.record(target, k, clean, source="dsh-armament",
+                          intent_id=iid, agent=agent,
+                          related_intent_id=rel_iid)
+    _audit(target, "dsh_record", {"intent_id": iid, "related_intent_id": rel_iid,
+                                  "agent": agent, "kind": k,
+                                  "evidence_id": out.get("id"), "path": out.get("path"),
+                                  "merged": bool(out.get("merged"))})
+    return {
+        "schema": "dashboard-dsh-record/v1", "ok": True, "action": "dsh_record",
+        "intent_id": iid, "related_intent_id": rel_iid, "kind": k,
+        "evidence_id": out.get("id") or "",
+        "finding_id": (out.get("id") or "") if k == "finding" else "",
+        "duplicate_of": out.get("duplicate_of") or "",
+        "merged": bool(out.get("merged")),
+        "evidence_ref": out.get("path") or out.get("storage") or "",
+        "graph_state": out.get("graph_state") or "",
+        "downgraded": out.get("downgraded") or "",
+    }
+
+
+def _dsh_evidence_refs(raw):
+    items = raw if isinstance(raw, list) else ([] if raw in (None, "") else [raw])
+    out = []
+    for item in items:
+        ref = str(item or "").strip().replace("\\", "/")
+        if not ref:
+            continue
+        if len(ref) > 300 or ref.startswith("/") or ".." in ref.split("/"):
+            raise ValueError("非法证据引用：%s" % ref[:80])
+        if ref not in out:
+            out.append(ref)
+    return out[:20]
+
+
+def _dsh_lines(raw):
+    if isinstance(raw, list):
+        items = raw
+    else:
+        items = re.split(r"[\n,，]+", str(raw or ""))
+    return [str(x).strip()[:300] for x in items if str(x).strip()][:20]
+
+
+def dsh_release(target, intent_id, agent="", reason=""):
+    """A1：释放 DSH Worker 结束/失败后仍停在 running 的意图（仅 running；不碰 blocked/finished）。"""
+    target = str(target)
+    iid = _dsh_intent_id(intent_id)
+    agent_s = _dsh_agent(agent) if str(agent or "").strip() else ""
+    import graph as graph_mod
+    node = graph_mod.get(target, iid)
+    if node is None or node.get("kind") != "intent":
+        raise ValueError("intent 不存在: %s" % iid)
+    st = str(node.get("state") or "")
+    if st != "running":
+        return {"schema": "dashboard-dsh-release/v1", "ok": True, "action": "dsh_release",
+                "intent_id": iid, "skipped": True, "state": st,
+                "reason": "intent 已不在 running，无需释放"}
+    owner = str(node.get("owner") or "")
+    if agent_s and owner and owner != agent_s:
+        raise ValueError("release 被拒：当前 owner=%s 与 agent=%s 不一致" % (owner, agent_s))
+    why = str(reason or "").strip()[:500] or "DSH Worker 结束但未 finish，自动释放"
+    out = body_api.intent_release(target, iid, owner or agent_s or "dsh-armament",
+                                  force=True, reason=why, role="")
+    _audit(target, "dsh_release", {"intent_id": iid, "agent": owner or agent_s,
+                                   "previous_owner": owner, "reason": why})
+    return {"schema": "dashboard-dsh-release/v1", "ok": True, "action": "dsh_release",
+            "intent_id": iid, "skipped": False, "state": "open",
+            "previous_owner": owner, "reason": why}
+
+
+def dsh_finish(target, intent_id, agent, state="done", verdict="", reason="",
+               evidence=None, tried=None, remaining="", blocked_by="",
+               summary="", coverage_refs=None):
+    target = str(target)
+    iid = _dsh_intent_id(intent_id)
+    agent = _dsh_agent(agent)
+    st = str(state or "done").strip().lower()
+    if st not in ("done", "exhausted", "blocked", "stopped"):
+        raise ValueError("state 只允许 done/exhausted/blocked/stopped")
+    vd = str(verdict or "").strip().lower()
+    if vd and vd not in ("confirmed", "ruled_out", "open_proof_gap"):
+        raise ValueError("verdict 只允许 confirmed/ruled_out/open_proof_gap")
+    refs = _dsh_evidence_refs(evidence)
+    tried_l = _dsh_lines(tried)
+    out = body_api.intent_finish(
+        target, iid, st,
+        reason=str(reason or "").strip()[:2000],
+        agent=agent,
+        verdict=vd,
+        evidence=refs,
+        tried=tried_l,
+        remaining=str(remaining or "").strip()[:1000],
+        blocked_by=str(blocked_by or "").strip()[:500],
+        summary=str(summary or "").strip()[:4000],
+        coverage_refs=coverage_refs,
+    )
+    node = out.get("node") or {}
+    payload = node.get("payload") or {}
+    _audit(target, "dsh_finish", {"intent_id": iid, "agent": agent, "state": st,
+                                  "verdict": vd, "evidence_count": len(refs),
+                                  "summary_source": out.get("finish_summary_source") or ""})
+    return {
+        "schema": "dashboard-dsh-finish/v1", "ok": bool(out.get("ok", True)),
+        "action": "dsh_finish", "intent_id": iid,
+        "state": node.get("state") or st,
+        "verdict": payload.get("verdict") or vd,
+        "evidence_count": len(refs),
+        "reason": str(payload.get("finish_reason") or reason or "")[:500],
+        "summary": str(out.get("finish_summary") or payload.get("finish_summary") or "")[:4000],
+        "summary_source": out.get("finish_summary_source") or payload.get("finish_summary_source") or "",
+        "remaining": str(payload.get("remaining") or remaining or "")[:1000],
+        "coverage_refs": out.get("coverage_refs") or [],
+        "coverage_refs_requested": out.get("coverage_refs_requested") or [],
+        "coverage_unavailable": out.get("coverage_unavailable") or "",
+        "evidence_refs": refs,
+        "blocked_downstream": out.get("blocked_downstream") or [],
+    }

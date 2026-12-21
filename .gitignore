@@ -1,5 +1,42 @@
+# Node / DSH 插件产物
 node_modules/
 *.tgz
 .DS_Store
 Thumbs.db
 *.log
+
+# Python 缓存与构建产物
+__pycache__/
+*.pyc
+dist/
+*.bak
+*.egg-info/
+*.tmp
+
+# v7.5.0: 运行态与凭证，不进版本库
+targets/
+runs-*/
+role-spawn.json
+roles.json
+mission.json
+*.db
+*.db-journal
+.locks/
+ops/
+evidence/
+acceptance/logs/
+demo-reports/
+
+# git 化补充：凭证、本地环境、编辑器、日志
+body_help.txt
+.env
+.env.*
+*.log
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.idea/
+.vscode/
+*.pem
+*.key

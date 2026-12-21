@@ -1,0 +1,913 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""graph.py —— v7.0 统一探索图（append-only JSONL + 派生视图）。
+
+设计目标（任务书第二部分）：
+- `target/graph.jsonl` 是唯一事件日志；每次创建/更新都 append 一条完整快照，
+  读取时按 id 取最后一条，天然保留变更历史。
+- 7 种节点、严格状态机；goal 的 met/abandoned 只允许人通过 close-goal 改。
+- 血缘：intent.parent_ids 指向上游 fact/intent；fact/finding.from_intent 指向
+  产出它的 intent；Verifier 的 verification{} 独立记录，不改原始 evidence。
+
+本模块只做图操作，不发包、不做决策。body.py / body_api.py 是唯一入口。
+"""
+import hashlib
+import json
+import fastjson
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+import goals  # noqa: E402
+import ledger as ledger_mod  # noqa: E402
+import read_context  # noqa: E402
+import target_paths  # noqa: E402
+
+GRAPH_FILE = "graph.jsonl"
+
+# v7.7.0：术语统一，fact → find。`fact` 保留为 deprecated 别名，
+# 只为读旧 graph.jsonl；新写入一律用 find。
+KIND_ALIAS = {"fact": "find"}
+# v7.7.1 P1-1：verify 的 --finding 要同时认 finding 和 find。
+# B1 把 fact 改名 find 后，resolve_finding 只匹配 finding，导致 verify 找不到
+# 明明存在于图里的 find 节点（报"finding 节点不存在"）。
+FINDING_KINDS = ("finding", "find")
+
+STATES = {
+    "begin": {"open"},
+    "goal": {"open", "met", "abandoned"},
+    "intent": {"open", "running", "paused", "done", "blocked", "exhausted", "stopped", "deleted"},
+    # v7.7.3 FI-W03：允许 pending —— 覆盖"有证据但未证实"的侦察观察，
+    # 不再被迫在 confirmed/dismissed 之间二选一。
+    "find": {"pending", "confirmed", "dismissed"},
+    "fact": {"confirmed", "dismissed"},   # deprecated：读旧数据用
+    "finding": {"pending", "confirmed", "dismissed"},
+    "finding_dowgrade": {"confirmed"},
+    "hint": {"active", "consumed"},
+    "digest": {"active", "superseded"},
+    "lead": {"open", "consumed", "dropped"},
+    "chain": {"open", "active", "done", "abandoned"},
+    "expand": {"pending", "dispatched", "done", "dropped"},
+}
+
+TERMINAL = {
+    "goal": {"met", "abandoned"},
+    "intent": {"done", "blocked", "exhausted", "stopped", "deleted"},
+    "find": {"dismissed"},
+    "fact": {"dismissed"},   # deprecated
+    "finding": {"dismissed"},
+    "hint": {"consumed"},
+    "digest": {"superseded"},
+    "lead": {"consumed", "dropped"},
+    "chain": {"done", "abandoned"},
+    "expand": {"done", "dropped"},
+}
+
+INTENT_FLOW = {
+    "open": {"running", "paused", "blocked", "exhausted", "stopped", "deleted"},
+    "running": {"open", "paused", "done", "blocked", "exhausted", "stopped", "deleted"},
+    "paused": {"open", "stopped"},
+    "done": set(),
+    "blocked": {"open"},
+    "exhausted": set(),
+    "stopped": set(),
+    "deleted": set(),
+}
+
+PREFIX = {"begin": "begin", "goal": "goal", "intent": "intent", "find": "find",
+          "fact": "fact",
+          "finding": "finding", "hint": "hint", "digest": "digest",
+          "lead": "lead", "chain": "chain", "expand": "expand"}
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def path(target):
+    return Path(target_paths.target_dir(target)) / GRAPH_FILE
+
+
+def _new_id(kind, payload, business_key=None):
+    """v8.3.2 R2-2：确定性 ID（幂等）。
+
+    旧实现把 time.time_ns()/strftime 掺进 blob：同 payload 重试一定得到新 id，
+    网络重试或 agent 重放就会在图上堆重复节点。现在 id 只由
+    (kind, business_key) 决定；未显式给 business_key 时用 payload 的规范化 JSON。
+    """
+    if business_key is None:
+        business_key = fastjson.dumps(payload or {}, ensure_ascii=False,
+                                      sort_keys=True, separators=(",", ":"))
+    blob = "%s|%s" % (kind, business_key)
+    return "%s-%s" % (PREFIX.get(kind, kind), hashlib.sha256(
+        blob.encode("utf-8")).hexdigest()[:10])
+
+
+GRAPH_SCHEMA = "graph/v1"
+
+
+def _append_raw(target, row):
+    p = path(target)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = fastjson.dumps(row, ensure_ascii=False) + "\n"
+    with p.open("a", encoding="utf-8") as f:
+        with ledger_mod._FileLock(f):
+            # v8.3.3 R5 SO-4：新文件首行写 schema 头；旧读端无 id 行自动忽略。
+            try:
+                need_header = f.tell() == 0
+            except Exception:
+                need_header = p.stat().st_size == 0
+            if need_header:
+                header = {"schema": GRAPH_SCHEMA, "kind": "header", "ts": _now()}
+                f.write(fastjson.dumps(header, ensure_ascii=False) + "\n")
+            f.write(data)
+            f.flush()
+
+
+def _validate(kind, state):
+    if kind not in STATES:
+        raise ValueError("非法节点类型: %s（允许 %s）" % (kind, ",".join(STATES)))
+    if state not in STATES[kind]:
+        raise ValueError("%s 节点非法状态: %s（允许 %s）" % (
+            kind, state, ",".join(sorted(STATES[kind]))))
+
+
+def append_node(target, kind, payload=None, state=None, priority=0, origin="",
+                owner="", parent_ids=None, from_intent="", evidence=None,
+                confidence="observed", node_id=None, verification=None,
+                business_key=None, locked=False):
+    """创建一个节点；返回完整节点。
+
+    v8.3.2 R2-2：同 business_key（或同 payload）→ 同一个 id。id 已存在时
+    不再无限追加重复快照，而是走 update_node 的合并语义（状态不回退），
+    节点数不增长；重复调用返回同一节点。
+    """
+    kind = str(kind or "").strip().lower()
+    kind = KIND_ALIAS.get(kind, kind)   # v7.7.0：fact → find，新写入不再产生 fact
+    state = state or ("open" if kind in ("begin", "goal", "intent", "lead", "chain") else
+                      "pending" if kind == "expand" else
+                      "active" if kind in ("hint", "digest") else "confirmed")
+    _validate(kind, state)
+    payload = dict(payload or {})
+    evidence = list(evidence or [])
+    nid = node_id or _new_id(kind, payload, business_key=business_key)
+    if locked:
+        return _append_node_locked(
+            target, kind, payload, state, priority, origin, owner, parent_ids,
+            from_intent, evidence, confidence, nid, verification)
+    with ledger_mod.exclusive(target, "graph"):
+        return _append_node_locked(
+            target, kind, payload, state, priority, origin, owner, parent_ids,
+            from_intent, evidence, confidence, nid, verification)
+
+
+def _append_node_locked(target, kind, payload, state, priority, origin, owner,
+                        parent_ids, from_intent, evidence, confidence, nid,
+                        verification):
+    existing = load(target).get(str(nid))
+    if existing is not None:
+        # 幂等写：同 id 已存在 → 合并（payload 新键/新证据/更高优先级），状态绝不回退。
+        cur_payload = dict(existing.get("payload") or {})
+        delta = {k: v for k, v in payload.items() if cur_payload.get(k) != v}
+        cur_evidence = list(existing.get("evidence") or [])
+        ev_add = [e for e in evidence if e and e not in cur_evidence]
+        same = (existing.get("kind") == kind and delta == {} and not ev_add
+                and int(existing.get("priority") or 0) >= int(priority or 0)
+                and (not owner or str(existing.get("owner") or "") == str(owner))
+                and list(existing.get("parent_ids") or []) ==
+                    [str(x) for x in (parent_ids or []) if str(x).strip()])
+        if same:
+            return existing
+        new_priority = max(int(existing.get("priority") or 0), int(priority or 0))
+        updated = _update_node_locked(
+            target, str(nid), state=None,
+            owner=(str(owner) if owner else None),
+            payload_merge=(delta or None), evidence_add=(ev_add or None),
+            origin=(str(origin) if origin else None),
+            completed=False, expect_owner=None,
+            priority=(new_priority if new_priority != int(existing.get("priority") or 0)
+                      else None))
+        return updated
+    now = _now()
+    node = {
+        "id": str(nid),
+        "kind": kind,
+        "state": state,
+        "payload": payload,
+        "priority": int(priority or 0),
+        "origin": str(origin or ""),
+        "owner": str(owner or ""),
+        "parent_ids": [str(x) for x in (parent_ids or []) if str(x).strip()],
+        "from_intent": str(from_intent or ""),
+        "created_at": now,
+        "updated_at": now,
+        "completed_at": now if state in TERMINAL.get(kind, set()) else "",
+        "evidence": evidence,
+        "confidence": str(confidence or "observed"),
+        "verification": dict(verification or {}),
+        "event": "create",
+    }
+    _append_raw(target, node)
+    return node
+
+
+_EVENTS_CACHE = {}
+
+
+def read_events(target):
+    p = path(target)
+    if not p.exists():
+        return []
+    try:
+        st = p.stat()
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        cached = _EVENTS_CACHE.get(key)
+        if cached is not None:
+            return cached
+    except OSError:
+        key = None
+    rows = []
+    for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = fastjson.loads(line)
+        except Exception:
+            continue
+        if isinstance(row, dict) and row.get("id"):
+            # v7.7.0：历史 graph.jsonl 里的 kind=fact 在读取时统一映射为 find，
+            # 下游只认 find；文件本身不改写，保证老目标目录可回滚。
+            if row.get("kind") == "fact":
+                row = dict(row, kind="find")
+            rows.append(row)
+    if key is not None:
+        if len(_EVENTS_CACHE) >= 16:
+            _EVENTS_CACHE.clear()
+        _EVENTS_CACHE[key] = rows
+    return rows
+
+
+def load(target, downgrade_unproven=True):
+    """按 id 取最后一条快照；返回 {id: node}。
+
+    P7：confirmed find/finding 若既没有 evidence，也没有 verification_report_id，
+    这个 confirmed 是记录态而不是结论态。读时降级为 pending，避免下游把“只写了
+    一条标题”的空壳当已确认漏洞；不修改磁盘事件，保留原始写入可审计。
+    """
+    # 读上下文内复用：一次快照/can_close 里同一 target 会被 graph.load 十几次，
+    # 每次都重扫 1MB+ 的 graph.jsonl 并重建字典。只读范围外仍有进程级 _EVENTS_CACHE。
+    key = ("graph.load", read_context.target_key(target), bool(downgrade_unproven))
+    hit = read_context.lookup(key)
+    if hit is not read_context._MISSING:
+        return hit
+    out = {}
+    downgrades = {}
+    events = read_events(target)
+    for row in events:
+        if row.get("kind") == "finding_dowgrade":
+            payload = row.get("payload") or {}
+            fid = str(payload.get("finding_id") or "")
+            if fid:
+                downgrades[fid] = payload
+    for row in events:
+        if downgrade_unproven and row.get("kind") in ("find", "finding", "fact") \
+                and row.get("state") == "confirmed":
+            payload = row.get("payload") or {}
+            fid = str(payload.get("find_id") or payload.get("finding_id") or row.get("id") or "")
+            if fid in downgrades:
+                row = dict(row)
+                row["state"] = ("pending" if str(downgrades[fid].get("to") or "") ==
+                                "open_proof_gap" else "dismissed")
+                p = dict(payload)
+                p["audit_dowgraded"] = downgrades[fid].get("reason") or "finding_dowgrade"
+                row["payload"] = p
+            elif not (row.get("evidence") or payload.get("verification_report_id")):
+                row = dict(row)
+                row["state"] = "pending"
+                p = dict(payload)
+                p["audit_downgraded"] = "confirmed_without_evidence"
+                row["payload"] = p
+            else:
+                verification = payload.get("verification") or {}
+                reason = ""
+                if isinstance(verification, dict) and verification:
+                    result = str(verification.get("result") or "").strip().lower()
+                    if result and result not in ("confirm", "confirmed", "pass", "true"):
+                        reason = "verification_not_confirmed"
+                    elif verification.get("independent") is not True:
+                        reason = "verification_not_independent"
+                    elif verification.get("self_review") is True:
+                        reason = "verification_self_review"
+                if reason:
+                    row = dict(row)
+                    row["state"] = "pending"
+                    p = dict(payload)
+                    p["audit_downgraded"] = reason
+                    row["payload"] = p
+        out[str(row["id"])] = row
+    read_context.put(key, out)
+    return out
+
+
+def get(target, node_id):
+    return load(target).get(str(node_id or ""))
+
+
+def update_node(target, node_id, state=None, owner=None, payload_merge=None,
+                evidence_add=None, verification=None, origin=None,
+                completed=False, expect_owner=None):
+    """追加一条更新快照；intent 状态只允许单向推进。
+
+    v7.3 B0：读-改-写全程持 graph 锁，避免两个子代理同时 claim 同一 intent。
+    """
+    with ledger_mod.exclusive(target, "graph"):
+        return _update_node_locked(
+            target, node_id, state=state, owner=owner,
+            payload_merge=payload_merge, evidence_add=evidence_add,
+            verification=verification, origin=origin, completed=completed,
+            expect_owner=expect_owner)
+
+
+def _update_node_locked(target, node_id, state=None, owner=None, payload_merge=None,
+                        evidence_add=None, verification=None, origin=None,
+                        completed=False, expect_owner=None, priority=None):
+    nodes = load(target)
+    node = nodes.get(str(node_id or ""))
+    if node is None:
+        raise ValueError("节点不存在: %s" % node_id)
+    if expect_owner is not None:
+        actual = str(node.get("owner") or "")
+        if actual != str(expect_owner):
+            raise ValueError("intent owner 不匹配：owner=%s expect=%s" % (
+                actual or "-", expect_owner))
+    kind = node.get("kind")
+    old_state = node.get("state")
+    new_state = state or old_state
+    _validate(kind, new_state)
+    if kind == "intent" and new_state != old_state:
+        if new_state not in INTENT_FLOW.get(old_state, set()):
+            raise ValueError("intent 状态不可逆推进：%s → %s 禁止" % (old_state, new_state))
+    now = _now()
+    node = dict(node)
+    node["state"] = new_state
+    if owner is not None:
+        node["owner"] = str(owner or "")
+    if payload_merge:
+        payload = dict(node.get("payload") or {})
+        payload.update(payload_merge)
+        node["payload"] = payload
+    if evidence_add:
+        ev = list(node.get("evidence") or [])
+        for item in evidence_add:
+            if item and item not in ev:
+                ev.append(item)
+        node["evidence"] = ev
+    if verification is not None:
+        node["verification"] = dict(verification or {})
+    if origin is not None:
+        node["origin"] = str(origin or "")
+    if priority is not None:
+        node["priority"] = int(priority or 0)
+    node["updated_at"] = now
+    # B5 小修：blocked 等终态重新打开（open/running/paused）时清掉旧 completed_at，
+    # 避免 avg_intent_sec/时间展示把重开的意图算成“曾完成”。
+    if kind == "intent" and new_state != old_state and new_state not in TERMINAL.get(kind, set()):
+        node["completed_at"] = ""
+    if completed or new_state in TERMINAL.get(kind, set()):
+        node["completed_at"] = node.get("completed_at") or now
+    node["event"] = "update"
+    _append_raw(target, node)
+    return node
+
+
+DEFAULT_CLAIM_TTL = 900
+
+
+def claim_intent(target, node_id, owner, ttl=None):
+    """原子 claim：同一把 graph 锁内检查 open/租约，再写 running。
+
+    B2：带 TTL。running 且租约过期的 intent 可被其他 owner 重新认领
+    （attempts+1）；租约未过期则明确失败，不会重复执行。
+    """
+    owner = str(owner or "").strip()
+    if not owner:
+        raise ValueError("intent claim 需要 owner")
+    # v7.9.6：默认 300s 租约；ttl=0 仍表示显式不设租约（旧脚本兼容）。
+    if ttl is None:
+        ttl = DEFAULT_CLAIM_TTL
+    try:
+        ttl = int(ttl)
+    except Exception:
+        ttl = DEFAULT_CLAIM_TTL
+    with ledger_mod.exclusive(target, "graph"):
+        nodes = load(target)
+        node = nodes.get(str(node_id or ""))
+        if node is None or node.get("kind") != "intent":
+            raise ValueError("intent 不存在: %s" % node_id)
+        payload = dict(node.get("payload") or {})
+        st = node.get("state")
+        # v8.4.2 P1-02：持守/范围裁决未出前的结构化硬闸——claim 直接拒绝。
+        hold = payload.get("hold") or {}
+        if isinstance(hold, dict) and hold.get("active"):
+            raise ValueError("INTENT_ON_HOLD: intent 处于持守状态（by=%s, reason=%s）；"
+                             "等待 Planner release-hold 后再领"
+                             % (hold.get("by") or "-", str(hold.get("reason") or "")[:120]))
+        if payload.get("blocked_by_scope"):
+            raise ValueError("INTENT_ON_HOLD: intent 被范围裁决阻塞（%s）"
+                             % str(payload.get("blocked_by_scope"))[:160])
+        if st == "running":
+            lease_ts = float(payload.get("lease_ts") or 0)
+            if not lease_ts or lease_ts > time.time():
+                raise ValueError("intent 已被 %s 领取（租约至 %s）" % (
+                    node.get("owner") or "-", payload.get("lease_until") or "-"))
+            # 租约过期：允许接管，attempts 继续累加
+        elif st == "paused":
+            raise ValueError("intent 状态 paused 不可 claim（先 intent resume 恢复）")
+        elif st != "open":
+            raise ValueError("intent 状态 %s 不可 claim（需 open）" % st)
+        attempts = int(payload.get("attempts") or 0) + 1
+        until = ""
+        lease_ts = 0
+        if ttl > 0:
+            lease_ts = time.time() + ttl
+            until = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(lease_ts))
+        return _update_node_locked(
+            target, node_id, state="running", owner=owner, origin=owner,
+            payload_merge={"attempts": attempts, "lease_until": until,
+                           "lease_ts": lease_ts, "heartbeat_at": _now()})
+
+
+def heartbeat_intent(target, node_id, owner, ttl=None):
+    """续租；只有当前 owner 能续。"""
+    owner = str(owner or "").strip()
+    if ttl is None:
+        ttl = DEFAULT_CLAIM_TTL
+    try:
+        ttl = int(ttl)
+    except Exception:
+        ttl = DEFAULT_CLAIM_TTL
+    with ledger_mod.exclusive(target, "graph"):
+        node = load(target).get(str(node_id or ""))
+        if node is None or node.get("kind") != "intent":
+            raise ValueError("intent 不存在: %s" % node_id)
+        if node.get("state") != "running" or str(node.get("owner") or "") != owner:
+            raise ValueError("heartbeat 失败：intent 不是 running 或 owner 不匹配")
+        lease_ts, until = 0, ""
+        if ttl > 0:
+            lease_ts = time.time() + ttl
+            until = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(lease_ts))
+        return _update_node_locked(target, node_id, payload_merge={
+            "heartbeat_at": _now(), "lease_until": until, "lease_ts": lease_ts})
+
+
+def release_intent(target, node_id, owner, force=False):
+    """主动放回：running → open，清 owner/租约。
+
+    v7.9.6：force=True 供 Leader 修僵尸（owner 已死无法自己 release）。
+    只放状态，不改 attempts；审计由调用方写消息留痕。
+    """
+    owner = str(owner or "").strip()
+    with ledger_mod.exclusive(target, "graph"):
+        node = load(target).get(str(node_id or ""))
+        if node is None or node.get("kind") != "intent":
+            raise ValueError("intent 不存在: %s" % node_id)
+        if node.get("state") not in ("running", "blocked"):
+            raise ValueError("release 失败：intent 不是 running/blocked")
+        if not force and str(node.get("owner") or "") != owner:
+            raise ValueError("release 失败：owner 不匹配（修僵尸请用 force）")
+        return _update_node_locked(
+            target, node_id, state="open", owner="",
+            payload_merge={"lease_until": "", "lease_ts": 0, "heartbeat_at": ""})
+
+
+def reclaim_intent(target, node_id, max_attempts=3, force=False):
+    """v8.4.1 P0-4：回收单条僵尸 running intent。
+
+    默认只回收租约已过期（或旧数据无 lease_ts）的 running intent；force=True
+    由 Leader 显式使用（必须配 reason），用于回收租约仍挂着但 worker 已卡死的 intent。
+    返回：{"id","owner","attempts","state","exhausted","forced"}。
+    """
+    nid = str(node_id or "").strip()
+    now = time.time()
+    with ledger_mod.exclusive(target, "graph"):
+        nodes = load(target)
+        node = nodes.get(nid)
+        if node is None or node.get("kind") != "intent":
+            raise ValueError("intent 不存在: %s" % nid)
+        if node.get("state") != "running":
+            raise ValueError("reap 失败：intent 状态不是 running（当前 %s）" % node.get("state"))
+        payload = node.get("payload") or {}
+        lease_ts = float(payload.get("lease_ts") or 0)
+        if lease_ts and lease_ts > now and not force:
+            raise ValueError("租约未过期（租约至 %s），拒绝回收活任务；"
+                             "确需回收由 Leader 用 --force --reason"
+                             % (payload.get("lease_until") or "-"))
+        attempts = int(payload.get("attempts") or 0)
+        old_owner = str(node.get("owner") or "")
+        if attempts >= int(max_attempts or 3):
+            _update_node_locked(
+                target, nid, state="exhausted", owner="",
+                payload_merge={"lease_until": "", "lease_ts": 0,
+                               "last_owner": old_owner,
+                               "exhausted_reason": "lease_attempts" if not force else "leader_force_reap",
+                               "reclaimed_at": _now()})
+            return {"id": nid, "owner": old_owner, "attempts": attempts,
+                    "state": "exhausted", "exhausted": True, "forced": bool(force)}
+        _update_node_locked(
+            target, nid, state="open", owner="",
+            payload_merge={"lease_until": "", "lease_ts": 0,
+                           "heartbeat_at": "", "last_owner": old_owner,
+                           "reclaimed_at": _now()})
+        return {"id": nid, "owner": old_owner, "attempts": attempts,
+                "state": "open", "exhausted": False, "forced": bool(force)}
+
+
+def reclaim_orphans(target, max_attempts=3, skip_owners=None):
+    """v7.9.6：回收租约过期的 running intent。
+
+    - 没有 lease_ts（v7.9.5 及更早的僵尸）也算孤儿；
+    - v8.4.6：skip_owners 中的在线 Worker agent 即使租约刚过期也不回收（长本地脚本误杀）；
+    - attempts < max_attempts → 放回 open，可被重新领取；
+    - attempts >= max_attempts → state=exhausted，payload 记原因，不再无限重试。
+    返回 {"reclaimed": [...], "exhausted": [...], "skipped_live": [...]}。
+    """
+    out = {"reclaimed": [], "exhausted": [], "skipped_live": []}
+    skip_lower = {str(x).strip().lower() for x in (skip_owners or []) if str(x).strip()}
+    now = time.time()
+    with ledger_mod.exclusive(target, "graph"):
+        nodes = load(target)
+        for n in list(nodes.values()):
+            if n.get("kind") != "intent" or n.get("state") != "running":
+                continue
+            payload = n.get("payload") or {}
+            lease_ts = float(payload.get("lease_ts") or 0)
+            if lease_ts and lease_ts > now:
+                continue
+            nid = str(n.get("id") or "")
+            attempts = int(payload.get("attempts") or 0)
+            old_owner = str(n.get("owner") or "")
+            # DSH Worker（dsh:...）默认不设租约，由 dsh-armament 插件生命周期管理；
+            # repair --orphans 不得把它们当无租约僵尸回收。
+            if old_owner.strip().lower().startswith("dsh:"):
+                out["skipped_live"].append({"id": nid, "owner": old_owner,
+                                            "attempts": attempts})
+                continue
+            if old_owner.strip().lower() in skip_lower:
+                out["skipped_live"].append({"id": nid, "owner": old_owner,
+                                            "attempts": attempts})
+                continue
+            if attempts >= int(max_attempts or 3):
+                _update_node_locked(
+                    target, nid, state="exhausted", owner="",
+                    payload_merge={"lease_until": "", "lease_ts": 0,
+                                   "last_owner": old_owner,
+                                   "exhausted_reason": "lease_attempts",
+                                   "reclaimed_at": _now()})
+                out["exhausted"].append({"id": nid, "owner": old_owner,
+                                         "attempts": attempts})
+            else:
+                _update_node_locked(
+                    target, nid, state="open", owner="",
+                    payload_merge={"lease_until": "", "lease_ts": 0,
+                                   "heartbeat_at": "", "last_owner": old_owner,
+                                   "reclaimed_at": _now()})
+                out["reclaimed"].append({"id": nid, "owner": old_owner,
+                                         "attempts": attempts})
+    # v8.3.2 R2-1：state.db 里的 DB-only 活跃 intent（旧 state.intent_add 遗留）
+    # 以前只扫 graph 节点，这些孤儿永远看不见、也回收不了。
+    try:
+        import state as state_mod
+        state_mod.sync_intents(target)
+        out["db_only"] = state_mod.reclaim_db_only_intents(target)
+        for item in out["db_only"]:
+            out.setdefault("exhausted", []).append(
+                {"id": item.get("id"), "owner": item.get("owner") or "",
+                 "attempts": item.get("attempts") or 0,
+                 "source": "state.db", "reason": "db_only_orphan"})
+    except Exception as exc:                       # noqa: BLE001
+        out["db_only_error"] = str(exc)
+    return out
+
+
+def children(target, node_id):
+    nid = str(node_id or "")
+    return [n for n in load(target).values() if nid in (n.get("parent_ids") or [])]
+
+
+def neighbors(target, node_id):
+    """返回节点 + 直接上下游 + 全链路（祖先/后代），用于查血缘。"""
+    nodes = load(target)
+    nid = str(node_id or "")
+    node = nodes.get(nid)
+    if node is None:
+        raise ValueError("节点不存在: %s" % node_id)
+    parents = [nodes[p] for p in (node.get("parent_ids") or []) if p in nodes]
+    kids = children(target, nid)
+
+    def walk(start, key):
+        seen, stack, out = set(), list(start), []
+        while stack:
+            cur = stack.pop()
+            cid = cur.get("id")
+            if cid in seen:
+                continue
+            seen.add(cid)
+            out.append(cur)
+            if key == "up":
+                stack.extend(nodes[p] for p in (cur.get("parent_ids") or []) if p in nodes)
+            else:
+                stack.extend(children(target, cid))
+        return out
+
+    upstream = walk(parents, "up")
+    downstream = walk(kids, "down")
+    return {
+        "schema": "graph-neighbors/v1",
+        "node": node,
+        "parents": [brief(n) for n in parents],
+        "children": [brief(n) for n in kids],
+        "upstream": [brief(n) for n in upstream],
+        "downstream": [brief(n) for n in downstream],
+        "lineage": [brief(n) for n in list(reversed(upstream)) + [node] + downstream],
+    }
+
+
+def public_node(node):
+    """返回对外快照，并给 finding 标注是否需要 Verifier 独立验证。"""
+    out = dict(node)
+    if out.get("kind") == "finding":
+        out["needs_verification"] = out.get("state") == "pending"
+    return out
+
+
+def brief(node):
+    out = {"id": node.get("id"), "kind": node.get("kind"), "state": node.get("state"),
+           "priority": node.get("priority"), "origin": node.get("origin"),
+           "owner": node.get("owner"), "from_intent": node.get("from_intent"),
+           "parent_ids": node.get("parent_ids") or [],
+           "summary": (node.get("payload") or {}).get("summary")
+                      or (node.get("payload") or {}).get("title")
+                      or (node.get("payload") or {}).get("text") or "",
+           "updated_at": node.get("updated_at")}
+    if out.get("kind") == "finding":
+        out["needs_verification"] = out.get("state") == "pending"
+    return out
+
+
+def sync_goals(target):
+    """把 goals.json 的目标态镜像成 goal 节点；只镜像，不改变目标。"""
+    data = goals.load(target)
+    nodes = load(target)
+    out = []
+    for g in data.get("goals") or []:
+        gid = "goal-%s" % (g.get("id") or _new_id("goal", g))
+        state = g.get("status") or "open"
+        if state not in STATES["goal"]:
+            state = "open"
+        payload = {"goal_id": g.get("id"), "text": g.get("text") or "",
+                   "metric": g.get("metric") or "", "closed_by": g.get("closed_by") or "",
+                   "closed_at": g.get("closed_at") or ""}
+        cur = nodes.get(gid)
+        if cur is None:
+            cur = append_node(target, "goal", payload=payload, state=state,
+                              origin="human", evidence=g.get("evidence") or [],
+                              node_id=gid)
+        elif cur.get("state") != state or (cur.get("payload") or {}).get("closed_by") != payload["closed_by"]:
+            cur = update_node(target, gid, state=state, payload_merge=payload,
+                              evidence_add=g.get("evidence") or [], origin="human",
+                              completed=state in ("met", "abandoned"))
+        out.append(cur)
+    return out
+
+
+def ensure_begin(target):
+    nodes = load(target)
+    begins = [n for n in nodes.values() if n.get("kind") == "begin"]
+    if begins:
+        return begins[0]
+    return append_node(target, "begin", payload={"summary": "target initialized"},
+                       state="open", origin="body")
+
+
+def summary(target):
+    ensure_begin(target)
+    sync_goals(target)
+    nodes = list(load(target).values())
+    counts = {}
+    for n in nodes:
+        counts.setdefault(n.get("kind"), {}).setdefault(n.get("state"), 0)
+        counts[n["kind"]][n["state"]] += 1
+    open_intents = [brief(n) for n in nodes
+                    if n.get("kind") == "intent" and n.get("state") in ("open", "running")]
+    hints = [brief(n) for n in nodes if n.get("kind") == "hint" and n.get("state") == "active"]
+    return {
+        "schema": "graph-summary/v1",
+        "target": str(Path(target_paths.target_dir(target))),
+        "counts": counts,
+        "total": len(nodes),
+        "open_intents": open_intents,
+        "active_hints": hints,
+        "open_goals": [brief(n) for n in nodes
+                       if n.get("kind") == "goal" and n.get("state") == "open"],
+    }
+
+
+def assert_owner(target, intent_id, agent):
+    """Worker 只能写自己 claim 的 intent。"""
+    node = get(target, intent_id)
+    if node is None or node.get("kind") != "intent":
+        raise ValueError("intent 不存在: %s" % intent_id)
+    if not str(agent or "").strip():
+        raise ValueError("写回必须带 --agent（intent 归属人）")
+    owner = str(node.get("owner") or "")
+    if not owner:
+        raise ValueError("intent 尚未被 claim，先 body intent claim")
+    if owner != str(agent).strip():
+        raise ValueError("禁止写别人的意图：owner=%s, agent=%s" % (owner, agent))
+    if node.get("state") not in ("running", "done"):
+        raise ValueError("intent 状态 %s 不可写回（需 running/done）" % node.get("state"))
+    return node
+
+
+def resolve_finding(target, ref):
+    """--finding 既接受图节点 id，也接受 body.record 返回的 finding id。
+
+    v7.7.1 P1-1：同时认 kind=finding 和 kind=find（B1 改名后 find 才是主流）。
+    """
+    nodes = load(target)
+    if str(ref) in nodes and nodes[str(ref)].get("kind") in FINDING_KINDS:
+        return nodes[str(ref)]
+    for n in nodes.values():
+        if n.get("kind") not in FINDING_KINDS:
+            continue
+        pl = n.get("payload") or {}
+        # v7.7.3 FI-V01：find 节点写的是 find_id，旧代码只比 finding_id，
+        # 于是 record 返回的 BR-id 在 verify 时永远"节点不存在"。
+        if str(ref) in (str(pl.get("finding_id") or ""), str(pl.get("find_id") or "")):
+            return n
+    raise ValueError("finding 节点不存在: %s" % ref)
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="统一探索图：show / neighbors / sync")
+    ap.add_argument("--target", required=True)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    ps = sub.add_parser("show")
+    ps.add_argument("--kind", default="")
+    ps.add_argument("--limit", type=int, default=200)
+    pn = sub.add_parser("neighbors")
+    pn.add_argument("--node", required=True)
+    sub.add_parser("sync")
+    args = ap.parse_args()
+    if args.cmd == "show":
+        data = summary(args.target)
+        nodes = sorted(load(args.target).values(),
+                       key=lambda n: (n.get("created_at") or "", n.get("id") or ""))
+        if args.kind:
+            nodes = [n for n in nodes if n.get("kind") == args.kind]
+        data["nodes"] = [public_node(n) for n in nodes[-args.limit:]]
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "neighbors":
+        print(json.dumps(neighbors(args.target, args.node), ensure_ascii=False, indent=2))
+        return 0
+    sync_goals(args.target)
+    print(json.dumps(summary(args.target), ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+# --------------------------------------------------------------------------
+# v7.7.0 B4：增量读取 + 上下文压缩
+# --------------------------------------------------------------------------
+DIGEST_FILE = "graph-digest.json"
+COMPRESS_LIGHT = 12      # 关闭意图 ≥12 条 → 轻度压缩（只压最老 6 个）
+COMPRESS_HEAVY = 30      # 关闭意图 ≥30 条 → 重度压缩（全量压，只留最近 5 个）
+ACTIVE_NODE_LIMIT = 120  # 活跃节点 ≥120 个 → 强制压缩
+KEEP_LAST = 5
+
+
+def delta(target, since_line=0):
+    """只返回第 since_line 行之后的新节点，避免每轮重读整份 graph.jsonl。
+
+    行号用 1 起算的文件行号；调用方把返回的 total_lines 存下来当下一轮的
+    since_line，就是一次 O(新增) 的增量读。
+    """
+    p = path(target)
+    if not p.exists():
+        return {"schema": "graph-delta/v1", "total_lines": 0, "from": int(since_line or 0),
+                "count": 0, "events": []}
+    lines = [ln for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines()
+             if ln.strip()]
+    start = max(0, int(since_line or 0))
+    events = []
+    for line in lines[start:]:
+        try:
+            row = fastjson.loads(line)
+        except Exception:
+            continue
+        if isinstance(row, dict) and row.get("id"):
+            if row.get("kind") == "fact":
+                row = dict(row, kind="find")
+            events.append(public_node(row))
+    return {"schema": "graph-delta/v1", "total_lines": len(lines),
+            "from": start, "count": len(events), "events": events}
+
+
+def is_terminal(node):
+    """TERMINAL 是按 kind 分组的 dict，不能直接拿 state 去 in。"""
+    states = TERMINAL.get(str((node or {}).get("kind") or ""))
+    return bool(states) and (node or {}).get("state") in states
+
+
+def _closed_intent_ids(target):
+    return [n["id"] for n in load(target).values()
+            if n.get("kind") == "intent" and is_terminal(n)]
+
+
+def _active_nodes(target):
+    return [n for n in load(target).values() if not is_terminal(n)]
+
+
+def needs_compress(target):
+    """返回 (是否需要压缩, 级别, 原因)。级别：light / heavy。"""
+    closed = len(_closed_intent_ids(target))
+    active = len(_active_nodes(target))
+    if closed >= COMPRESS_HEAVY:
+        return True, "heavy", "已关闭意图 %d ≥ %d" % (closed, COMPRESS_HEAVY)
+    if active >= ACTIVE_NODE_LIMIT:
+        return True, "heavy", "活跃节点 %d ≥ %d" % (active, ACTIVE_NODE_LIMIT)
+    if closed >= COMPRESS_LIGHT:
+        return True, "light", "已关闭意图 %d ≥ %d" % (closed, COMPRESS_LIGHT)
+    return False, "", "关闭意图 %d / 活跃节点 %d，未达阈值" % (closed, active)
+
+
+def compress(target, level="", keep_last=KEEP_LAST, force=False):
+    """把最老的终态节点压成一行摘要，原节点不删、只标 compressed。
+
+    目的不是省磁盘，是让 Planner 每轮拿到的上下文里不再堆着几十条已关闭意图。
+    被压节点仍可通过 graph show / 原 jsonl 查回，证据链不丢。
+    """
+    ok, auto_level, why = needs_compress(target)
+    level = (level or auto_level or "light").lower()
+    if not force and not ok:
+        return {"schema": "graph-compress/v1", "compressed": 0, "skipped": True,
+                "reason": why, "level": level}
+    # 按 append 顺序排，不按 created_at：同秒批量创建时时间戳没有区分度，
+    # 退化成 id 字典序会把「最老 6 个」压成随机 6 个。
+    order = {}
+    for i, row in enumerate(read_events(target)):
+        order.setdefault(str(row.get("id")), i)
+    nodes = [n for n in load(target).values() if is_terminal(n)]
+    nodes.sort(key=lambda n: order.get(str(n.get("id")), 0))
+    digest_path = Path(target) / DIGEST_FILE
+    old = {}
+    if digest_path.exists():
+        try:
+            old = fastjson.loads(digest_path.read_text(encoding="utf-8"))
+        except Exception:
+            old = {}
+    done = set(old.get("compressed_ids") or [])
+    # 一次压到只剩最近 keep_last 个：分批压会让同一轮里连调两次 compress
+    # 压两批，既不幂等，也没真正把上下文收下来。light/heavy 只影响摘要详细度。
+    keep_ids = {n["id"] for n in nodes[-keep_last:]} if len(nodes) > keep_last else set()
+    todo = [n for n in nodes if n["id"] not in done and n["id"] not in keep_ids]
+    entries = list(old.get("entries") or [])
+    for n in todo:
+        item = {"id": n["id"], "kind": n.get("kind"),
+                "title": str((n.get("payload") or {}).get("title") or
+                             (n.get("payload") or {}).get("name") or "")[:80]}
+        if level == "heavy":
+            item["state"] = n.get("state")
+            item["at"] = str(n.get("created_at") or "")
+        entries.append(item)
+        done.add(n["id"])
+    data = {"schema": "graph-digest/v1", "level": level, "reason": why,
+            "compressed_ids": sorted(done), "entries": entries[-400:],
+            "updated_at": _now()}
+    digest_path.write_text(fastjson.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"schema": "graph-compress/v1", "level": level, "reason": why,
+            "compressed": len(todo), "total_compressed": len(done),
+            "digest": str(digest_path),
+            "sample": entries[-min(5, len(entries)):] if entries else []}
+
+
+def digest(target, limit=30):
+    p = Path(target) / DIGEST_FILE
+    if not p.exists():
+        return {"schema": "graph-digest/v1", "entries": [], "compressed_ids": []}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {"schema": "graph-digest/v1", "entries": [], "compressed_ids": []}
+    entries = data.get("entries") or []
+    return {"schema": "graph-digest/v1", "level": data.get("level"),
+            "total_compressed": len(data.get("compressed_ids") or []),
+            "entries": entries[-limit:]}

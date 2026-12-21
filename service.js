@@ -9,13 +9,14 @@
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { access, appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
+import { DashboardHost, DashboardHostError, PACKAGE_ROOT, defaultArmamentDataDir, resolvePython } from './dashboard_host.js'
+
 const execFileAsync = promisify(execFile)
 
-export const PLUGIN_VERSION = '0.4.4'
+export const PLUGIN_VERSION = '0.5.0'
 export const NORMALIZED_SCHEMA = 'dsh-armament/v1'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
@@ -635,15 +636,35 @@ function formatActionSummary(action, targetName, params) {
 
 export class ArmamentService {
   constructor(options = {}) {
-    this.baseUrl = normalizeBaseUrl(options.dashboardUrl)
+    const explicitDashboardUrl = String(options.dashboardUrl || process.env.ARMAMENT_DASHBOARD_URL || '').trim()
+    this.baseUrl = normalizeBaseUrl(explicitDashboardUrl || 'http://127.0.0.1:8799')
     this.timeoutMs = num(options.requestTimeoutMs, DEFAULT_TIMEOUT_MS)
     this.cacheMs = num(options.cacheMs, DEFAULT_CACHE_MS)
     this.allowControl = options.allowControl !== false
-    this.auditFile = options.auditFile || join(homedir(), '.dsh', 'armament', 'audit.jsonl')
-    this.bindingsFile = options.bindingsFile || join(homedir(), '.dsh', 'armament', 'session-bindings.json')
-    this.frameworkDir = text(options.frameworkDir || process.env.ARMAMENT_FRAMEWORK_DIR || '', 500).trim()
-    this.pythonPath = text(options.pythonPath || process.env.ARMAMENT_PYTHON || '', 500).trim()
+    const dataDirRaw = String(options.dataDir || defaultArmamentDataDir()).trim()
+    this.dataDir = resolve(dataDirRaw)
+    this.auditFile = options.auditFile || join(this.dataDir, 'audit.jsonl')
+    this.bindingsFile = options.bindingsFile || join(this.dataDir, 'session-bindings.json')
+    // 默认使用包内 framework（body.py 与本文件同级）；仍允许显式覆盖，兼容独立开发目录。
+    this.frameworkDir = String(options.frameworkDir || process.env.ARMAMENT_FRAMEWORK_DIR || PACKAGE_ROOT).trim()
+    this.pythonPath = String(options.pythonPath || process.env.ARMAMENT_PYTHON || '').trim()
+    // 单测可用 Node 充当假 Python；生产默认校验真实 Python 3.8+。
+    this.verifyPythonVersion = options.verifyPythonVersion !== false
+    const workspaceRaw = String(options.workspace || options.workspaceDir || process.env.ARMAMENT_WORKSPACE || join(this.dataDir, 'workspace')).trim()
+    this.workspaceDir = resolve(workspaceRaw)
     this.projectTimeoutMs = num(options.projectTimeoutMs, 45000)
+    // 由插件 entry 默认开启；直接 new ArmamentService 的单测默认关闭，避免意外拉起进程。
+    this.autoStartDashboard = options.autoStartDashboard === true
+    this.dashboardHost = options.dashboardHost || new DashboardHost({
+      baseUrl: this.baseUrl,
+      autoStart: this.autoStartDashboard,
+      frameworkDir: this.frameworkDir,
+      pythonPath: this.pythonPath,
+      workspace: this.workspaceDir,
+      port: options.dashboardPort,
+      startTimeoutMs: num(options.dashboardStartTimeoutMs, 15000),
+      logger: options.logger,
+    })
     this.autoDispatch = null
     this.logger = options.logger
     this._preparedRoleTargets = new Set()
@@ -903,6 +924,15 @@ export class ArmamentService {
   }
 
   async _requestJson(path, { method = 'GET', body, timeoutMs } = {}) {
+    if (this.dashboardHost?.ensureStarted) {
+      try {
+        this.baseUrl = await this.dashboardHost.ensureStarted()
+      } catch (error) {
+        if (error instanceof BridgeError) throw error
+        if (error instanceof DashboardHostError) throw new BridgeError(error.code, error.message, error.status)
+        throw new BridgeError('DASHBOARD_START_FAILED', `本地 Armament 仪表盘启动失败：${error?.message ?? error}`, 502)
+      }
+    }
     const url = `${this.baseUrl}${path.startsWith('/') ? path : `/${path}`}`
     let response
     try {
@@ -916,6 +946,7 @@ export class ArmamentService {
         signal: AbortSignal.timeout(timeoutMs ?? this.timeoutMs),
       })
     } catch (error) {
+      this.dashboardHost?.invalidate?.()
       const reason = error?.name === 'TimeoutError' ? `请求超时（${timeoutMs ?? this.timeoutMs}ms）` : (error?.message ?? String(error))
       throw new BridgeError('DASHBOARD_UNREACHABLE', `无法连接 Armament 仪表盘 ${this.baseUrl}：${reason}`, 502)
     }
@@ -948,6 +979,7 @@ export class ArmamentService {
           readonly: bool(data.readonly),
           manage: bool(data.manage),
           pid: num(data.pid),
+          managed: this.dashboardHost?.managed === true,
         },
         allow_control: this.allowControl,
         channels: this.channelSummary(),
@@ -1005,21 +1037,28 @@ export class ArmamentService {
     if (!bodyPath) {
       throw new BridgeError('PROJECT_TOOLS_MISSING', '找不到 Armament 框架 body.py；请在插件配置 frameworkDir 或环境变量 ARMAMENT_FRAMEWORK_DIR 指定框架目录', 500)
     }
-    const pythonCandidates = [...new Set([this.pythonPath, process.env.ARMAMENT_PYTHON || '', 'python', 'python3'].filter(Boolean))]
     let python = ''
-    for (const cand of pythonCandidates) {
-      try {
-        if (cand.includes('/') || cand.includes('\\')) await access(cand)
-        await execFileAsync(cand, ['--version'], { timeout: 5000, windowsHide: true })
-        python = cand
-        break
-      } catch {}
-    }
-    if (!python) {
-      throw new BridgeError('PROJECT_TOOLS_MISSING', '找不到可用的 Python 解释器；请在插件配置 pythonPath 或环境变量 ARMAMENT_PYTHON 指定', 500)
+    try {
+      const resolved = await resolvePython({
+        pythonPath: this.pythonPath,
+        env: process.env,
+        frameworkDir: this.frameworkDir,
+        verifyVersion: this.verifyPythonVersion,
+      })
+      python = resolved.python
+    } catch (error) {
+      throw new BridgeError('PROJECT_TOOLS_MISSING', '找不到可用的 Python 解释器；请安装 Python 3 或在插件配置 pythonPath / 环境变量 ARMAMENT_PYTHON 指定', 500)
     }
     this._toolingCache = { key, bodyPath, python }
     return this._toolingCache
+  }
+
+  async dispose() {
+    try {
+      await this.dashboardHost?.dispose?.()
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 停止本地仪表盘失败：${error?.message ?? error}`)
+    }
   }
 
   /** Run an external Armament helper without ever echoing its argv (may contain tokens). */
@@ -1072,9 +1111,23 @@ export class ArmamentService {
     }
   }
 
-  async _prepareAuxRoles(bodyPath, python, projectPath) {
+  async _resolveWorkerRole(bodyPath, python, projectPath, timeout) {
+    // workers=1 时槽位名是 Worker，workers>=2 时是 Worker-1..N；从 role status 读取真实槽位。
+    try {
+      const out = await this._runTool(python, [bodyPath, '--target', projectPath, 'role', 'status'], timeout, {
+        cwd: projectPath, code: 'ROLE_SETUP_FAILED', label: '读取角色状态失败',
+      })
+      const parsed = parseJsonLoose(out.stdout)
+      const workers = arr(parsed?.workers).map(String).filter(Boolean)
+      if (workers.length) return workers[0]
+    } catch {}
+    return 'Worker-1'
+  }
+
+  async _prepareAuxRoles(bodyPath, python, projectPath, timeout) {
     if (this._preparedRoleTargets.has(projectPath)) return
-    await this._rotateAndHello(bodyPath, python, projectPath, 'Worker-1')
+    const workerRole = await this._resolveWorkerRole(bodyPath, python, projectPath, timeout)
+    await this._rotateAndHello(bodyPath, python, projectPath, workerRole)
     await this._rotateAndHello(bodyPath, python, projectPath, 'Verifier')
     this._preparedRoleTargets.add(projectPath)
   }

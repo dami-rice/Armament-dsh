@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="680" viewBox="0 0 1200 680" role="img" aria-label="Armament architecture diagram">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F8FAFC"/>
+      <stop offset="1" stop-color="#EEF2FF"/>
+    </linearGradient>
+    <linearGradient id="host" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0F172A"/>
+      <stop offset="1" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="core" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#EFF6FF"/>
+      <stop offset="1" stop-color="#F5F3FF"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#64748B"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrowGreen" markerWidth="10" markerHeight="10" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#059669"/>
+    </marker>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="680" fill="url(#bg)"/>
+  <text x="44" y="48" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="24" font-weight="700" fill="#0F172A">Armament · Host-first 多角色协作架构</text>
+  <text x="44" y="74" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="13" fill="#64748B">宿主 Agent 负责思考与编排，框架负责 scope 锁、状态、证据、账本与硬闸门</text>
+
+  <!-- Host -->
+  <rect x="410" y="96" width="380" height="78" rx="16" fill="url(#host)" filter="url(#shadow)"/>
+  <text x="600" y="127" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="18" font-weight="700" fill="#FFFFFF">用户 / 宿主 Agent（Leader）</text>
+  <text x="600" y="151" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="12.5" fill="#CBD5E1">定界 · 立目标 · mission bootstrap · host next --json</text>
+
+  <!-- Role cards -->
+  <g font-family="'Segoe UI','Microsoft YaHei',sans-serif">
+    <rect x="64" y="214" width="310" height="92" rx="14" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.5" filter="url(#shadow)"/>
+    <circle cx="92" cy="244" r="7" fill="#2563EB"/>
+    <text x="108" y="249" font-size="15" font-weight="700" fill="#1E3A8A">Planner · 派单与调度</text>
+    <text x="86" y="275" font-size="12" fill="#475569">拆解假设 · 写中文任务书 · 维护队列水位</text>
+    <text x="86" y="293" font-size="12" fill="#64748B">watch-event 长轮询 · 每轮主动补单</text>
+
+    <rect x="445" y="214" width="310" height="92" rx="14" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.5" filter="url(#shadow)"/>
+    <circle cx="473" cy="244" r="7" fill="#059669"/>
+    <text x="489" y="249" font-size="15" font-weight="700" fill="#065F46">Worker-1 / Worker-2 · 执行</text>
+    <text x="467" y="275" font-size="12" fill="#475569">claim-next 领意图 · 只经 probe.py 发包</text>
+    <text x="467" y="293" font-size="12" fill="#64748B">边做边写回证据 · 独立上下文与 token</text>
+
+    <rect x="826" y="214" width="310" height="92" rx="14" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.5" filter="url(#shadow)"/>
+    <circle cx="854" cy="244" r="7" fill="#7C3AED"/>
+    <text x="870" y="249" font-size="15" font-weight="700" fill="#5B21B6">Verifier · 独立复核</text>
+    <text x="848" y="275" font-size="12" fill="#475569">独立复现请求 · 不复用 Worker 证据当唯一依据</text>
+    <text x="848" y="293" font-size="12" fill="#64748B">confirm / dismiss / inconclusive 三态收口</text>
+  </g>
+
+  <!-- arrows from host to roles -->
+  <path d="M500 174 L300 210" stroke="#64748B" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M600 174 L600 208" stroke="#64748B" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M700 174 L900 210" stroke="#64748B" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+
+  <!-- Event bus pill -->
+  <rect x="392" y="330" width="416" height="34" rx="17" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="600" y="352" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="12.5" font-weight="600" fill="#047857">本地事件总线 · state/events.jsonl · watch-event / claim-next</text>
+  <path d="M372 330 L530 310" stroke="#059669" stroke-width="1.8" stroke-dasharray="6 5" fill="none" marker-end="url(#arrowGreen)"/>
+  <path d="M828 330 L670 310" stroke="#059669" stroke-width="1.8" stroke-dasharray="6 5" fill="none" marker-end="url(#arrowGreen)"/>
+
+  <!-- Framework core -->
+  <rect x="64" y="388" width="1072" height="186" rx="20" fill="url(#core)" stroke="#C7D2FE" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="92" y="421" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="15" font-weight="700" fill="#312E81">Armament 框架 · 约束层 + 事实层（纯 Python 标准库，无外部模型依赖）</text>
+
+  <g font-family="'Segoe UI','Microsoft YaHei',sans-serif">
+    <rect x="92" y="442" width="184" height="104" rx="12" fill="#FFFFFF" stroke="#DBEAFE"/>
+    <text x="184" y="470" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1D4ED8">Scope &amp; Policy</text>
+    <text x="184" y="494" text-anchor="middle" font-size="11.5" fill="#475569">精确 host:port</text>
+    <text x="184" y="513" text-anchor="middle" font-size="11.5" fill="#475569">constraints / 限速</text>
+    <text x="184" y="532" text-anchor="middle" font-size="11.5" fill="#475569">写授权与 deny 优先</text>
+
+    <rect x="292" y="442" width="184" height="104" rx="12" fill="#FFFFFF" stroke="#DBEAFE"/>
+    <text x="384" y="470" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1D4ED8">Intent &amp; Budget</text>
+    <text x="384" y="494" text-anchor="middle" font-size="11.5" fill="#475569">按意图配额 ≥100</text>
+    <text x="384" y="513" text-anchor="middle" font-size="11.5" fill="#475569">无全局请求上限</text>
+    <text x="384" y="532" text-anchor="middle" font-size="11.5" fill="#475569">水位调度 / 低收益止损</text>
+
+    <rect x="492" y="442" width="184" height="104" rx="12" fill="#FFFFFF" stroke="#A7F3D0"/>
+    <text x="584" y="470" text-anchor="middle" font-size="13.5" font-weight="700" fill="#047857">Probe · 唯一发包出口</text>
+    <text x="584" y="494" text-anchor="middle" font-size="11.5" fill="#475569">统一记账 / 脱敏</text>
+    <text x="584" y="513" text-anchor="middle" font-size="11.5" fill="#475569">租约 / 去重 / burst 授权</text>
+    <text x="584" y="532" text-anchor="middle" font-size="11.5" fill="#475569">HAR / curl 补账</text>
+
+    <rect x="692" y="442" width="184" height="104" rx="12" fill="#FFFFFF" stroke="#DDD6FE"/>
+    <text x="784" y="470" text-anchor="middle" font-size="13.5" font-weight="700" fill="#6D28D9">Evidence &amp; Graph</text>
+    <text x="784" y="494" text-anchor="middle" font-size="11.5" fill="#475569">三段证据 + 独立复核</text>
+    <text x="784" y="513" text-anchor="middle" font-size="11.5" fill="#475569">graph.jsonl / state.db</text>
+    <text x="784" y="532" text-anchor="middle" font-size="11.5" fill="#475569">脱敏 / PII / 封签</text>
+
+    <rect x="892" y="442" width="212" height="104" rx="12" fill="#FFFFFF" stroke="#FDE68A"/>
+    <text x="998" y="470" text-anchor="middle" font-size="13.5" font-weight="700" fill="#B45309">Gates &amp; Delivery</text>
+    <text x="998" y="494" text-anchor="middle" font-size="11.5" fill="#475569">can-close 硬闸门</text>
+    <text x="998" y="513" text-anchor="middle" font-size="11.5" fill="#475569">审计 / 报告 / EDUSRC 模板</text>
+    <text x="998" y="532" text-anchor="middle" font-size="11.5" fill="#475569">Dashboard V3 · SSE 观测</text>
+  </g>
+
+  <!-- target -->
+  <rect x="350" y="602" width="500" height="50" rx="14" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="600" y="632" text-anchor="middle" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="14" font-weight="600" fill="#334155">授权目标（仅 scope 内精确 host:port，越界即拒绝）</text>
+  <path d="M600 574 L600 598" stroke="#64748B" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+
+  <!-- side annotations -->
+  <text x="335" y="392" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="11.5" fill="#64748B">role token · 一次性 nonce · prompt_rev 校验</text>
+  <text x="835" y="392" font-family="'Segoe UI','Microsoft YaHei',sans-serif" font-size="11.5" fill="#64748B">角色隔离 · 可核验 agent_id</text>
+</svg>

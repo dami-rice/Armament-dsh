@@ -1,0 +1,73 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "recon-auth/v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "target",
+    "items"
+  ],
+  "properties": {
+    "schema": {
+      "const": "recon-auth/v1"
+    },
+    "target": {
+      "type": "string"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "asset_id": {
+            "type": "string"
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "asset_id",
+          "endpoint_id",
+          "kind",
+          "method",
+          "fields",
+          "roles",
+          "source",
+          "evidence"
+        ]
+      }
+    }
+  }
+}

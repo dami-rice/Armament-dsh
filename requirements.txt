@@ -1,0 +1,4 @@
+# Armament 运行依赖（核心仅 PyYAML；其余均为标准库）
+# 可选加速/扩展依赖请在需要时单独安装，不要默认拉起重型框架：
+#   orjson / msgspec  可选 JSON 加速（当前未强制启用）
+PyYAML>=6.0

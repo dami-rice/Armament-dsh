@@ -1,0 +1,73 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "recon-params/v1",
+  "type": "object",
+  "required": [
+    "schema",
+    "target",
+    "items"
+  ],
+  "properties": {
+    "schema": {
+      "const": "recon-params/v1"
+    },
+    "target": {
+      "type": "string"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "reflected": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "endpoint_id",
+          "name",
+          "location",
+          "type",
+          "required",
+          "reflected",
+          "source",
+          "evidence"
+        ]
+      }
+    }
+  }
+}
