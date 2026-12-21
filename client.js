@@ -8,10 +8,11 @@ window.__ModuleLoader__.load({
     const CSS = `
 .ds-ha-root { height: 100%; min-height: 100%; overflow: auto; box-sizing: border-box; padding: 24px 28px 64px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-base); font-size: 13px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
 .ds-ha-inner { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
-.ds-ha-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.ds-ha-head { display: flex; flex-direction: column; gap: 12px; }
+.ds-ha-head-top { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 16px; width: 100%; }
 .ds-ha-title { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.2px; line-height: 1.25; }
 .ds-ha-sub { margin: 5px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
-.ds-ha-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.ds-ha-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; width: 100%; }
 .ds-ha-select, .ds-ha-btn { height: 32px; box-sizing: border-box; border-radius: 9px; border: 0.5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 12px; padding: 0 12px; }
 .ds-ha-select { max-width: 390px; }
 .ds-ha-btn { cursor: pointer; padding: 0 14px; font-weight: 500; }
@@ -21,6 +22,18 @@ window.__ModuleLoader__.load({
 .ds-ha-status-inline.ok { color: var(--dsw-alias-state-success-primary); }
 .ds-ha-status-inline.err { color: var(--dsw-alias-state-error-primary); }
 .ds-ha-refreshed { color: var(--dsw-alias-label-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ds-ha-update { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 10px; min-height: 32px; padding: 5px 8px 5px 12px; box-sizing: border-box; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 10px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 12px; }
+.ds-ha-update-versions { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ds-ha-update-versions strong { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.ds-ha-update-arrow { color: var(--dsw-alias-label-tertiary); }
+.ds-ha-update-new { color: var(--dsw-alias-state-business-primary); font-weight: 600; }
+.ds-ha-update-note { color: var(--dsw-alias-label-tertiary); font-size: 11px; white-space: nowrap; }
+.ds-ha-update-err { color: var(--dsw-alias-state-error-primary); font-size: 11px; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-ha-update-btn { height: 24px; box-sizing: border-box; border: 0.5px solid var(--dsw-alias-border-l4); border-radius: 7px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font-size: 11.5px; font-weight: 500; padding: 0 10px; cursor: pointer; white-space: nowrap; }
+.ds-ha-update-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.ds-ha-update-btn.primary { border-color: transparent; background: var(--dsw-alias-state-business-primary); color: #fff; }
+.ds-ha-update-btn.primary:hover { opacity: 0.9; background: var(--dsw-alias-state-business-primary); }
+.ds-ha-update-btn:disabled { opacity: 0.55; cursor: default; }
 .ds-ha-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; background: var(--dsw-alias-label-dimmed); }
 .ds-ha-dot.is-online { background: var(--dsw-alias-state-success-primary); }
 .ds-ha-dot.is-offline { background: var(--dsw-alias-label-dimmed); }
@@ -354,6 +367,8 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [selectedFindingId, setSelectedFindingId] = useState('')
       const [selectedEventKey, setSelectedEventKey] = useState('')
       const [autoDispatch, setAutoDispatch] = useState(null)
+      const [updateInfo, setUpdateInfo] = useState(null)
+      const [updateNotice, setUpdateNotice] = useState('')
       const targetRef = useRef('')
       targetRef.current = target
 
@@ -405,6 +420,46 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         void boot()
         return () => { stopped = true }
       }, [sessionId, bootNonce])
+
+      useEffect(() => {
+        let stopped = false
+        const load = async () => {
+          try {
+            const data = await getJson('/api/armament/update')
+            if (stopped) return
+            setUpdateInfo(data)
+            if (data && data.stale && !data.checking && !data.updating) {
+              try {
+                const started = await postJson('/api/armament/update', { action: 'check', force: false })
+                if (!stopped) setUpdateInfo(started)
+              } catch (err) {
+                if (!stopped) setUpdateNotice(err.message || String(err))
+              }
+            }
+          } catch (err) {
+            if (!stopped) setUpdateNotice(err.message || String(err))
+          }
+        }
+        void load()
+        return () => { stopped = true }
+      }, [])
+
+      const updatePolling = Boolean(updateInfo && (updateInfo.checking || updateInfo.updating))
+
+      useEffect(() => {
+        if (!updatePolling) return undefined
+        let stopped = false
+        const timer = window.setInterval(async () => {
+          try {
+            const data = await getJson('/api/armament/update')
+            if (!stopped) setUpdateInfo(data)
+          } catch {}
+        }, 1500)
+        return () => {
+          stopped = true
+          window.clearInterval(timer)
+        }
+      }, [updatePolling])
 
       // 未绑定项目时轻量轮询：Router 在后台用 armament_project_create 创建并绑定后自动切入该项目。
       useEffect(() => {
@@ -504,6 +559,18 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         setRefreshNonce(v => v + 1)
         setLoading(true)
       }, [target])
+
+      const onUpdateAction = useCallback(async () => {
+        if (!updateInfo) return
+        const action = updateInfo.update_available && !updateInfo.checking && !updateInfo.updating ? 'apply' : 'check'
+        setUpdateNotice('')
+        try {
+          const data = await postJson('/api/armament/update', { action })
+          setUpdateInfo(data)
+        } catch (err) {
+          setUpdateNotice(err.message || String(err))
+        }
+      }, [updateInfo])
 
       const onTargetChange = useCallback(async (event) => {
         const next = event.target.value
@@ -885,17 +952,60 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         )
       }
 
+      const updateCurrent = String((updateInfo && updateInfo.current_version) || (health && health.version) || '')
+      const updateLatest = updateInfo && updateInfo.latest_version ? String(updateInfo.latest_version) : ''
+      const updateChecking = Boolean(updateInfo && updateInfo.checking)
+      const updateUpdating = Boolean(updateInfo && updateInfo.updating)
+      const updateDone = Boolean(updateInfo && updateInfo.restart_required)
+      const updateAvailable = Boolean(updateInfo && updateInfo.update_available)
+      const updateFailed = Boolean((updateInfo && updateInfo.error) || updateNotice)
+      const updateErrorText = updateNotice || (updateInfo && updateInfo.error) || (updateInfo && updateInfo.phase === 'error' ? updateInfo.message : '')
+      const renderUpdateBox = () => {
+        if (!updateInfo && !updateCurrent) return null
+        let button = null
+        let note = null
+        if (updateUpdating) {
+          button = h('button', { type: 'button', className: 'ds-ha-update-btn primary', disabled: true },
+            '更新中' + (updateInfo && updateInfo.progress ? ' ' + updateInfo.progress + '%' : '…'))
+          note = h('span', { className: 'ds-ha-update-note' }, (updateInfo && updateInfo.message) || '正在从 GitHub 拉取…')
+        } else if (updateChecking) {
+          button = h('button', { type: 'button', className: 'ds-ha-update-btn', disabled: true }, '检查中…')
+        } else if (updateDone) {
+          note = h('span', { className: 'ds-ha-update-note' }, (updateInfo && updateInfo.message) || '已更新，重启 DSH 后生效')
+        } else if (updateAvailable) {
+          button = h('button', { type: 'button', className: 'ds-ha-update-btn primary', onClick: onUpdateAction, title: '从 GitHub 拉取最新版本并安装（重启 DSH 后生效）' }, '一键更新')
+        } else {
+          button = h('button', { type: 'button', className: 'ds-ha-update-btn', onClick: onUpdateAction }, '检查更新')
+        }
+        if (!note && updateFailed && !updateChecking) {
+          note = h('span', { className: 'ds-ha-update-err', title: updateErrorText }, updateErrorText)
+        }
+        return h('div', { className: 'ds-ha-update', title: (updateInfo && updateInfo.message) || updateErrorText || '' },
+          h('span', { className: 'ds-ha-update-versions' },
+            h('span', null, '当前 ', h('strong', null, updateCurrent ? 'v' + updateCurrent : '—')),
+            h('span', { className: 'ds-ha-update-arrow' }, '→'),
+            h('span', { className: updateAvailable ? 'ds-ha-update-new' : '' },
+              updateLatest ? '最新 v' + updateLatest : (updateChecking ? '正在获取最新版本…' : '最新版本未获取')),
+          ),
+          note,
+          button,
+        )
+      }
+
       return h('div', { className: 'ds-ha-root', 'data-conversation-overscroll': 'none' },
         h('style', null, CSS),
         h('div', { className: 'ds-ha-inner' },
           h('div', { className: 'ds-ha-head' },
-            h('div', null,
-              h('h2', { className: 'ds-ha-title' }, 'Armament 控制台'),
-              h('p', { className: 'ds-ha-sub' },
-                snap
-                  ? ((snap.project && snap.project.name ? snap.project.name + ' · ' : '') + (snap.project && (snap.project.campaign_status_cn || snap.project.campaign_status) || '状态未知') + (snap.project && snap.project.is_stale ? ' · 数据可能已过期' : '') + (targetMeta && targetMeta.last_active ? ' · 最近更新 ' + fmtShortDateTime(targetMeta.last_active) : ''))
-                  : '连接本地 Armament 仪表盘，查看目标任务实时态势',
+            h('div', { className: 'ds-ha-head-top' },
+              h('div', null,
+                h('h2', { className: 'ds-ha-title' }, 'Armament 控制台'),
+                h('p', { className: 'ds-ha-sub' },
+                  snap
+                    ? ((snap.project && snap.project.name ? snap.project.name + ' · ' : '') + (snap.project && (snap.project.campaign_status_cn || snap.project.campaign_status) || '状态未知') + (snap.project && snap.project.is_stale ? ' · 数据可能已过期' : '') + (targetMeta && targetMeta.last_active ? ' · 最近更新 ' + fmtShortDateTime(targetMeta.last_active) : ''))
+                    : '连接本地 Armament 仪表盘，查看目标任务实时态势',
+                ),
               ),
+              renderUpdateBox(),
             ),
             h('div', { className: 'ds-ha-controls' },
               health ? h('span', { className: 'ds-ha-status-inline ' + (health.ok ? 'ok' : 'err') },

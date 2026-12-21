@@ -1,3 +1,12 @@
+## DSH 插件 0.6.0：面板内版本检查与一键更新（2026-12-21）
+
+- **新增 `updater.js`**：`PluginUpdater` 负责解析 GitHub 仓库、检查远程 `package.json` 版本、解析 GitHub Token（配置 → 环境变量 → 本机 `git credential fill`，仅内存使用不落盘）、下载并解压 tarball、校验新包、备份当前版本并覆盖安装；更新状态缓存在 `~/.dsh/armament/plugin-update.json`（不含 Token）。
+- **新增 Host 路由**：`GET /api/armament/update` 返回当前版本、最新版本、是否可更新、阶段/进度/错误/是否需要重启等状态；`POST /api/armament/update` 支持 `{action:"check"|"apply"}` 异步触发检查或安装。
+- **控制台面板入口**：`client.js` 标题右侧上方新增版本胶囊，显示「当前 vX → 最新 vY」；有更新时显示「一键更新」，更新中显示进度，完成后提示「重启 DSH 后生效」；进入面板时若缓存过期自动检查一次。
+- **安全与回滚**：GitHub Token 不写入日志/缓存/API 响应；拒绝覆盖带 `.git` 的开发源码目录；安装前备份到 `~/.dsh/armament/updates/backup`，安装失败自动尝试回滚。
+- **新增配置**：`gitPath`、`tarPath`、`updateRepo`、`updateRef`、`githubToken`、`updateCheckTtlMs`。版本号对齐：`package.json` / `PLUGIN_VERSION` = `0.6.0`，`files` 白名单加入 `updater.js`。
+- **回归测试**：新增 semver/GitHub 地址解析、检查缓存不泄露 Token、tarball 下载校验备份安装与回滚路径、开发目录拒绝更新、Host 更新路由等测试（20/20 通过）。
+
 ## DSH 插件 0.5.0：单包合并与自动拉起仪表盘（2026-12-20）
 
 - **方案 A 单仓库单包（仓库归位）**：以 DSH 插件仓库 `Armament-dsh`（`dsh-armament`）为宿主，在仓库根目录保留 JS 插件（`index.js`/`service.js`/`dashboard_host.js`/`autodispatch.js`/`tools.js`/`client.js`/`cordis.patch.yml`/`locale`/`icon.svg`/`tests/bridge.test.mjs`）并合入运行所需 Python 框架；根 `package.json` 的 `files` 白名单同时打包插件与框架，排除 `tests_v*`/`tests_archive`/`archive`/`artifacts`/`eval`/`lab`/`__pycache__`。`Armament` 框架仓库仅保留纯框架，不再放 DSH 插件文件。

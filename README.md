@@ -11,7 +11,7 @@
 
 <p align="center">
   <img alt="version" src="https://img.shields.io/badge/version-v8.4.6-2563EB?style=flat-square">
-  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.5.0-7C3AED?style=flat-square">
+  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.6.0-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="zero dependencies" src="https://img.shields.io/badge/dependencies-zero-F59E0B?style=flat-square">
@@ -32,7 +32,7 @@
 
 ---
 
-> **项目状态**：Armament `v8.4.6` + DSH 插件 `0.5.0`（单包安装、内置 Python 框架、自动拉起本地仪表盘）。主仓库：`dami-rice/Armament-dsh`。
+> **项目状态**：Armament `v8.4.6` + DSH 插件 `0.6.0`（单包安装、内置 Python 框架、自动拉起本地仪表盘、面板内版本检查与一键更新）。主仓库：`dami-rice/Armament-dsh`。
 > 仅用于**已获得明确授权**的安全测试、漏洞复现与防御研究；使用者需自行确认目标授权与法律合规。
 
 ## 这是什么
@@ -49,18 +49,19 @@
 
 ## DSH 插件（单包安装）
 
-`dsh-armament` 0.5.0 在 DSH 插件仓库 `Armament-dsh` 内直接合并了内置 Armament Python 框架，仓库根目录即**同一个仓库、同一个安装包**：根 `package.json` 同时打包 DSH 插件 JS 文件与运行所需的 Python 框架；安装这一个 DSH 插件包即可直接使用。
+`dsh-armament` 0.6.0 在 DSH 插件仓库 `Armament-dsh` 内直接合并了内置 Armament Python 框架，仓库根目录即**同一个仓库、同一个安装包**：根 `package.json` 同时打包 DSH 插件 JS 文件与运行所需的 Python 框架；安装这一个 DSH 插件包即可直接使用。
 
 - **零本机路径配置**：插件默认定位包内的 `body.py` 与 `dashboard/`（基于 `import.meta.url`，不依赖当前工作目录），Python 3.8+ 自动发现（`pythonPath` / `ARMAMENT_PYTHON` 可覆盖）。
 - **自动拉起仪表盘**：首次工具调用或打开页签时探测已有仪表盘，健康则复用；否则用内置 Python 自动拉起本地仪表盘（默认 `127.0.0.1:8799`，端口被占用时自动换空闲端口；默认工作区 `~/.dsh/armament/workspace`）。插件停用时只停止自己拉起的子进程，不影响外部已有仪表盘。
+- **面板内检查与一键更新**：Armament 控制台标题右侧显示「当前 vX → 最新 vY」，有更新时可点击「一键更新」直接从 GitHub 拉取并安装新版本（自动备份当前版本，完成重启 DSH 生效）；私有仓库通过插件配置 `githubToken` 或本机 Git 凭据读取，不会持久化 Token。详细配置见 [docs/DSH_PLUGIN.md](docs/DSH_PLUGIN.md)。
 - **安装方式**：先完全退出 DSH Desktop，在终端执行 `dsh plugin --profile desktop add <npm 包名或本地绝对路径>`（或安装本地 `.tgz`），也可在 DSH 插件页面安装；重启 DSH 后选择「Armament 指挥台」预设即可。
 
 ```powershell
 # 本地开发目录安装示例（DSH Desktop 需先完全退出）
 dsh plugin --profile desktop add D:\path\to\Armament-dsh
 # tarball 安装示例
-npm pack                              # 产出 dsh-armament-0.5.0.tgz，不含 tests_v*/缓存/运行数据
-dsh plugin --profile desktop add D:\path\to\dsh-armament-0.5.0.tgz
+npm pack                              # 产出 dsh-armament-0.6.0.tgz，不含 tests_v*/缓存/运行数据
+dsh plugin --profile desktop add D:\path\to\dsh-armament-0.6.0.tgz
 ```
 
 详细说明见 [docs/DSH_PLUGIN.md](docs/DSH_PLUGIN.md)。
@@ -387,5 +388,5 @@ python3 prompt_lint.py
 ---
 
 <p align="center">
-  <sub>Armament v8.4.6 · dsh-armament 0.5.0 · 约束层 + 事实层 · 为合法授权的安全测试而设计</sub>
+  <sub>Armament v8.4.6 · dsh-armament 0.6.0 · 约束层 + 事实层 · 为合法授权的安全测试而设计</sub>
 </p>

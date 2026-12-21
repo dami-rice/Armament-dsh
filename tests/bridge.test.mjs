@@ -5,10 +5,12 @@ import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
 import { ArmamentService, BridgeError, buildControlRequest, normalizeBaseUrl, normalizeSnapshot, workerPermissionCheck } from '../service.js'
 import { AutoDispatchManager, isClaimableIntent } from '../autodispatch.js'
+import { PluginUpdater, compareSemver, parseGitHubRepo } from '../updater.js'
 import { apply as applyHost } from '../index.js'
 
 const TARGET_PATH = 'D:/fake-workspace/alpha-20261220'
@@ -247,6 +249,7 @@ test('Host plugin registers routes, proxies GET APIs, rejects unapproved POST ac
     const routeDir = await mkdtemp(join(tmpdir(), 'dsh-arm-route-'))
     applyHost(ctx, {
       dashboardUrl: mock.url,
+      dataDir: routeDir,
       cacheMs: 50,
       auditFile: join(routeDir, 'audit.jsonl'),
       bindingsFile: join(routeDir, 'bindings.json'),
@@ -262,6 +265,7 @@ test('Host plugin registers routes, proxies GET APIs, rejects unapproved POST ac
       '/api/armament/snapshot',
       '/api/armament/stream',
       '/api/armament/targets',
+      '/api/armament/update',
     ])
     for (const r of routes) assert.equal(r.auth, 'required')
     const postRoute = routes.find(r => r.path === '/api/armament/action')
@@ -279,6 +283,19 @@ test('Host plugin registers routes, proxies GET APIs, rejects unapproved POST ac
     assert.equal(h.status, 200)
     assert.equal(h.body.plugin, 'dsh-armament')
     assert.equal(h.body.ok, true)
+    assert.equal(h.body.version, '0.6.0')
+
+    const upd = await readJson(await fetch(`${web.url}/api/armament/update`))
+    assert.equal(upd.status, 200)
+    assert.equal(upd.body.plugin, 'dsh-armament')
+    assert.equal(upd.body.current_version, '0.6.0')
+    assert.equal(upd.body.latest_version, '')
+    assert.equal(upd.body.stale, true)
+    const badUpd = await readJson(await fetch(`${web.url}/api/armament/update`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'nope' }),
+    }))
+    assert.equal(badUpd.status, 400)
+    assert.equal(badUpd.body.error, 'INVALID_PARAMS')
 
     const t = await readJson(await fetch(`${web.url}/api/armament/targets`))
     assert.equal(t.status, 200)
@@ -988,13 +1005,195 @@ test('AutoDispatchManager wakes Router immediately on worker finish, coalesces w
   assert.match(schedule.tasks.get(enabled.schedule_id).title, /beta-20261220/)
 })
 
+function makeTarGz(topDir, files) {
+  const entries = []
+  const dirs = new Set()
+  for (const rel of Object.keys(files)) {
+    const parts = rel.split('/')
+    for (let i = 1; i < parts.length; i += 1) dirs.add(parts.slice(0, i).join('/') + '/')
+  }
+  const writeHeader = (name, size, type) => {
+    const header = Buffer.alloc(512)
+    header.write(name, 0, 100, 'utf8')
+    header.write(type === '5' ? '0000755\0' : '0000644\0', 100, 8, 'ascii')
+    header.write('0000000\0', 108, 8, 'ascii')
+    header.write('0000000\0', 116, 8, 'ascii')
+    header.write(size.toString(8).padStart(11, '0') + '\0', 124, 12, 'ascii')
+    header.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + '\0', 136, 12, 'ascii')
+    header.write('        ', 148, 8, 'ascii')
+    header.write(type, 156, 1, 'ascii')
+    header.write('ustar\0', 257, 6, 'ascii')
+    header.write('00', 263, 2, 'ascii')
+    let sum = 0
+    for (let i = 0; i < 512; i += 1) sum += header[i]
+    header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii')
+    return header
+  }
+  for (const dir of [...dirs].sort()) entries.push(writeHeader(`${topDir}/${dir}`, 0, '5'))
+  for (const [rel, content] of Object.entries(files)) {
+    const data = Buffer.from(String(content))
+    entries.push(writeHeader(`${topDir}/${rel}`, data.length, '0'))
+    entries.push(data)
+    const pad = (512 - (data.length % 512)) % 512
+    if (pad) entries.push(Buffer.alloc(pad))
+  }
+  entries.push(Buffer.alloc(1024))
+  return gzipSync(Buffer.concat(entries))
+}
+
+const UPDATER_REQUIRED_FILES = [
+  'index.js', 'client.js', 'service.js', 'updater.js', 'dashboard_host.js',
+  'body.py', 'dashboard/server.py', 'cordis.patch.yml',
+]
+
+async function writePackageFixture(dir, version, marker) {
+  await mkdir(dir, { recursive: true })
+  const pkg = {
+    name: 'dsh-armament',
+    version,
+    repository: { type: 'git', url: 'https://github.com/dami-rice/Armament-dsh.git' },
+  }
+  await writeFile(join(dir, 'package.json'), JSON.stringify(pkg), 'utf8')
+  for (const rel of UPDATER_REQUIRED_FILES) {
+    const file = join(dir, rel)
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(file, `${marker}:${rel}`, 'utf8')
+  }
+}
+
+test('updater helpers: semver comparison and GitHub repository parsing', () => {
+  assert.equal(compareSemver('0.6.0', '0.5.0'), 1)
+  assert.equal(compareSemver('0.6.0', '0.6.0'), 0)
+  assert.equal(compareSemver('0.6.0', '0.7.0'), -1)
+  assert.equal(compareSemver('0.6.0-beta.1', '0.6.0'), -1)
+  assert.equal(compareSemver('v1.2.3', '1.2.3'), 0)
+  assert.equal(parseGitHubRepo('https://github.com/dami-rice/Armament-dsh.git').slug, 'dami-rice/Armament-dsh')
+  assert.equal(parseGitHubRepo('git@github.com:dami-rice/Armament-dsh.git').slug, 'dami-rice/Armament-dsh')
+  assert.equal(parseGitHubRepo('dami-rice/Armament-dsh').slug, 'dami-rice/Armament-dsh')
+  assert.equal(parseGitHubRepo('https://example.com/dami-rice/Armament-dsh'), null)
+})
+
+test('PluginUpdater checks latest version via GitHub API and never stores the token', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-update-check-'))
+  const packageRoot = join(dir, 'dsh-armament')
+  const dataDir = join(dir, 'data')
+  await writePackageFixture(packageRoot, '0.6.0', 'old')
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url: String(url), auth: init.headers?.authorization || '' })
+    if (String(url).includes('/contents/package.json')) {
+      return new Response(JSON.stringify({ name: 'dsh-armament', version: '0.7.0' }), { status: 200 })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  const updater = new PluginUpdater({
+    packageRoot,
+    dataDir,
+    token: 'TEST_TOKEN_MUST_NOT_LEAK',
+    fetchImpl,
+    now: () => Date.parse('2026-12-21T00:00:00Z'),
+    checkTtlMs: 60000,
+  })
+  const before = await updater.status()
+  assert.equal(before.current_version, '0.6.0')
+  assert.equal(before.latest_version, '')
+  assert.equal(before.stale, true)
+
+  const after = await updater.check()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].auth, 'Bearer TEST_TOKEN_MUST_NOT_LEAK')
+  assert.match(calls[0].url, /https:\/\/api\.github\.com\/repos\/dami-rice\/Armament-dsh\/contents\/package\.json\?ref=main/)
+  assert.equal(after.current_version, '0.6.0')
+  assert.equal(after.latest_version, '0.7.0')
+  assert.equal(after.update_available, true)
+  assert.equal(after.can_update, true)
+  assert.equal(after.phase, 'available')
+  assert.equal(after.stale, false)
+
+  const saved = await readFile(join(dataDir, 'plugin-update.json'), 'utf8')
+  assert.match(saved, /0\.7\.0/)
+  assert.equal(saved.includes('TEST_TOKEN_MUST_NOT_LEAK'), false)
+})
+
+test('PluginUpdater downloads, validates, backs up and installs a newer GitHub tarball', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-update-apply-'))
+  const packageRoot = join(dir, 'node_modules', 'dsh-armament')
+  const dataDir = join(dir, 'data')
+  await writePackageFixture(packageRoot, '0.6.0', 'old')
+  const nextFiles = {
+    'package.json': JSON.stringify({
+      name: 'dsh-armament',
+      version: '0.7.0',
+      repository: { type: 'git', url: 'https://github.com/dami-rice/Armament-dsh.git' },
+    }),
+  }
+  for (const rel of UPDATER_REQUIRED_FILES) nextFiles[rel] = `new:${rel}`
+  const archive = makeTarGz('dami-rice-Armament-dsh-abc1234', nextFiles)
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const text = String(url)
+    calls.push({ url: text, auth: init.headers?.authorization || '' })
+    if (text.includes('/contents/package.json')) {
+      return new Response(JSON.stringify({ name: 'dsh-armament', version: '0.7.0' }), { status: 200 })
+    }
+    if (text.includes('/tarball/main')) {
+      return new Response(archive, { status: 200, headers: { 'content-type': 'application/gzip' } })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  const updater = new PluginUpdater({ packageRoot, dataDir, token: 'TEST_TOKEN', fetchImpl })
+  const result = await updater.apply()
+  assert.equal(result.phase, 'done')
+  assert.equal(result.restart_required, true)
+  assert.equal(result.current_version, '0.7.0')
+  assert.equal(result.latest_version, '0.7.0')
+  assert.equal(result.progress, 100)
+  assert.match(result.message, /重启 DSH/)
+
+  assert.ok(calls.some(c => c.url.includes('/tarball/main') && c.auth === 'Bearer TEST_TOKEN'))
+  const installed = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))
+  assert.equal(installed.version, '0.7.0')
+  assert.equal(await readFile(join(packageRoot, 'index.js'), 'utf8'), 'new:index.js')
+  assert.equal(await readFile(join(packageRoot, 'dashboard', 'server.py'), 'utf8'), 'new:dashboard/server.py')
+  const backup = JSON.parse(await readFile(join(dataDir, 'updates', 'backup', 'package.json'), 'utf8'))
+  assert.equal(backup.version, '0.6.0')
+
+  // 模拟重启 DSH：新实例读取磁盘上的新版本，不再提示更新或重启。
+  const restarted = new PluginUpdater({ packageRoot, dataDir, token: 'TEST_TOKEN', fetchImpl })
+  const afterRestart = await restarted.status()
+  assert.equal(afterRestart.current_version, '0.7.0')
+  assert.equal(afterRestart.latest_version, '0.7.0')
+  assert.equal(afterRestart.update_available, false)
+  assert.equal(afterRestart.restart_required, false)
+  assert.equal(afterRestart.phase, 'up_to_date')
+})
+
+test('PluginUpdater refuses to overwrite a Git development checkout', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-update-dev-'))
+  const packageRoot = join(dir, 'dsh-armament')
+  const dataDir = join(dir, 'data')
+  await writePackageFixture(packageRoot, '0.6.0', 'old')
+  await mkdir(join(packageRoot, '.git'), { recursive: true })
+  const updater = new PluginUpdater({
+    packageRoot,
+    dataDir,
+    token: 'TEST_TOKEN',
+    fetchImpl: async () => { throw new Error('should not fetch in dev checkout') },
+  })
+  const result = await updater.apply()
+  assert.equal(result.phase, 'error')
+  assert.match(result.error, /Git 源码仓库/)
+  const pkg = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))
+  assert.equal(pkg.version, '0.6.0')
+})
+
 test('single-package layout: root package bundles JS plugin + Python framework and excludes tests/caches', async () => {
   const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-armament')
-  assert.equal(pkg.version, '0.5.0')
+  assert.equal(pkg.version, '0.6.0')
   const files = pkg.files
-  for (const required of ['index.js', 'service.js', 'dashboard_host.js', 'autodispatch.js', 'tools.js', 'client.js', 'cordis.patch.yml', '*.py', 'dashboard']) {
+  for (const required of ['index.js', 'service.js', 'updater.js', 'dashboard_host.js', 'autodispatch.js', 'tools.js', 'client.js', 'cordis.patch.yml', '*.py', 'dashboard']) {
     assert.ok(files.includes(required), `files 缺少 ${required}`)
   }
   assert.ok(files.includes('!**/__pycache__/**'))

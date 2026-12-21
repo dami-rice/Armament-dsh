@@ -6,7 +6,8 @@
 import { join, resolve } from 'node:path'
 import { ArmamentService, BridgeError, normalizeTargets } from './service.js'
 import { AutoDispatchManager } from './autodispatch.js'
-import { defaultArmamentDataDir } from './dashboard_host.js'
+import { PACKAGE_ROOT, defaultArmamentDataDir } from './dashboard_host.js'
+import { PluginUpdater } from './updater.js'
 
 export const name = 'armament'
 export const inject = ['webServer']
@@ -39,6 +40,19 @@ export function apply(ctx, config = {}) {
     logger: ctx.logger,
   })
   service.autoDispatch = autoDispatch
+
+  const updater = new PluginUpdater({
+    packageRoot: PACKAGE_ROOT,
+    dataDir,
+    repoUrl: config.updateRepo || config.repoUrl,
+    ref: config.updateRef,
+    token: config.githubToken,
+    gitPath: config.gitPath,
+    tarPath: config.tarPath,
+    checkTtlMs: config.updateCheckTtlMs,
+    logger: ctx.logger,
+  })
+  service.updater = updater
 
   ctx.provide('armament', service)
 
@@ -204,6 +218,42 @@ export function apply(ctx, config = {}) {
       }
     },
   }, 'armament: /api/armament/autodispatch')
+
+  register({
+    kind: 'exact',
+    path: '/api/armament/update',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        try {
+          sendJson(res, 200, await updater.status())
+        } catch (error) {
+          sendError(res, error)
+        }
+        return
+      }
+      if (req.method !== 'POST') {
+        res.setHeader?.('allow', 'GET, HEAD, POST')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 GET/POST' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const action = typeof body.action === 'string' ? body.action.trim() : ''
+        if (action === 'check') {
+          sendJson(res, 200, await updater.startCheck({ force: body.force !== false }))
+          return
+        }
+        if (action === 'apply') {
+          sendJson(res, 200, await updater.startApply())
+          return
+        }
+        sendJson(res, 400, { ok: false, error: 'INVALID_PARAMS', message: 'action 仅支持 check 或 apply' })
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/update')
 
   register({
     kind: 'exact',
