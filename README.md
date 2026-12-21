@@ -26,12 +26,12 @@
   <a href="#可视化控制台"><b>控制台</b></a> ·
   <a href="#面板内检查与一键更新"><b>一键更新</b></a> ·
   <a href="docs/DSH_PLUGIN.md"><b>完整插件文档</b></a> ·
-  <a href="https://github.com/dami-rice/Armament"><b>Armament 纯框架</b></a>
+  <a href="CHANGELOG.md"><b>更新日志</b></a>
 </p>
 
 ---
 
-> **项目状态**：`dsh-armament` **0.6.2**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；纯框架仓库见 [`dami-rice/Armament`](https://github.com/dami-rice/Armament)。
+> **项目状态**：`dsh-armament` **0.6.2**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；Armament 纯框架运行时文件已随本插件单包内置，无需另外安装。
 
 ## 免责声明
 
@@ -239,7 +239,7 @@ DSH 桥接与 updater 回归共 21 项：路由代理、会话隔离、项目创
 | [docs/BODY_API.md](docs/BODY_API.md) | Armament 控制面与状态 API 参考 |
 | [docs/R7-CAPTURE-LOOP.md](docs/R7-CAPTURE-LOOP.md) | 流量采集、覆盖度与 host next 契约 |
 | [ACCEPTANCE.md](ACCEPTANCE.md) | 当前版本验收记录 |
-| [dami-rice/Armament](https://github.com/dami-rice/Armament) | 纯 Armament 框架仓库（通用宿主与框架内核） |
+| 内置 Armament 运行时 | 已随插件单包分发；底层框架语义可参考 [使用说明.md](使用说明.md) 与 `docs/` |
 
 ---
 
