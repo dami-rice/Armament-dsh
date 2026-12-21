@@ -3,7 +3,9 @@
 """ledger.py —— probe-ledger.jsonl 是请求记录与意图预算的唯一来源。
 
 规则（2026-12-16 预算模型）：
-- 只有 probe.py 与通用 HTTP adapter 记账；不要用 ``>>`` 手工追加；
+- 只有 probe.py、mproxy 旁路与通用 HTTP adapter 记账；不要用 ``>>`` 手工追加；
+- **预算只扣 actual 行（mproxy 实际流量）**；DSH 工具估算写
+  ``usage_kind=reported``，只作对照和异常提示，不扣配额；
 - 追加用 ``flock + 单次 write``，避免两个进程并发粘出 ``}{"method"...``；
 - **预算是每个 intent 的配额（quota_probes）**，不是整个渗透测试的总上限；
   未指定 intent 的手工/取证请求不受全局预算限制；
@@ -31,6 +33,29 @@ except Exception:
 # 次数分配；单个 intent 起步价 100，常规 100–300，利用链 300+。
 DEFAULT_INTENT_BUDGET = 200
 MIN_INTENT_BUDGET = 100
+
+# 记账口径（2026-12-21）：
+# - actual：mproxy 旁路/真实发包工具记录的实际流量，是唯一扣减 intent 配额的来源；
+# - reported：DSH 原生工具事件的估算/人工补记，只作对照与异常提示，不扣配额。
+# 旧账本没有 usage_kind 字段，source=dsh 的历史估算行按 reported 兼容识别。
+USAGE_KIND_ACTUAL = "actual"
+USAGE_KIND_REPORTED = "reported"
+
+
+def usage_kind(row):
+    """返回账本行的记账口径：actual / reported。"""
+    if not isinstance(row, dict):
+        return USAGE_KIND_ACTUAL
+    kind = str(row.get("usage_kind") or "").strip().lower()
+    if kind in (USAGE_KIND_ACTUAL, USAGE_KIND_REPORTED):
+        return kind
+    if str(row.get("source") or "").strip().lower() == "dsh":
+        return USAGE_KIND_REPORTED
+    return USAGE_KIND_ACTUAL
+
+
+def is_reported_usage(row):
+    return usage_kind(row) == USAGE_KIND_REPORTED
 
 
 class _FileLock:
@@ -117,7 +142,8 @@ def append(target, rec):
     for _k in ("intent_id", "resp_evidence", "duration_ms", "verdict", "via",
               "role", "agent", "role_source", "attribution", "fork_id", "class",
               "grant_id", "max_body", "env", "body_sha", "dedupe_key",
-              "dedupe_of", "role_token_hash", "pii", "pii_hits"):
+              "dedupe_of", "role_token_hash", "pii", "pii_hits", "usage_kind",
+              "attempt_id", "counts_budget"):
         if rec.get(_k) not in (None, ""):
             row[_k] = rec.get(_k)
     # v8.1.1 P3：任何进账本的请求都要有归属。没 intent 就是 none（人工侦察/
@@ -253,10 +279,13 @@ def _intent_quota(target, intent_id):
 def intent_budget(target, intent_id, rows=None, reservations=None, node=None):
     """单个 intent 的预算视图：quota / used / reserved / remaining。
 
-    used 统计该 intent 的配额消耗：攻击探针 + 失败取证的盲探（class 非
-    evidence_fetch）；只有成功取回 2xx/3xx 的静态资源（class=evidence_fetch）
-    不消耗意图配额。quota=0 表示旧数据未设配额（不限）。
-    node 可由调用方传入已加载的 graph 节点，避免逐 intent 重复读整份 graph。
+    配额只扣 mproxy/真实发包的 actual 行：攻击探针 + 失败取证的盲探
+    （class 非 evidence_fetch）；只有成功取回 2xx/3xx 的静态资源
+    （class=evidence_fetch）不消耗意图配额。
+
+    DSH 原生工具估算/补记行标记为 reported，只放进 used_reported 供对照与
+    异常提示，不扣配额、不影响 remaining；used 与 used_actual 保持同口径，
+    均只统计 actual 行。quota=0 表示旧数据未设配额（不限）。
     """
     iid = str(intent_id or "").strip()
     if isinstance(node, dict) and node.get("kind") == "intent":
@@ -270,22 +299,39 @@ def intent_budget(target, intent_id, rows=None, reservations=None, node=None):
         rows = read(target)
     if reservations is None:
         reservations = _reservations(target)
-    used = sum(1 for r in rows
-               if str(r.get("intent_id") or "") == iid
-               and r.get("class") != "evidence_fetch")
-    used_evidence = sum(1 for r in rows
-                        if str(r.get("intent_id") or "") == iid
-                        and r.get("class") == "evidence_fetch")
-    used_evidence_miss = sum(1 for r in rows
-                             if str(r.get("intent_id") or "") == iid
-                             and r.get("class") == "evidence_probe")
+    related = [r for r in rows
+               if str(r.get("intent_id") or "") == iid]
+    actual = [r for r in related if not is_reported_usage(r)]
+    reported = [r for r in related if is_reported_usage(r)]
+    used_actual = sum(1 for r in actual
+                      if r.get("class") != "evidence_fetch")
+    used_reported = sum(1 for r in reported
+                        if r.get("class") != "evidence_fetch")
+    used_evidence = sum(1 for r in actual
+                        if r.get("class") == "evidence_fetch")
+    used_evidence_miss = sum(1 for r in actual
+                             if r.get("class") == "evidence_probe")
     held = sum(int(v.get("need") or 0) for v in reservations.values()
                if str(v.get("intent_id") or "") == iid)
-    remaining = max(0, quota - used - held) if quota > 0 else None
+    remaining = max(0, quota - used_actual - held) if quota > 0 else None
+    reconcile_warning = ""
+    actual_capture_missing = bool(used_reported > 0 and used_actual == 0)
+    if actual_capture_missing:
+        reconcile_warning = (
+            "仅有 DSH 估算 %d 条、无 mproxy 实际流量；估算不扣配额，"
+            "请检查旁路代理与 X-APF-Intent 归因" % used_reported)
+    elif used_reported > used_actual:
+        reconcile_warning = (
+            "DSH 估算 %d 条高于 mproxy 实际 %d 条，可能重复估算或旁路漏记实际流量"
+            % (used_reported, used_actual))
     return {"intent_id": iid, "state": state, "quota": quota,
-            "used": used, "used_evidence": used_evidence,
+            "used": used_actual, "used_actual": used_actual,
+            "used_reported": used_reported,
+            "used_evidence": used_evidence,
             "used_evidence_miss": used_evidence_miss,
-            "reserved": held, "remaining": remaining}
+            "reserved": held, "remaining": remaining,
+            "actual_capture_missing": actual_capture_missing,
+            "reconcile_warning": reconcile_warning}
 
 
 def intent_budgets(target):
@@ -314,6 +360,56 @@ def intent_budgets(target):
     return out
 
 
+def global_budget(target, factor=1.5, rows=None):
+    """全局防失控软顶（WP-1）：只对“当前 running 意图总配额”做异常兜底，不是总硬顶。
+
+    规则（2026-12-21）：
+      - running_quota = 所有 state=running 意图的 quota 之和；
+      - used_actual = 归属于 running 意图的 actual 攻击行 + 未归因的 actual 攻击行
+        （排除 evidence_fetch 与 reported 估算行）；
+      - soft_cap = int(running_quota * factor)，默认 1.5 倍；
+      - ratio >= 0.8 warn；ratio >= 1.0 exceeded（暂停自动派单/新派发，需用户确认）；
+      - 已完成/历史意图的旧花费不计入，避免历史累计把新轮次误判为超限。
+    """
+    try:
+        f = float(factor)
+    except Exception:
+        f = 1.5
+    if f < 1.0:
+        f = 1.0
+    if rows is None:
+        rows = read(target)
+    intents = intent_budgets(target)
+    running = [i for i in intents if str(i.get("state") or "") == "running"]
+    running_ids = {str(i.get("intent_id") or "") for i in running}
+    running_quota = sum(int(i.get("quota") or 0) for i in running)
+    actual_attack = [r for r in rows
+                     if not is_reported_usage(r)
+                     and r.get("class") != "evidence_fetch"]
+    running_used = sum(1 for r in actual_attack
+                       if str(r.get("intent_id") or "") in running_ids)
+    unattributed = sum(1 for r in actual_attack
+                       if not str(r.get("intent_id") or "").strip())
+    used_actual = running_used + unattributed
+    soft_cap = int(running_quota * f) if running_quota > 0 else 0
+    ratio = round(float(used_actual) / float(soft_cap), 3) if soft_cap > 0 else 0.0
+    warn = bool(soft_cap > 0 and ratio >= 0.8)
+    exceeded = bool(soft_cap > 0 and used_actual >= soft_cap)
+    hint = ""
+    if exceeded:
+        hint = ("全局实际发包 %d 已达/超过软顶 %d（running 配额 %d × %.2f）：自动派单与新派发暂停，"
+                "需用户确认追加预算/暂停意图，或显式 budget_override 后继续"
+                % (used_actual, soft_cap, running_quota, f))
+    elif warn:
+        hint = ("全局实际发包 %d 接近软顶 %d（running 配额 %d × %.2f，%.1f%%）："
+                "请检查是否有失控重试或未归因流量" % (used_actual, soft_cap, running_quota, f, ratio * 100))
+    return {"factor": f, "running_quota": running_quota,
+            "used_actual": used_actual, "running_used": running_used,
+            "unattributed": unattributed, "soft_cap": soft_cap,
+            "ratio": ratio, "warn": warn, "exceeded": exceeded,
+            "running_intents": len(running), "hint": hint}
+
+
 def budget(target):
     """预算视图（2026-12-16 起：per-intent 配额模型）。
 
@@ -324,20 +420,27 @@ def budget(target):
     scope = _read_json(target_paths.scope_path(target), {}) or {}
     contract = budget_contract(target)
     rows = read(target)
-    used_attack = sum(1 for r in rows if r.get("class") != "evidence_fetch")
-    used_evidence = sum(1 for r in rows if r.get("class") == "evidence_fetch")
-    used = len(rows)
+    actual_rows = [r for r in rows if not is_reported_usage(r)]
+    reported_rows = [r for r in rows if is_reported_usage(r)]
+    used_attack = sum(1 for r in actual_rows if r.get("class") != "evidence_fetch")
+    used_evidence = sum(1 for r in actual_rows if r.get("class") == "evidence_fetch")
+    used = len(actual_rows)
+    used_reported = sum(1 for r in reported_rows
+                        if r.get("class") != "evidence_fetch")
     held = reserved(target)
     intents = intent_budgets(target)
     allocated = sum(int(i.get("quota") or 0) for i in intents)
-    intent_used = sum(int(i.get("used") or 0) for i in intents)
+    intent_used = sum(int(i.get("used_actual") or i.get("used") or 0) for i in intents)
+    intent_reported = sum(int(i.get("used_reported") or 0) for i in intents)
     return {"mode": "per_intent",
-            "used": used, "max": 0, "remaining": None,
+            "used": used, "used_actual": used_attack,
+            "used_reported": used_reported, "max": 0, "remaining": None,
             "reserved": held, "source": "per_intent",
-            "source_text": "预算按 intent 分配；整个渗透测试没有总请求数上限",
+            "source_text": "预算按 intent 分配；配额只扣 mproxy 实际流量（used_actual），估算只记 used_reported；整个渗透测试没有总请求数上限",
             "used_attack": used_attack, "used_evidence": used_evidence,
             "intents": intents, "intent_allocated": allocated,
-            "intent_used": intent_used,
+            "intent_used": intent_used, "intent_reported": intent_reported,
+            "global_soft_cap": global_budget(target, rows=rows),
             # 旧版字段仅作兼容展示，不再参与任何拦截
             "legacy_max": contract.get("max") or 0,
             "legacy_source": contract.get("source") or "none",
@@ -486,21 +589,27 @@ def stats(target):
     by_role, by_agent = {}, {}
     by_attribution, by_role_source = {}, {}
     by_fork = {}
+    by_usage = {}
     for r in rows:
         role = str(r.get("role") or "unknown")
         agent = str(r.get("agent") or "unknown")
         attr = str(r.get("attribution") or "none")
         src = str(r.get("role_source") or "unknown")
         fork = str(r.get("fork_id") or "").strip() or "root"
+        uk = usage_kind(r)
         by_role[role] = by_role.get(role, 0) + 1
         by_agent[agent] = by_agent.get(agent, 0) + 1
         by_attribution[attr] = by_attribution.get(attr, 0) + 1
         by_role_source[src] = by_role_source.get(src, 0) + 1
         by_fork[fork] = by_fork.get(fork, 0) + 1
+        by_usage[uk] = by_usage.get(uk, 0) + 1
     return {"schema": "probe-ledger-stats/v1", "total": len(rows),
             "by_role": by_role, "by_agent": by_agent,
             "by_role_source": by_role_source,
             "by_attribution": by_attribution, "by_fork": by_fork,
+            "by_usage": by_usage,
+            "actual_rows": int(by_usage.get(USAGE_KIND_ACTUAL) or 0),
+            "reported_rows": int(by_usage.get(USAGE_KIND_REPORTED) or 0),
             "unattributed": int(by_attribution.get("none") or 0),
             "unknown_role": int(by_role.get("unknown") or 0),
             "unknown_agent": int(by_agent.get("unknown") or 0),
@@ -555,9 +664,8 @@ def reserve(target, need=1, key="", ttl=180.0, evidence=False, intent_id=""):
         if not evidence and iid:
             quota, state = _intent_quota(target, iid)
             if quota > 0:
-                used = sum(1 for r in read(target)
-                           if str(r.get("intent_id") or "") == iid
-                           and r.get("class") != "evidence_fetch")
+                ib = intent_budget(target, iid)
+                used = int(ib.get("used_actual") or 0)
                 active = sum(int(v.get("need") or 0) for v in data.values()
                              if str(v.get("intent_id") or "") == iid)
                 if used + active + need > quota:

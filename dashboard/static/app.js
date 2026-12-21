@@ -466,14 +466,16 @@
         card.appendChild(el('div', 'worker-status', w.state_cn + ' · 当前任务：' + w.current_intent.test_class_cn +
           (activeText ? ' · ' + activeText + '活跃' : '')));
         var b = w.current_intent.budget || { used: 0, quota: 1 };
-        var pct = Math.min(100, Math.round((b.used || 0) / Math.max(1, b.quota || 1) * 100));
+        var bActual = b.used_actual !== undefined ? b.used_actual : (b.used || 0);
+        var bReported = b.used_reported || 0;
+        var pct = Math.min(100, Math.round(bActual / Math.max(1, b.quota || 1) * 100));
         var bar = el('div', 'bar');
         var fill = el('div', 'bar-fill' + (pct >= 90 ? ' danger' : pct >= 70 ? ' warn' : ''));
         fill.style.width = pct + '%';
         bar.appendChild(fill);
         card.appendChild(bar);
         var foot = el('div', 'worker-foot');
-        foot.appendChild(el('span', '', '已用 ' + b.used + ' / 配额 ' + b.quota + ' 次 · 取证 ' + (b.used_evidence || 0) + ' 次'));
+        foot.appendChild(el('span', '', '实际 ' + bActual + ' / 配额 ' + b.quota + ' 次 · 估算 ' + bReported + '（不扣配额） · 取证 ' + (b.used_evidence || 0) + ' 次'));
         foot.appendChild(el('span', '', pct + '%'));
         card.appendChild(foot);
       } else {
@@ -837,8 +839,9 @@
     dirRow.appendChild(dirs);
     sec.appendChild(dirRow);
     sec.appendChild(el('div', 'small muted', '参考假设，不是死清单。'));
-    var used = (it.budget && it.budget.used) || 0;
+    var used = (it.budget && (it.budget.used_actual !== undefined ? it.budget.used_actual : it.budget.used)) || 0;
     var quota = (it.budget && it.budget.quota) || 1;
+    var usedReported = (it.budget && it.budget.used_reported) || 0;
     var usedEvidence = (it.budget && it.budget.used_evidence) || 0;
     var pct = Math.min(100, Math.round(used / quota * 100));
     var bar = el('div', 'bar');
@@ -846,7 +849,10 @@
     fill.style.width = pct + '%';
     bar.appendChild(fill);
     sec.appendChild(bar);
-    sec.appendChild(el('div', 'small muted', '预算 已用 ' + used + ' / 配额 ' + quota + ' 次（' + pct + '%） · 取证 ' + usedEvidence + ' 次'));
+    sec.appendChild(el('div', 'small muted', '预算 实际 ' + used + ' / 配额 ' + quota + ' 次（' + pct + '%） · 估算对照 ' + usedReported + ' 条（不扣配额） · 取证 ' + usedEvidence + ' 次'));
+    if (it.budget && it.budget.reconcile_warning) {
+      sec.appendChild(el('div', 'small muted', '预算对账提示：' + it.budget.reconcile_warning));
+    }
     body.appendChild(sec);
 
     var sec2 = el('div', 'drawer-section');
@@ -1002,11 +1008,19 @@
       else if ((S.intents || []).length) intent = (S.intents || [])[0];
     }
     selectedBudgetIntent = intent ? (intent.id || (intent.current_intent && intent.current_intent.id)) : null;
-    var used = 0, quota = 200;
-    if (intent && intent.budget) { used = intent.budget.used || 0; quota = intent.budget.quota || 200; }
-    else if (intent && intent.used !== undefined) { used = intent.used || 0; quota = intent.quota || 200; }
+    var used = 0, quota = 200, usedReported = 0;
+    if (intent && intent.budget) {
+      used = intent.budget.used_actual !== undefined ? (intent.budget.used_actual || 0) : (intent.budget.used || 0);
+      quota = intent.budget.quota || 200;
+      usedReported = intent.budget.used_reported || 0;
+    } else if (intent && intent.used !== undefined) {
+      used = intent.used_actual !== undefined ? (intent.used_actual || 0) : (intent.used || 0);
+      quota = intent.quota || 200;
+      usedReported = intent.used_reported || 0;
+    }
     $('budget-intent').textContent = intent ? (intent.summary || intent.id) : '（当前没有可追加预算的意图）';
-    $('budget-current').textContent = '已用 ' + used + ' / 配额 ' + quota + ' 次';
+    $('budget-current').textContent = '实际已用 ' + used + ' / 配额 ' + quota + ' 次' +
+      (usedReported ? ' · 估算对照 ' + usedReported + ' 条（不扣配额）' : '');
     budgetExtend = 100;
     $('budget-preview').textContent = quota + 100;
     $('budget-custom').classList.add('hidden');

@@ -15,7 +15,7 @@
 - **门禁通过**：`preflight.py` 与 `selftest_gate.py` 在技能包布局与 GitHub 仓库扁平布局均 OK；`prompt_lint.py` 输出 `ok=true, checked=47, docs_synced=true`。
 - **Dashboard V3 可用**：项目中心、角色与任务、漏洞成果、覆盖度、时间线与存储；SSE 实时刷新；`debug-box` 与动作标签中文映射已补齐。
 - **文档与展示已更新**：`README.md`（项目主页）、`使用说明.md`（完整手册）、`START_HERE.md`、`docs/assets/{logo.svg,architecture.svg,dashboard.png}`。
-- **仓库已清理**：旧版 `FIX-REPORT/FIX-PLAN/RELEASE/GATE-REPLAY/tasks/` 等历史过程文档已删除；`archive/`、`tests_archive/` 因测试断言依赖而保留。
+- **仓库已清理**：旧版 `FIX-REPORT/FIX-PLAN/RELEASE/GATE-REPLAY/tasks/` 等历史过程文档已删除；`proto/` 与 `archive/` 作为运行时兼容依赖随仓库发布（`sidecar` shim、门禁桥、权限矩阵、浏览器回填都可导入），`tests_v*`/`tests_archive/`/`eval/`/`lab/` 留在开发环境不随仓库发布。
 - **纯净发布包**：`Armament-skill-v8.4.0.zip`（顶层 `Armament/`，含 `SKILL.md`、`references/`、`scripts/`、`framework/`，排除 `__pycache__` 与 `.pyc`）。
 
 ### 回归快照
@@ -49,7 +49,7 @@
 - 主路径零第三方依赖；Dashboard 仅监听 `127.0.0.1`，只做观测与有限调度管理。
 - Prompt A/B 与 Lab E2E 为本地离线基准（无外部 LLM API）；Lab 延迟指标从命令提交完成起算，不含 CLI 进程启动时间。
 - 框架只做约束与事实层：以 scope/constraints/速率/预算/证据链为硬边界；方法不设限，读/写/PoC/利用/绕过/影响面扩线按授权执行；仅用于明确授权的安全测试。
-- `archive/` 与 `tests_archive/` 是测试依赖的兼容归档，不要删除。
+- `proto/` 与 `archive/` 是运行时兼容依赖（门禁桥、权限矩阵、浏览器回填、sidecar 兼容层），不要删除；`tests_v*`/`tests_archive/`/`eval/`/`lab/` 属于开发环境回归套件，不随仓库和 npm 包发布。
 
 ## 下一步
 

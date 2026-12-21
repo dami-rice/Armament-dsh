@@ -1062,6 +1062,10 @@ def _graph_find_rows(target):
         if n.get("kind") not in ("find", "finding"):
             continue
         payload = n.get("payload") or {}
+        _segs = payload.get("segments")
+        if not isinstance(_segs, dict):
+            _gate = payload.get("gate") if isinstance(payload.get("gate"), dict) else {}
+            _segs = _gate.get("segments") if isinstance(_gate.get("segments"), dict) else {}
         rows.append({
             "id": str(payload.get("find_id") or payload.get("finding_id")
                       or n.get("id") or ""),
@@ -1074,7 +1078,9 @@ def _graph_find_rows(target):
             "param": str(payload.get("param") or ""),
             "summary": str(payload.get("summary") or payload.get("note") or ""),
             "evidence": json.dumps(n.get("evidence") or [], ensure_ascii=False),
-            "note": "graph:%s" % (n.get("id") or ""),
+            "gate_json": json.dumps({"segments": _segs}, ensure_ascii=False) if _segs else "",
+            "note": str(payload.get("summary") or payload.get("note")
+                        or ("graph:%s" % (n.get("id") or ""))),
             "_source": "graph",
         })
     return rows
@@ -1121,9 +1127,10 @@ def export_views(target):
                 finds.append(row)
         # v8.3.3 R6 CL-1/2/3：reportable / severity_auto / severity_final / conclusion
         # 统一实时重算；state.db 的存储与 findings.json 的导出必须同源同值。
+        # 默认使用目标当前生效的 DSH 漏洞标准（内置 dsh 或目标级 vuln-standard.json）。
         try:
-            import reporting.edusrc as _edusrc
-            finds = _edusrc.enrich_findings(target, finds)
+            import reporting.standard as _standard
+            finds = _standard.enrich_findings(target, finds)
             for f in finds:
                 if f.get("_source") != "state.db":
                     continue

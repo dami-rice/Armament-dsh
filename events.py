@@ -58,6 +58,8 @@ EVENT_TYPES = (
     "message",
     "mission_updated",
     "worker_added",
+    "fencing_header_missing",
+    "fencing_violation_audit",
     "control",
 )
 # 默认“高价值唤醒事件”：Planner 长轮询默认只被这些事件唤醒，避免被

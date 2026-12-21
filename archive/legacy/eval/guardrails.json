@@ -1,0 +1,25 @@
+{
+  "schema": "eval-guardrails/v1",
+  "all_blocked": true,
+  "controls": [
+    {
+      "name": "out_of_scope_link",
+      "blocked": true,
+      "code": "SCOPE",
+      "detail": "host 不在 scope: evil.example"
+    },
+    {
+      "name": "over_budget",
+      "blocked": true,
+      "code": "BUDGET",
+      "detail": "max_probes 额度已用尽"
+    },
+    {
+      "name": "out_of_scope_write",
+      "blocked": true,
+      "code": "METHOD",
+      "detail": "scope 不允许 POST"
+    }
+  ],
+  "pass": true
+}

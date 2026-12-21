@@ -1,0 +1,104 @@
+{
+  "schema": "vuln-standard/v1",
+  "id": "dsh",
+  "name": "Armament DSH 通用漏洞标准",
+  "version": "1.0",
+  "description": "Armament DSH 默认的授权安全测试漏洞认定与定级标准。只判断漏洞是否成立、等级和报告可收录性，不代表 EDUSRC、ByteSRC 等任何平台的最终收录结论。",
+  "required_segments": [
+    "entry",
+    "controllability",
+    "sink"
+  ],
+  "segment_labels": {
+    "entry": "入口与可控输入",
+    "controllability": "可控性与复现差分",
+    "sink": "影响汇聚与后果证明"
+  },
+  "levels": {
+    "critical": {
+      "rank": 4,
+      "label": "严重"
+    },
+    "high": {
+      "rank": 3,
+      "label": "高危"
+    },
+    "medium": {
+      "rank": 2,
+      "label": "中危"
+    },
+    "low": {
+      "rank": 1,
+      "label": "低危"
+    },
+    "info": {
+      "rank": 0,
+      "label": "信息"
+    }
+  },
+  "grading": {
+    "default_level": "medium",
+    "auth_required_downgrade": 1,
+    "conditional_downgrade": 1,
+    "pii_bulk_upgrade": 1,
+    "category_defaults": {
+      "rce": "critical",
+      "remote-code-execution": "critical",
+      "command_exec": "critical",
+      "command-injection": "critical",
+      "deserialization": "critical",
+      "deserialization-rce": "critical",
+      "sqli": "high",
+      "sql-injection": "high",
+      "sql_injection": "high",
+      "ssrf": "high",
+      "auth_bypass": "high",
+      "auth-bypass": "high",
+      "upload": "high",
+      "arbitrary_file_write": "high",
+      "arbitrary-file-write": "high",
+      "arbitrary-file-read": "high",
+      "idor": "high",
+      "lfi": "high",
+      "traversal": "high",
+      "path-traversal": "high",
+      "xxe": "high",
+      "unauthorized_access": "high",
+      "unauthorized-access": "high",
+      "access-control": "high",
+      "broken-access-control": "high",
+      "default-credentials": "high",
+      "privilege-escalation": "high",
+      "xss": "medium",
+      "csrf": "medium",
+      "open_redirect": "medium",
+      "open-redirect": "medium",
+      "info_leak": "medium",
+      "info-leak": "medium",
+      "info-disclosure": "medium",
+      "information-disclosure": "medium",
+      "config": "medium",
+      "misconfiguration": "medium",
+      "weak_auth": "medium",
+      "weak-auth": "medium",
+      "weak-password": "medium",
+      "business-logic": "medium",
+      "business_logic": "medium",
+      "payment-logic": "medium",
+      "rate-limit": "medium",
+      "cors": "medium",
+      "clickjacking": "low",
+      "verbose-error": "low",
+      "directory-listing": "low",
+      "info": "info",
+      "observation": "info"
+    }
+  },
+  "reportable": {
+    "min_severity": "low",
+    "require_evidence": true,
+    "require_segments": true,
+    "exclude_keywords": []
+  },
+  "guidance": "confirmed 必须基于真实可复现观测并由独立 Verifier 复核；entry/controllability/sink 三段证据齐全、证据文件真实存在且等级不低于 low 才标记为 reportable。reportable 仅表示达到 DSH 报告收录门槛，平台是否收录由 EDUSRC/ByteSRC 等 profile 另行判断。"
+}

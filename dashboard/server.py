@@ -280,8 +280,9 @@ POST_ROUTES = ("/api/project/trash", "/api/project/restore",
                "/api/project/purge", "/api/trash/empty", "/api/project/rename",
                "/api/intent/budget", "/api/intent/pause", "/api/worker/add",
                "/api/role/rotate", "/api/planner/remind", "/api/mission/update",
-               "/api/dsh/claim", "/api/dsh/heartbeat", "/api/dsh/record",
-               "/api/dsh/finish", "/api/dsh/release")
+               "/api/dsh/claim", "/api/dsh/heartbeat", "/api/dsh/usage",
+               "/api/dsh/record", "/api/dsh/finish", "/api/dsh/release",
+               "/api/dsh/standard")
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -455,18 +456,34 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif path == "/api/dsh/claim":
                 out = actions.dsh_claim(
                     target, body.get("intent_id"), body.get("agent"),
-                    ttl=body.get("ttl", 1800))
+                    ttl=body.get("ttl"))
             elif path == "/api/dsh/heartbeat":
                 out = actions.dsh_heartbeat(
                     target, body.get("intent_id"), body.get("agent"),
-                    ttl=body.get("ttl", 1800))
+                    ttl=body.get("ttl"))
+            elif path == "/api/dsh/usage":
+                out = actions.dsh_usage(
+                    target, body.get("intent_id"), body.get("agent"),
+                    count=body.get("count", 1),
+                    method=body.get("method") or "GET",
+                    url=body.get("url") or "",
+                    status=body.get("status"),
+                    via=body.get("via") or "dsh",
+                    note=body.get("note") or "",
+                    attempt_id=body.get("attempt_id") or "")
             elif path == "/api/dsh/record":
                 out = actions.dsh_record(
                     target, body.get("intent_id"), body.get("agent"),
                     kind=body.get("kind") or "evidence",
                     payload=body.get("payload") or {},
                     related_intent_id=body.get("related_intent_id") or "",
-                    force_new_finding=bool(body.get("force_new_finding")))
+                    force_new_finding=bool(body.get("force_new_finding")),
+                    agent_pid=body.get("agent_pid"))
+            elif path == "/api/dsh/standard":
+                out = actions.dsh_standard(
+                    target, action=body.get("action") or "show",
+                    standard=body.get("standard"),
+                    by=body.get("by") or "user")
             elif path == "/api/dsh/finish":
                 out = actions.dsh_finish(
                     target, body.get("intent_id"), body.get("agent"),

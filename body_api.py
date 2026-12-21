@@ -280,6 +280,85 @@ def _append_traffic(target, rec):
     return rec
 
 
+def record_dsh_usage(target, intent_id, agent, count=1, method="GET", url="",
+                     status=None, via="dsh", note="", attempt_id=""):
+    """记录 DSH Worker 原生工具（pwsh/web_fetch/浏览器等）的请求估算。
+
+    2026-12-21 起记账口径拆分：DSH 工具调用不经过 probe.py，插件通过
+    tools/result 事件估算出的请求数只写入 probe-ledger.jsonl 并标记
+    usage_kind=reported（仅对照/异常提示，**不扣意图配额**）；mproxy 旁路
+    写入的 usage_kind=actual 才是唯一扣配额来源。这里只要求 intent 当前
+    owner 与 agent 一致，避免把估算记到别人的意图上。
+    """
+    iid = str(intent_id or "").strip()
+    who = str(agent or "").strip()
+    if not iid or not who:
+        raise ValueError("DSH 记账需要 intent_id 与 agent")
+    graph.assert_owner(target, iid, who)
+    node = graph.get(target, iid) or {}
+    payload = node.get("payload") or {}
+    expected_attempt = str(payload.get("attempt_id") or "").strip()
+    provided_attempt = str(attempt_id or "").strip()
+    if expected_attempt and provided_attempt != expected_attempt:
+        raise ValueError(
+            "STALE_ATTEMPT: intent 当前 attempt_id=%s，DSH 回传 %s；请重新 armament_claim 并使用新租约凭据"
+            % (expected_attempt, provided_attempt or "(空)"))
+    try:
+        n = int(count or 1)
+    except Exception:
+        n = 1
+    n = max(1, min(200, n))
+    m = str(method or "GET").strip().upper()[:12] or "GET"
+    if m not in ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"):
+        m = "GET"
+    u = str(url or "").strip()[:1000]
+    v = str(via or "dsh").strip()[:60] or "dsh"
+    nt = str(note or "").strip()[:300]
+    try:
+        st = int(status) if status not in (None, "") else None
+    except Exception:
+        st = None
+    now = time.time()
+    iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    p = target_paths.traffic_path(target)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    normalized = []
+    for i in range(n):
+        rec = {
+            "ts": round(now + i * 0.001, 3),
+            "ts_iso": iso,
+            "method": m,
+            "url": u,
+            "status": st,
+            "bytes": 0,
+            "via": v,
+            "source": "dsh",
+            "intent_id": iid,
+            "agent": who,
+            "role": "Worker",
+            "attribution": "intent",
+            "class": "probe",
+            "usage_kind": ledger.USAGE_KIND_REPORTED,
+            "counts_budget": False,
+            "attempt_id": provided_attempt,
+            "note": nt or "DSH 原生工具发包估算（仅对照，不扣配额）",
+        }
+        normalized.append(ledger.append(target, rec))
+    with p.open("a", encoding="utf-8") as f:
+        with ledger._FileLock(f):
+            for row in normalized:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    try:
+        state_db.import_traffic(target)
+    except Exception as exc:
+        with (Path(target) / "state-import-errors.log").open("a", encoding="utf-8") as f:
+            f.write("%s dsh usage state import failed: %s\n" % (iso, exc))
+    budget = ledger.intent_budget(target, iid)
+    return {"schema": "body-dsh-usage/v1", "ok": True, "intent_id": iid,
+            "agent": who, "recorded": n, "usage_kind": ledger.USAGE_KIND_REPORTED,
+            "counts_budget": False, "attempt_id": provided_attempt, "budget": budget}
+
+
 def _scope_info(target, url, method="GET", role=""):
     scope = _scope(target)
     sch = scope_util.scheme_check(scope, url)
@@ -854,9 +933,12 @@ def intent_usage(target):
                     "test_class": pl.get("test_class") or "",
                     "summary": (pl.get("summary") or "")[:80],
                     "quota": int(ib.get("quota") or 0),
-                    "used": int(ib.get("used") or 0),
+                    "used": int(ib.get("used_actual") or 0),
+                    "used_actual": int(ib.get("used_actual") or 0),
+                    "used_reported": int(ib.get("used_reported") or 0),
                     "reserved": int(ib.get("reserved") or 0),
-                    "remaining": ib.get("remaining")})
+                    "remaining": ib.get("remaining"),
+                    "reconcile_warning": str(ib.get("reconcile_warning") or "")})
     return out
 
 
@@ -1425,7 +1507,7 @@ def _can_close_impl(target, goal_text="", goal_id="", include_candidates=True):
     severity_blocked = False
     severity_missing_ids = []
     try:
-        from reporting import edusrc as _edusrc
+        from reporting import standard as _std_mod
         _srows = []
         try:
             _sconn = state_db.connect_readonly(target)
@@ -1450,7 +1532,7 @@ def _can_close_impl(target, goal_text="", goal_id="", include_candidates=True):
                            "category": pl.get("category") or pl.get("vulnclass") or "",
                            "severity": pl.get("severity") or "",
                            "evidence_json": json.dumps(n.get("evidence") or [])})
-        for f in _edusrc.enrich_findings(target, _srows):
+        for f in _std_mod.enrich_findings(target, _srows):
             if f.get("status") == "confirmed" and not str(f.get("severity_final") or "").strip():
                 severity_missing_ids.append(str(f.get("id") or ""))
         if severity_missing_ids:
@@ -1508,9 +1590,17 @@ def _can_close_impl(target, goal_text="", goal_id="", include_candidates=True):
                     "next_command": "python -m proto.cli --target %s gate check --gate %s --actor Leader" %
                                     (target, b.get("gate")),
                 })
-    except Exception:
-        gate_blockers = []
+    except Exception as exc:
+        # 三闸桥不可用时必须 fail-closed，不能再静默当成“无门禁阻塞”。
+        detail = "%s: %s" % (type(exc).__name__, exc)
+        gate_blockers = [{"gate": "proto", "code": "PROTO_BRIDGE_UNAVAILABLE", "detail": detail}]
         gates_never_run = True
+        hard_reasons.append("三闸桥 proto.bridge 不可用，无法读取 gates.json 阻塞项（%s）" % type(exc).__name__)
+        hard_blockers.append({
+            "kind": "gate", "id": "proto-bridge-unavailable",
+            "reason": "三闸桥 proto.bridge 不可用：%s" % detail,
+            "next_command": "确认 proto/ 包随仓库完整发布或修复导入错误后重跑 can-close",
+        })
     soft_reasons = []
     if soft_gaps:
         soft_reasons.append("提示：%d 个软 gap（不阻塞）" % len(soft_gaps))
@@ -1874,14 +1964,15 @@ def _require_verifier_for_confirmed(target, kind, payload, agent="", source=""):
 
 def append_finding_evidence(target, finding_id, items=None, segments=None,
                              note="", agent=""):
-    """R6 CL-4：给已有 finding 追加证据路径与三段证据（sink/entry/controllability）。
+    """R6 CL-4：给已有 finding 追加证据路径与三段证据（entry/controllability/sink）。
 
-    items 每项可为相对路径，或 `sink=...` / `entry: ...` / `controllability=...`。
-    追加后立刻用 reporting.edusrc 重算 reportable / severity / conclusion 并导出。
+    items 每项可为相对路径，或 `entry=...` / `controllability=...` / `sink=...`。
+    追加后立刻按目标当前生效的 DSH 漏洞标准（内置或 vuln-standard.json）
+    重算 reportable / severity / conclusion 并导出。
     """
     import re
     import target_paths
-    from reporting import edusrc
+    from reporting import standard
 
     fid = str(finding_id or "").strip()
     if not fid:
@@ -1909,17 +2000,18 @@ def append_finding_evidence(target, finding_id, items=None, segments=None,
         def _add_seg(k, v):
             k = str(k or "").strip().lower()
             v = str(v or "").strip()
-            if k not in edusrc.SEGMENTS:
-                raise ValueError("未知证据段 %s（允许 %s）" % (k, "/".join(edusrc.SEGMENTS)))
+            if k not in standard.SEGMENTS:
+                raise ValueError("未知证据段 %s（允许 %s）" % (k, "/".join(standard.SEGMENTS)))
             if not v:
                 raise ValueError("证据段 %s 的值不能为空" % k)
             seg[k] = v
             added_seg[k] = v
+        seg_pat = r"^(%s)\s*[:=]\s*(.+)$" % "|".join(standard.SEGMENTS)
         for raw in (items or []):
             s = str(raw or "").strip()
             if not s:
                 continue
-            m = re.match(r"^(sink|entry|controllability)\s*[:=]\s*(.+)$", s, re.I)
+            m = re.match(seg_pat, s, re.I)
             if m:
                 _add_seg(m.group(1), m.group(2))
                 continue
@@ -1933,9 +2025,9 @@ def append_finding_evidence(target, finding_id, items=None, segments=None,
             s = str(raw or "").strip()
             if not s:
                 continue
-            m = re.match(r"^(sink|entry|controllability)\s*[:=]\s*(.+)$", s, re.I)
+            m = re.match(seg_pat, s, re.I)
             if not m:
-                raise ValueError("--segment 格式应为 sink=... / entry=... / controllability=...")
+                raise ValueError("--segment 格式应为 entry=... / controllability=... / sink=...")
             _add_seg(m.group(1), m.group(2))
         gate_obj["segments"] = seg
         new_note = str(note) if note else row.get("note")
@@ -1946,7 +2038,7 @@ def append_finding_evidence(target, finding_id, items=None, segments=None,
         conn.commit()
     finally:
         conn.close()
-    res = edusrc.gate(target, fid, write_state=True)
+    res = standard.gate(target, fid, write_state=True)
     return {
         "schema": "finding-append-evidence/v1",
         "ok": True,
@@ -1963,9 +2055,76 @@ def append_finding_evidence(target, finding_id, items=None, segments=None,
     }
 
 
+def _extract_payload_segments(payload):
+    """从 record payload 提取三段证据（segments 对象 / gate.segments / 顶层同名键）。"""
+    out = {}
+    data = payload if isinstance(payload, dict) else {}
+    sources = []
+    raw = data.get("segments")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = {}
+    if isinstance(raw, dict):
+        sources.append(raw)
+    gate = data.get("gate")
+    if isinstance(gate, dict) and isinstance(gate.get("segments"), dict):
+        sources.append(gate.get("segments"))
+    for src in sources:
+        for k in ("entry", "controllability", "sink"):
+            v = str(src.get(k) or "").strip()
+            if v:
+                out[k] = v
+    for k in ("entry", "controllability", "sink"):
+        v = str(data.get(k) or "").strip()
+        if v and k not in out:
+            out[k] = v
+    return out
+
+
+def _merge_segments_into_gate(target, finding_id, segments):
+    """把新提交的三段证据合并进 finding 的 gate_json；不覆盖已有非空段。"""
+    if not segments:
+        return
+    conn = state_db.connect(target)
+    try:
+        row = conn.execute("SELECT gate_json FROM findings WHERE id=?", (finding_id,)).fetchone()
+        if row is None:
+            return
+        try:
+            gate = json.loads((row["gate_json"] if row else "") or "{}")
+        except Exception:
+            gate = {}
+        if not isinstance(gate, dict):
+            gate = {}
+        seg = dict(gate.get("segments") or {}) if isinstance(gate.get("segments"), dict) else {}
+        for k, v in segments.items():
+            if str(v or "").strip() and not str(seg.get(k) or "").strip():
+                seg[k] = str(v).strip()
+        gate["segments"] = seg
+        conn.execute("UPDATE findings SET gate_json=?, updated_at=? WHERE id=?",
+                     (json.dumps(gate, ensure_ascii=False), _now(), finding_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def record(target, kind, payload, source="external", intent_id="", agent="",
-           goal_id="", related_intent_id=""):
+           goal_id="", related_intent_id="", role_pid=None):
     raw_kind = str(kind or "").strip().lower()
+    # P1-2：DSH Worker 在 Node 插件进程里回写，通过 HTTP 显式传 agent_pid；
+    # 普通 CLI 仍回退到 BODY_ROLE_PID 环境变量，未设置时为 0。
+    if role_pid not in (None, ""):
+        try:
+            _finder_pid = int(role_pid or 0)
+        except Exception:
+            _finder_pid = 0
+    else:
+        try:
+            _finder_pid = int(os.environ.get("BODY_ROLE_PID") or 0)
+        except Exception:
+            _finder_pid = 0
     # P1-3：fact 是观察/事实记录，不是 finding 结论。旧逻辑把它别名成 find，
     # 一旦带 evidence 就变成 confirmed find 污染 finding 计数与 can-close。
     # 现在 fact 只落 evidence/facts/ 文件 + fact_recorded 事件，绝不进图/结论账本。
@@ -1974,6 +2133,9 @@ def record(target, kind, payload, source="external", intent_id="", agent="",
     if kind not in ("find", "finding", "evidence"):
         raise ValueError("kind 只能是 find/fact/finding/evidence")
     payload = dict(payload or {})
+    _record_segments = _extract_payload_segments(payload)
+    if _record_segments:
+        payload["segments"] = _record_segments
     if is_fact:
         payload.setdefault("observation_only", True)
     # v8.3.3 R5 PV-5：响应体 PII 正则扫描并标 pii=true；只记 kind/count 不落原值。
@@ -2109,6 +2271,7 @@ def record(target, kind, payload, source="external", intent_id="", agent="",
                 affected_points=f_points,
                 note=str(payload.get("note") or ""),
                 title=str(payload.get("title") or ""))
+            _merge_segments_into_gate(target, dup["id"], _record_segments)
             deduped_into = dup["id"]
             storage = "state.db#findings/%s" % dup["id"]
             rel = storage
@@ -2134,6 +2297,9 @@ def record(target, kind, payload, source="external", intent_id="", agent="",
                 "param": merged.get("param") or f_param,
                 "affected_points": merged.get("affected_points") or f_points,
             }
+            if _record_segments:
+                _old_seg = g_payload.get("segments") if isinstance(g_payload.get("segments"), dict) else {}
+                payload_merge["segments"] = {**_old_seg, **_record_segments}
             if related_intent_id:
                 rel_ids = list(g_payload.get("related_intent_ids") or [])
                 if related_intent_id not in rel_ids:
@@ -2201,6 +2367,8 @@ def record(target, kind, payload, source="external", intent_id="", agent="",
                                   boundary=boundary,
                                   method=f_method, endpoint=f_endpoint,
                                   param=f_param, affected_points=f_points)
+            if _record_segments:
+                _merge_segments_into_gate(target, rid, _record_segments)
             if boundary:
                 payload["boundary"] = boundary
                 payload["partial_confirm"] = boundary["partial_confirm"]
@@ -2261,8 +2429,9 @@ def record(target, kind, payload, source="external", intent_id="", agent="",
                          "param": payload.get("param") or payload.get("param_id") or "",
                          "affected_points": payload.get("affected_points") or [],
                          "related_intent_id": payload.get("related_intent_id") or "",
+                         "segments": _record_segments,
                          "finder_agent": str(agent or source or ""),
-                         "finder_pid": int(os.environ.get("BODY_ROLE_PID") or 0)},
+                         "finder_pid": _finder_pid},
                 origin=agent or source,
                 parent_ids=[intent_id or related_intent_id] if (intent_id or related_intent_id) else [],
                 from_intent=intent_id or related_intent_id, evidence=evidence,
@@ -2320,8 +2489,9 @@ def record(target, kind, payload, source="external", intent_id="", agent="",
                          "related_intent_id": payload.get("related_intent_id") or "",
                          "boundary": payload.get("boundary") or {},
                          "partial_confirm": bool(payload.get("partial_confirm")),
+                         "segments": _record_segments,
                          "finder_agent": str(agent or source or ""),
-                         "finder_pid": int(os.environ.get("BODY_ROLE_PID") or 0)},
+                         "finder_pid": _finder_pid},
                 origin=agent or source,
                 parent_ids=[intent_id or related_intent_id] if (intent_id or related_intent_id) else [],
                 from_intent=intent_id or related_intent_id, evidence=evidence)
@@ -3124,9 +3294,13 @@ def intent_show(target, intent_id):
     ib = ledger.intent_budget(target, iid)
     budget = {
         "quota": int(ib.get("quota") or 0),
-        "used": int(ib.get("used") or 0),
+        "used": int(ib.get("used_actual") or 0),
+        "used_actual": int(ib.get("used_actual") or 0),
+        "used_reported": int(ib.get("used_reported") or 0),
         "reserved": int(ib.get("reserved") or 0),
         "remaining": ib.get("remaining"),
+        "actual_capture_missing": bool(ib.get("actual_capture_missing")),
+        "reconcile_warning": str(ib.get("reconcile_warning") or ""),
     }
     return {
         "schema": "body-intent-show/v1", "ok": True,
@@ -3171,9 +3345,12 @@ def intent_list(target, state="", goal="", owner=""):
             "summary": str(payload.get("summary") or payload.get("title") or ""),
             "attempts": int(payload.get("attempts") or 0),
             "quota": int(ib.get("quota") or 0),
-            "used": int(ib.get("used") or 0),
+            "used": int(ib.get("used_actual") or 0),
+            "used_actual": int(ib.get("used_actual") or 0),
+            "used_reported": int(ib.get("used_reported") or 0),
             "reserved": int(ib.get("reserved") or 0),
             "remaining": ib.get("remaining"),
+            "reconcile_warning": str(ib.get("reconcile_warning") or ""),
             "paused_reason": str(payload.get("paused_reason") or ""),
             "held": bool((payload.get("hold") or {}).get("active")
                          if isinstance(payload.get("hold"), dict) else payload.get("held")),
@@ -3452,9 +3629,12 @@ def intent_claim(target, intent_id, agent, ttl=None):
          ref=intent_id, data={"agent": agent})
     try:
         import events
+        payload = (node or {}).get("payload") or {}
         events.append(target, "intent_claimed",
                       {"id": intent_id, "agent": agent,
-                       "summary": ((node or {}).get("payload") or {}).get("summary") or ""},
+                       "attempt_id": payload.get("attempt_id") or "",
+                       "fencing_epoch": payload.get("fencing_epoch") or 0,
+                       "summary": payload.get("summary") or ""},
                       actor=agent, ref=intent_id)
     except Exception:
         pass

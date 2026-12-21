@@ -57,8 +57,9 @@
 |---|---|
 | **一对话一项目隔离** | 每个 DSH 会话通过 `conversation.view` 的 `sessionId` 绑定独立 Armament 项目，映射保存在 `~/.dsh/armament/session-bindings.json`。新对话默认未绑定，不继承全局 current 或旧项目；创建项目只绑定当前对话。 |
 | **Router / Worker 原生预设** | 插件自带 `armament-router`（Armament 指挥台）和 `armament-worker`（Armament Worker）两个 Agent 预设。Router 负责建项目、建初始意图、派发 Worker、复核发现；Worker 负责领取意图、执行测试、记录证据与收尾。 |
-| **DSH 工具链闭环** | 提供 `armament_health`、`armament_targets`、`armament_status`、`armament_project_create`、`armament_intent_create`、`armament_intent_brief`、`armament_worker_run`、`armament_autodispatch`、`armament_action`、`armament_preflight`、`armament_finding_record`、`armament_finding_verify` 等工具，以及 Worker 专用回写工具 `armament_claim` / `armament_record` / `armament_heartbeat` / `armament_finish`。 |
-| **Worker 回写与发现入账** | DSH Worker 的结果通过回环 HTTP 路由写入 Armament 官方 `body_api`（`/api/dsh/claim`、`/record`、`/heartbeat`、`/finish`、`/release`），不依赖 Worker 直接改状态文件；服务端对候选/确认发现按指纹做幂等去重，并支持 `related_intent_id` 归因。 |
+| **DSH 工具链闭环** | 提供 `armament_health`、`armament_targets`、`armament_status`、`armament_project_create`、`armament_intent_create`、`armament_intent_brief`、`armament_worker_run`、`armament_autodispatch`、`armament_action`、`armament_preflight`、`armament_finding_record`、`armament_finding_verify`、`armament_standard` 等工具，以及 Worker 专用回写工具 `armament_claim` / `armament_record` / `armament_heartbeat` / `armament_finish`。 |
+| **DSH 漏洞标准与自定义** | 默认使用平台无关的「Armament DSH 通用漏洞标准 v1.0」：confirmed 需独立复核，entry / controllability / sink 三段证据齐全、证据文件真实存在且等级不低于 low 才标记可报告；不再默认套用 EDUSRC 水洞词表。用户可在对话中让 Router 用 `armament_standard` 校验、设置或重置目标级 `<target>/vuln-standard.json`，未写字段继承 DSH 默认并留审计；详见 [VULN_STANDARD.md](VULN_STANDARD.md)。 |
+| **Worker 回写与发现入账** | DSH Worker 的结果通过回环 HTTP 路由写入 Armament 官方 `body_api`（`/api/dsh/claim`、`/record`、`/heartbeat`、`/finish`、`/release`），不依赖 Worker 直接改状态文件；服务端对候选/确认发现按指纹做幂等去重，并支持 `related_intent_id` 归因；finding 的三段证据随 `segments` 持久化到 gate 判定中。 |
 | **原生审批与权限预检** | `armament_action` 只允许白名单动作，并通过 DSH 原生确认弹窗取得用户同意后才签发一次性 `action_ref`；派发 Worker 前校验当前对话访问模式，Worker 启动后用 `armament_preflight` 自检，避免无命令权限的 Worker 静默空跑。 |
 | **宿主侧自动派单** | `AutoDispatchManager` 通过 DSH Schedule 任务与宿主条件投递唤醒 Router：只在存在“待领取”意图且并发未满，或 Worker 收尾时投递观测，队列为空不消耗模型回合；底层 Schedule 任务被删除时自动停用本地自动派单。 |
 | **单包安装与零路径配置** | 仓库根目录即单包根：`package.json` 同时打包 JS 插件与运行所需的 Python 框架。`frameworkDir` 默认基于 `import.meta.url` 定位；Python 3.8+ 自动发现；`autoStartDashboard` 首次请求时探测已有健康仪表盘并复用，否则用内置 Python 拉起本地仪表盘（默认 `127.0.0.1:8799`，只监听本机；端口占用自动换空闲端口）。 |
@@ -100,7 +101,7 @@ dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.1.tgz
    - `armament_intent_create`：创建可被领取的初始意图（中文摘要、详细方向、验收与预算）；
    - `armament_worker_run`：派生 `armament-worker` 子代理执行；或在你明确要求并确认后开启 `armament_autodispatch`。
 3. Worker 子代理先调用 `armament_preflight` 自检，再通过 `armament_claim` 领取意图、执行范围内的测试、用 `armament_record` 写入证据/候选发现，最后用 `armament_finish` 结构化收尾。
-4. Router 用 `armament_finding_record` / `armament_finding_verify` 登记与独立复核发现；Worker 收尾后自动派单会唤醒 Router 复核并派发下一批待领取意图。
+4. Router 用 `armament_finding_record` / `armament_finding_verify` 登记与独立复核发现（按 DSH 漏洞标准补齐 entry / controllability / sink 三段证据）；需要自定义本项目标准时，用 `armament_standard` 校验/设置/重置；Worker 收尾后自动派单会唤醒 Router 复核并派发下一批待领取意图。
 5. 在会话「Armament」页签或本地仪表盘（默认 `http://127.0.0.1:8799`）查看实时态势。
 
 ---
@@ -108,7 +109,7 @@ dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.1.tgz
 ## 可视化控制台
 
 - **页签位置**：DSH 会话内「Armament」页签，由 `client.js` 注册到 `conversation.view` 插槽。
-- **展示内容**：当前绑定项目、项目状态与更新时间、DSH Worker 运行状态、今日 DSH 测试记录（可点击查看事件详情）、意图队列、确认发现详情、覆盖度与盲区、近期时间线、自动派单状态。
+- **展示内容**：当前绑定项目、项目状态与更新时间、DSH Worker 运行状态、今日 DSH 测试记录（可点击查看事件详情）、意图队列、确认发现详情、当前生效漏洞标准、覆盖度与盲区、近期时间线、自动派单状态。
 - **只读原则**：页签不提供直接写操作；追加预算、暂停意图、增加 Worker、提醒 Planner、修改任务书等通过对话中的 `armament_action` 并经 DSH 原生确认弹窗执行。
 - **本地仪表盘**：插件默认自动探测/复用或拉起内置仪表盘，仅监听 `127.0.0.1`；退出 DSH 时只停止插件自己拉起的子进程，不会杀掉外部已有仪表盘。
 
@@ -208,7 +209,7 @@ Armament-dsh/
 └── ...                       # 约束、证据、采集、侦察、报告等框架运行模块
 ```
 
-> 仓库通过 `package.json` 的 `files` 白名单发布，不携带 `tests_v*`、`tests_archive/`、`archive/`、`__pycache__/` 等本地回归与缓存文件；GitHub 源码仓库仅保留 DSH 桥接回归测试。
+> 仓库通过 `package.json` 的 `files` 白名单打包发布：npm 包不携带 `tests_v*`、`tests_archive/`、`eval/`、`lab/`、`__pycache__/` 等本地回归与缓存文件；运行时依赖的 `proto/` 与 `archive/`（包含 `sidecar` 兼容实现）随包携带。GitHub 源码仓库仅保留 DSH 桥接回归测试 `tests/`。
 
 ---
 
@@ -239,6 +240,8 @@ DSH 桥接与 updater 回归共 21 项：路由代理、会话隔离、项目创
 | 文档 | 说明 |
 |---|---|
 | [docs/DSH_PLUGIN.md](docs/DSH_PLUGIN.md) | DSH 插件完整文档：版本历史、路由、配置、安装与更新细节 |
+| [VULN_STANDARD.md](VULN_STANDARD.md) | DSH 默认漏洞标准、三段证据、定级与可报告门槛、用户自定义标准方法 |
+| [docs/vuln-standard.schema.json](docs/vuln-standard.schema.json) | 自定义漏洞标准 JSON Schema |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更历史（含 DSH 各版本） |
 | [CONSTRAINTS.md](CONSTRAINTS.md) | 安全边界与约束红线 |
 | [使用说明.md](使用说明.md) | Armament 框架完整操作手册（底层命令与状态语义参考） |

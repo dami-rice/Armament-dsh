@@ -14,6 +14,7 @@
 import hashlib
 import json
 import fastjson
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -384,6 +385,32 @@ def _update_node_locked(target, node_id, state=None, owner=None, payload_merge=N
 
 
 DEFAULT_CLAIM_TTL = 900
+DSH_HEARTBEAT_STALE_SECONDS = 300
+
+
+def dsh_owner_live(payload, now=None):
+    """DSH Worker 存活判定：有效租约或最近心跳。
+
+    当前 DSH 默认正 TTL 租约并由插件周期 heartbeat 续租；旧数据可能仍是
+    ttl=0（lease_ts=0），则退回最近心跳判定。插件重启/崩溃后心跳会陈旧，
+    此时允许 reclaim/repair 回收，避免 dsh: owner 永久卡在 running。
+    """
+    p = payload or {}
+    now = time.time() if now is None else float(now)
+    try:
+        lease_ts = float(p.get("lease_ts") or 0)
+    except Exception:
+        lease_ts = 0.0
+    if lease_ts and lease_ts > now:
+        return True
+    raw = str(p.get("heartbeat_at") or "").strip()
+    if not raw:
+        return False
+    try:
+        ts = time.mktime(time.strptime(raw[:19], "%Y-%m-%dT%H:%M:%S"))
+    except Exception:
+        return False
+    return (now - ts) <= DSH_HEARTBEAT_STALE_SECONDS
 
 
 def claim_intent(target, node_id, owner, ttl=None):
@@ -419,11 +446,24 @@ def claim_intent(target, node_id, owner, ttl=None):
             raise ValueError("INTENT_ON_HOLD: intent 被范围裁决阻塞（%s）"
                              % str(payload.get("blocked_by_scope"))[:160])
         if st == "running":
+            now = time.time()
             lease_ts = float(payload.get("lease_ts") or 0)
-            if not lease_ts or lease_ts > time.time():
+            owner_raw = str(node.get("owner") or "")
+            if lease_ts and lease_ts > now:
+                active = True
+            elif lease_ts and lease_ts <= now:
+                # 正 TTL 租约已过期：允许接管，attempts 继续累加
+                active = False
+            elif owner_raw.startswith("dsh:"):
+                # 兼容旧 DSH ttl=0 数据：lease_ts=0 时按心跳新鲜度判定，
+                # 避免旧意图永久锁死，也不误杀仍有心跳的 Worker。
+                active = dsh_owner_live(payload, now)
+            else:
+                # 非 DSH 旧脚本的 ttl=0 仍表示显式不设租约。
+                active = True
+            if active:
                 raise ValueError("intent 已被 %s 领取（租约至 %s）" % (
                     node.get("owner") or "-", payload.get("lease_until") or "-"))
-            # 租约过期：允许接管，attempts 继续累加
         elif st == "paused":
             raise ValueError("intent 状态 paused 不可 claim（先 intent resume 恢复）")
         elif st != "open":
@@ -434,10 +474,17 @@ def claim_intent(target, node_id, owner, ttl=None):
         if ttl > 0:
             lease_ts = time.time() + ttl
             until = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(lease_ts))
+        # WP-1：每一次 claim 生成新的 attempt 与 fencing token；旧租约/旧 attempt 的请求
+        # 到达 mproxy 时会被 guard 以 409 STALE_LEASE 拒绝，避免“租约丢失重领后旧脚本还在发包”。
+        attempt_id = "att-%s-%d-%s" % (str(node_id)[-8:], attempts, secrets.token_hex(4))
+        fencing_token = "fence-" + secrets.token_hex(12)
+        issued_at = _now()
         return _update_node_locked(
             target, node_id, state="running", owner=owner, origin=owner,
             payload_merge={"attempts": attempts, "lease_until": until,
-                           "lease_ts": lease_ts, "heartbeat_at": _now()})
+                           "lease_ts": lease_ts, "heartbeat_at": issued_at,
+                           "attempt_id": attempt_id, "fencing_token": fencing_token,
+                           "fencing_epoch": attempts, "fencing_issued_at": issued_at})
 
 
 def heartbeat_intent(target, node_id, owner, ttl=None):
@@ -480,7 +527,8 @@ def release_intent(target, node_id, owner, force=False):
             raise ValueError("release 失败：owner 不匹配（修僵尸请用 force）")
         return _update_node_locked(
             target, node_id, state="open", owner="",
-            payload_merge={"lease_until": "", "lease_ts": 0, "heartbeat_at": ""})
+            payload_merge={"lease_until": "", "lease_ts": 0, "heartbeat_at": "",
+                           "attempt_id": "", "fencing_token": "", "fencing_epoch": 0})
 
 
 def reclaim_intent(target, node_id, max_attempts=3, force=False):
@@ -511,6 +559,7 @@ def reclaim_intent(target, node_id, max_attempts=3, force=False):
             _update_node_locked(
                 target, nid, state="exhausted", owner="",
                 payload_merge={"lease_until": "", "lease_ts": 0,
+                               "attempt_id": "", "fencing_token": "", "fencing_epoch": 0,
                                "last_owner": old_owner,
                                "exhausted_reason": "lease_attempts" if not force else "leader_force_reap",
                                "reclaimed_at": _now()})
@@ -519,7 +568,8 @@ def reclaim_intent(target, node_id, max_attempts=3, force=False):
         _update_node_locked(
             target, nid, state="open", owner="",
             payload_merge={"lease_until": "", "lease_ts": 0,
-                           "heartbeat_at": "", "last_owner": old_owner,
+                           "heartbeat_at": "", "attempt_id": "", "fencing_token": "",
+                           "fencing_epoch": 0, "last_owner": old_owner,
                            "reclaimed_at": _now()})
         return {"id": nid, "owner": old_owner, "attempts": attempts,
                 "state": "open", "exhausted": False, "forced": bool(force)}
@@ -549,9 +599,10 @@ def reclaim_orphans(target, max_attempts=3, skip_owners=None):
             nid = str(n.get("id") or "")
             attempts = int(payload.get("attempts") or 0)
             old_owner = str(n.get("owner") or "")
-            # DSH Worker（dsh:...）默认不设租约，由 dsh-armament 插件生命周期管理；
-            # repair --orphans 不得把它们当无租约僵尸回收。
-            if old_owner.strip().lower().startswith("dsh:"):
+            # DSH Worker（dsh:...）默认 ttl=0，由 dsh-armament 插件周期心跳维持存活；
+# 只有心跳也过期（插件重启/崩溃）时才允许 repair --orphans 回收。
+            if (old_owner.strip().lower().startswith("dsh:")
+                    and dsh_owner_live(payload, now)):
                 out["skipped_live"].append({"id": nid, "owner": old_owner,
                                             "attempts": attempts})
                 continue
@@ -563,6 +614,7 @@ def reclaim_orphans(target, max_attempts=3, skip_owners=None):
                 _update_node_locked(
                     target, nid, state="exhausted", owner="",
                     payload_merge={"lease_until": "", "lease_ts": 0,
+                                   "attempt_id": "", "fencing_token": "", "fencing_epoch": 0,
                                    "last_owner": old_owner,
                                    "exhausted_reason": "lease_attempts",
                                    "reclaimed_at": _now()})
@@ -572,7 +624,8 @@ def reclaim_orphans(target, max_attempts=3, skip_owners=None):
                 _update_node_locked(
                     target, nid, state="open", owner="",
                     payload_merge={"lease_until": "", "lease_ts": 0,
-                                   "heartbeat_at": "", "last_owner": old_owner,
+                                   "heartbeat_at": "", "attempt_id": "", "fencing_token": "",
+                                   "fencing_epoch": 0, "last_owner": old_owner,
                                    "reclaimed_at": _now()})
                 out["reclaimed"].append({"id": nid, "owner": old_owner,
                                          "attempts": attempts})

@@ -36,6 +36,73 @@ SCHEMA = "apf-dashboard/v1"
 _UNKNOWN_TS = 0.0
 
 
+def _row_is_reported(row):
+    """估算行（used_reported）：不扣配额，也不计入效率/探测次数。"""
+    try:
+        import ledger as _ledger
+        return bool(_ledger.is_reported_usage(row))
+    except Exception:
+        return (str(row.get("usage_kind") or "").strip().lower() == "reported"
+                or (str(row.get("source") or "").lower() == "dsh"
+                    and not str(row.get("usage_kind") or "").strip()))
+
+
+def _collect_capture_status(tpath: Path, active_path: Path | None = None) -> dict:
+    """判定当前预算来源是否为 mproxy 实际流量（WP-1 出站计量闭环）。"""
+    tpath = Path(tpath).resolve()
+    out = {
+        "active": False, "proxy_port": 0, "listen": "", "target": "",
+        "budget_source": "reported_only",
+        "budget_source_cn": "仅 DSH 估算（used_reported，不扣配额）",
+        "detail": "未检测到匹配当前目标的 mproxy 捕获代理；当前只有 DSH 估算，不构成实测闭环",
+        "recorder_status": "",
+    }
+    rec = _read_json(tpath / "inventory" / "proxy-logs" / "recorder.json", {}) or {}
+    if isinstance(rec, dict) and rec:
+        out["recorder_status"] = str(rec.get("status") or "")
+        try:
+            out["proxy_port"] = _as_int(rec.get("port"))
+        except Exception:
+            out["proxy_port"] = 0
+        out["listen"] = str(rec.get("listen") or "")
+        out["target"] = str(rec.get("target") or "")
+    ap = Path(active_path) if active_path else (Path.home() / ".apf" / "active-proxy.json")
+    active = _read_json(ap, {}) or {}
+    if not isinstance(active, dict) or not active:
+        return out
+    try:
+        active_target = str(Path(str(active.get("target") or "")).resolve()).lower()
+    except Exception:
+        active_target = str(active.get("target") or "").lower()
+    same_target = bool(active_target) and active_target == str(tpath).lower()
+    if not same_target:
+        out["detail"] = "active-proxy.json 指向其他目标（%s），当前目标没有 mproxy 实测" % (
+            str(active.get("target") or "-")[:120])
+        return out
+    host = str(active.get("host") or "127.0.0.1")
+    port = _as_int(active.get("port"))
+    out["proxy_port"] = port
+    out["listen"] = "%s:%s" % (host, port)
+    out["target"] = str(active.get("target") or "")
+    port_open = False
+    if port > 0:
+        import socket
+        try:
+            with socket.create_connection((host, port), timeout=0.05):
+                port_open = True
+        except Exception:
+            port_open = False
+    if port > 0 and port_open:
+        out["active"] = True
+        out["budget_source"] = "mproxy_actual"
+        out["budget_source_cn"] = "mproxy 实际流量（used_actual 唯一扣配额来源）"
+        out["detail"] = "mproxy %s 正在监听，预算按旁路实际流量扣减" % out["listen"]
+    elif port > 0:
+        out["detail"] = "active-proxy.json 指向本目标 %s，但端口未监听（mproxy 可能已崩溃）；当前预算退化为仅估算" % (
+            out["listen"])
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 基础工具
 # ---------------------------------------------------------------------------
@@ -530,8 +597,8 @@ def _collect_segments(f) -> dict:
 
 
 def _collect_findings(target: Path, warnings, degraded):
-    """只读合并 findings：state.db + graph find/finding，再走框架 enrich。"""
-    import reporting.edusrc as edusrc
+    """只读合并 findings：state.db + graph find/finding，再走 DSH 漏洞标准 enrich。"""
+    from reporting import standard as std_mod
 
     rows = []
     db_ok = False
@@ -573,7 +640,7 @@ def _collect_findings(target: Path, warnings, degraded):
                 if str(db_row.get("id") or "") != fid:
                     continue
                 for k in ("summary", "endpoint", "param", "category",
-                          "severity", "title", "evidence"):
+                          "severity", "title", "evidence", "gate_json", "note"):
                     if not db_row.get(k) and row.get(k):
                         db_row[k] = row[k]
                 break
@@ -616,9 +683,9 @@ def _collect_findings(target: Path, warnings, degraded):
             degraded["fallback"] = "findings.json"
             warnings.append("state.db 不可用，findings 已降级读 findings.json")
 
-    # 统一 enrich：与 state.export / reporting.collect 同一套实时口径，纯函数不写盘
+    # 统一 enrich：与 state.export / reporting.collect 同一套 DSH 漏洞标准，纯函数不写盘
     try:
-        rows = edusrc.enrich_findings(str(target), rows)
+        rows = std_mod.enrich_findings(str(target), rows)
     except Exception as exc:  # noqa: BLE001
         warnings.append("findings enrich 失败，仅展示原始字段：%s" % _short(exc, 160))
         degraded["enriched"] = False
@@ -1270,7 +1337,12 @@ def _collect_alerts(tpath, findings, finding_counts, roles_status, warnings):
 def _collect_efficiency(target: Path, findings, finding_counts, campaign_raw, intents, graph_nodes, warnings):
     ledger_rows = _read_jsonl(target / "probe-ledger.jsonl")
     traffic_rows = _read_jsonl(target / "traffic.jsonl")
-    probes = max(len(ledger_rows), len(traffic_rows))
+    actual_ledger_rows = [r for r in ledger_rows if not _row_is_reported(r)]
+    traffic_actual_rows = [r for r in traffic_rows if not _row_is_reported(r)]
+    reported_estimates = (sum(1 for r in ledger_rows if _row_is_reported(r))
+                          or sum(1 for r in traffic_rows if _row_is_reported(r)))
+    # 效率口径只算实际发包：reported 估算行不扣配额，也不冒充探针数。
+    probes = max(len(actual_ledger_rows), len(traffic_actual_rows))
     if not probes:
         try:
             conn = _open_ro(target)
@@ -1309,6 +1381,8 @@ def _collect_efficiency(target: Path, findings, finding_counts, campaign_raw, in
     avg_intent = (sum(durations) / len(durations)) if durations else 0.0
     return {
         "probes": probes,
+        "actual_ledger_rows": len(actual_ledger_rows),
+        "reported_estimates": reported_estimates,
         "probes_per_confirmed": round(probes / confirmed, 2) if confirmed else 0.0,
         "ruleout_ratio": round(ruled_out / verdict_total, 3) if verdict_total else 0.0,
         "budget_burn_per_hour": round(burn, 2),
@@ -1435,35 +1509,77 @@ def _build_snapshot_impl(target) -> dict:
     # 兼容旧字段但仍返回 total=0 / remaining=None，避免前端把旧 max_probes 当全局上限。
     budget_intents = []
     used_budget = 0
+    used_attack_total = 0
+    used_reported_total = 0
     used_evidence = 0
     used_source = "probe-ledger.jsonl"
+    ledger_mod = None
+    try:
+        import ledger as ledger_mod
+    except Exception as exc:  # noqa: BLE001
+        warnings.append("ledger 模块加载失败：%s" % _short(exc, 160))
     try:
         ledger_rows = _read_jsonl(tpath / "probe-ledger.jsonl")
     except Exception:
         ledger_rows = []
-    try:
-        import ledger as ledger_mod
-        budget_intents = ledger_mod.intent_budgets(str(tpath)) or []
-    except Exception as exc:  # noqa: BLE001
-        warnings.append("ledger.intent_budgets 失败：%s" % _short(exc, 160))
-        budget_intents = []
+    if ledger_mod is not None:
+        try:
+            budget_intents = ledger_mod.intent_budgets(str(tpath)) or []
+        except Exception as exc:  # noqa: BLE001
+            warnings.append("ledger.intent_budgets 失败：%s" % _short(exc, 160))
+            budget_intents = []
     if ledger_rows:
-        used_budget = len(ledger_rows)
-        used_evidence = sum(1 for r in ledger_rows
-                            if str(r.get("class") or "") == "evidence_fetch")
+        for r in ledger_rows:
+            if ledger_mod is not None:
+                kind = ledger_mod.usage_kind(r)
+            else:
+                kind = ("reported" if str(r.get("source") or "").lower() == "dsh"
+                        else "actual")
+            if str(r.get("class") or "") == "evidence_fetch":
+                if kind != "reported":
+                    used_evidence += 1
+                continue
+            if kind == "reported":
+                used_reported_total += 1
+            else:
+                used_attack_total += 1
+        used_budget = used_attack_total + used_evidence
     elif budget_intents:
-        used_budget = sum(_as_int(x.get("used")) + _as_int(x.get("used_evidence"))
-                          for x in budget_intents)
+        used_attack_total = sum(_as_int(x.get("used_actual") or x.get("used"))
+                                for x in budget_intents)
+        used_reported_total = sum(_as_int(x.get("used_reported"))
+                                  for x in budget_intents)
         used_evidence = sum(_as_int(x.get("used_evidence")) for x in budget_intents)
+        used_budget = used_attack_total + used_evidence
         used_source = "ledger.intent_budgets"
     allocated = sum(_as_int(x.get("quota")) for x in budget_intents)
-    active_used = sum(_as_int(x.get("used")) for x in budget_intents)
+    active_used = sum(_as_int(x.get("used_actual") or x.get("used"))
+                      for x in budget_intents)
+    active_reported = sum(_as_int(x.get("used_reported")) for x in budget_intents)
+    reconcile_warnings = [
+        {"intent_id": str(x.get("intent_id") or ""),
+         "warning": str(x.get("reconcile_warning") or "")}
+        for x in budget_intents if str(x.get("reconcile_warning") or "")
+    ]
+    if reconcile_warnings:
+        warnings.append("预算对账异常：%s" % "；".join(
+            "%s %s" % (w["intent_id"], w["warning"])
+            for w in reconcile_warnings[:3]))
     legacy_max = _as_int((budget_total_res or {}).get("total_max")) or _as_int(
         (budget_limit_res or {}).get("max"))
+    global_soft_cap = {}
+    if ledger_mod is not None:
+        try:
+            global_soft_cap = ledger_mod.global_budget(str(tpath)) or {}
+        except Exception as exc:  # noqa: BLE001
+            warnings.append("ledger.global_budget 失败：%s" % _short(exc, 160))
+    capture_status = _collect_capture_status(tpath)
     budget = {
         "mode": "per_intent",
         "used": _as_int(used_budget),
-        "used_attack": max(0, _as_int(used_budget) - _as_int(used_evidence)),
+        "used_actual": _as_int(used_attack_total),
+        "used_attack": _as_int(used_attack_total),
+        "used_reported": _as_int(used_reported_total),
         "used_evidence": _as_int(used_evidence),
         "total": 0,
         "max": 0,
@@ -1472,8 +1588,12 @@ def _build_snapshot_impl(target) -> dict:
                 if allocated else 0.0),
         "allocated": allocated,
         "intent_used": active_used,
+        "intent_reported": active_reported,
         "intent_count": len(budget_intents),
         "intents": budget_intents,
+        "reconcile_warnings": reconcile_warnings,
+        "global_soft_cap": global_soft_cap,
+        "capture": capture_status,
         "source": used_source,
         "legacy_max": legacy_max,
         "legacy_total_max": _as_int((budget_total_res or {}).get("total_max")),
@@ -1489,17 +1609,23 @@ def _build_snapshot_impl(target) -> dict:
         b = b_by_id.get(str(it.get("id") or ""))
         if b:
             it["quota"] = _as_int(b.get("quota"))
-            it["used"] = _as_int(b.get("used"))
+            it["used"] = _as_int(b.get("used_actual") or b.get("used"))
+            it["used_actual"] = _as_int(b.get("used_actual") or b.get("used"))
+            it["used_reported"] = _as_int(b.get("used_reported"))
             it["used_evidence"] = _as_int(b.get("used_evidence"))
             it["reserved"] = _as_int(b.get("reserved"))
             it["remaining"] = b.get("remaining")
+            it["reconcile_warning"] = str(b.get("reconcile_warning") or "")
             it["paused_reason"] = str(b.get("paused_reason") or "")
         else:
             it["quota"] = _as_int(it.get("budget"))
             it["used"] = 0
+            it["used_actual"] = 0
+            it["used_reported"] = 0
             it["used_evidence"] = 0
             it["reserved"] = 0
             it["remaining"] = it["quota"] if it["quota"] > 0 else None
+            it["reconcile_warning"] = ""
             it["paused_reason"] = ""
 
     camp_view = {
@@ -1531,6 +1657,12 @@ def _build_snapshot_impl(target) -> dict:
     efficiency = _collect_efficiency(
         tpath, findings, finding_counts, campaign_raw, intents, graph_nodes, warnings)
     alerts = _collect_alerts(tpath, findings, finding_counts, roles_status, warnings)
+    try:
+        from reporting import standard as std_mod
+        vuln_standard = std_mod.summary(str(tpath))
+    except Exception as exc:  # noqa: BLE001
+        warnings.append("vuln_standard 读取失败：%s" % _short(exc, 160))
+        vuln_standard = {}
 
     return {
         "schema": SCHEMA,
@@ -1543,12 +1675,15 @@ def _build_snapshot_impl(target) -> dict:
         "intent_counts": intent_counts,
         "findings": findings,
         "finding_counts": finding_counts,
+        "vuln_standard": vuln_standard,
         "coverage": coverage,
         "blockers": blockers,
         "alerts": alerts,
         "next_action": next_action,
         "timeline": timeline,
         "efficiency": efficiency,
+        "budget": budget,
+        "capture": capture_status,
         "degraded": degraded,
     }
 
@@ -1706,11 +1841,23 @@ def _project_card_stats(rp: Path) -> dict:
     except Exception:
         quota_by_id = {}
     used = 0
+    used_reported = 0
+    try:
+        import ledger as ledger_mod
+        def _reported(rec):
+            return ledger_mod.is_reported_usage(rec)
+    except Exception:
+        def _reported(rec):
+            return str(rec.get("usage_kind") or "").lower() == "reported" or (
+                not rec.get("usage_kind") and str(rec.get("source") or "").lower() == "dsh")
     try:
         for rec in _read_jsonl(rp / "probe-ledger.jsonl"):
             iid = str(rec.get("intent_id") or "")
             if iid in quota_by_id and str(rec.get("class") or "") != "evidence_fetch":
-                used += 1
+                if _reported(rec):
+                    used_reported += 1
+                else:
+                    used += 1
     except Exception:
         pass
     allocated = sum(quota_by_id.values())
@@ -1719,6 +1866,8 @@ def _project_card_stats(rp: Path) -> dict:
         "finding_counts": {"confirmed": confirmed, "reportable": reportable},
         "intent_budget": {
             "used": used,
+            "used_actual": used,
+            "used_reported": used_reported,
             "allocated": allocated,
             "pct": (round(min(1.0, float(used) / allocated), 4) if allocated else 0.0),
             "intent_count": len(quota_by_id),
@@ -1762,7 +1911,8 @@ def _project_entry(rp: Path, current=None, include_stats: bool = True,
         except Exception:
             entry.setdefault("hosts", list(man.get("hosts") or []))
             entry.setdefault("finding_counts", {"confirmed": 0, "reportable": 0})
-            entry.setdefault("intent_budget", {"used": 0, "allocated": 0, "pct": 0.0,
+            entry.setdefault("intent_budget", {"used": 0, "used_actual": 0, "used_reported": 0,
+                                               "allocated": 0, "pct": 0.0,
                                                "intent_count": 0})
     if in_trash:
         entry["origin"] = origin

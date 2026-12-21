@@ -1,0 +1,19 @@
+{
+  "schema": "vuln-standard/v1",
+  "id": "team-web",
+  "name": "团队 Web 测试标准",
+  "version": "1.0",
+  "based_on": "dsh@1.0",
+  "description": "在 DSH 默认标准上覆盖：可报告最低等级改为中危，排除测试环境与演示数据，信息泄露降为低危、业务逻辑升为高危。",
+  "reportable": {
+    "min_severity": "medium",
+    "exclude_keywords": ["测试环境", "演示数据"]
+  },
+  "grading": {
+    "category_defaults": {
+      "info-disclosure": "low",
+      "business-logic": "high"
+    }
+  },
+  "required_segments": ["entry", "controllability", "sink"]
+}

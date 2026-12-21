@@ -74,10 +74,12 @@ def root_of(target):
 
 def _leaf_rows(tdir):
     used = 0
-    p = Path(tdir) / "probe-ledger.jsonl"
-    if p.exists():
-        with p.open("r", encoding="utf-8", errors="ignore") as f:
-            used = sum(1 for line in f if line.strip())
+    for row in ledger.read(tdir):
+        if ledger.is_reported_usage(row):
+            continue
+        if str(row.get("class") or "") == "evidence_fetch":
+            continue
+        used += 1
     contract = ledger.budget_contract(tdir)
     return used, contract
 

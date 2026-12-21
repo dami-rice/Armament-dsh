@@ -47,8 +47,8 @@ def collect(target):
     except Exception:
         pass
     try:
-        import reporting.edusrc as _edusrc
-        findings = _edusrc.enrich_findings(target, findings)
+        from reporting import standard as _standard
+        findings = _standard.enrich_findings(target, findings)
     except Exception:
         pass
     traffic = []

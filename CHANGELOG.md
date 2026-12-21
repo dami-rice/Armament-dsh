@@ -1,3 +1,17 @@
+## 未发布：发布完整性修复（2026-12-21）
+
+- **补齐运行时依赖**：随包恢复 `proto/` 与 `archive/`（含 `archive/legacy/sidecar`、`archive/legacy/eval`），修复 `permission.py`、`browser/runner.py`、`browser/bib_bridge.py`、`sidecar/__init__.py` 导入失败与 `body.py sidecar` 子命令不可用；`package.json files` 增加 `proto`、`archive`。
+- **门禁 fail-closed**：`body_api.py` can-close 无法导入 `proto.bridge` 时生成 `PROTO_BRIDGE_UNAVAILABLE` 硬阻塞并写入 `hard_reasons`，不再静默返回空 `gate_blockers`。
+- **测试入口清理**：`selftest.py` 对未随仓发布的 34 个 `tests_v*` 包明确 skip 并继续跑核心自测；`run_suite.py` 对缺失测试包返回清晰错误；移除 `fingerprint.py` 的 `__main__` 自测迁入 `tests/test_fingerprint.py`。
+- **文档同步**：`README.md` / `STATE.md` 更新 `proto/`、`archive/` 与测试目录的发布说明。
+
+## 未发布：DSH 默认漏洞标准与用户自定义标准（2026-12-21）
+
+- **默认漏洞标准**：新增 `reporting/standards/dsh.json`（`vuln-standard/v1`，Armament DSH 通用漏洞标准 v1.0）与 `reporting/standard.py`；默认判定链路切到 DSH 标准，EDUSRC 保留为显式可选 profile。默认 `entry` / `controllability` / `sink` 三段齐全、证据文件真实存在、等级 ≥ low 才 `reportable`；confirmed 仍需独立复核。
+- **用户自定义标准**：目标级 `<target>/vuln-standard.json` 覆盖层，未写字段继承 DSH 默认；非法文件回退内置并报错；set/reset 写 `ops/standard-audit.jsonl` 并重算 finding。
+- **工具与 API**：Router 新增 `armament_standard`（show/validate/set/reset，支持 `standard` / `standard_file`）；`armament_record` / `armament_finding_record` 增加 `segments` 参数并持久化到 gate_json；新增 `/api/dsh/standard`、`dshStandard`、快照 `vuln_standard`；预设与 Worker 提示词补充标准与三段证据要求。
+- **文档**：新增 `VULN_STANDARD.md`、`docs/vuln-standard.schema.json`、`docs/examples/vuln-standard-custom.example.json`。
+
 ## DSH 插件 0.7.1：修复更新缓存跨版本残留（2026-12-21）
 
 - **修复反向版本显示**：修复本机升级后仍读取旧检查缓存，导致面板出现“当前 v0.7.0 → 最新 v0.6.2”的问题；低于当前安装版本的缓存不再作为“最新版本”展示，状态按当前版本已是最新处理。

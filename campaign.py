@@ -469,9 +469,23 @@ def _intent_facts(target):
                 claimable.append(entry)
         elif st == "running":
             lease_ts = float(payload.get("lease_ts") or 0)
+            owner = str(entry.get("owner") or "")
+            dsh_owned = owner.lower().startswith("dsh:")
             entry["lease_until"] = str(payload.get("lease_until") or "")
             entry["lease_left"] = int(lease_ts - now) if lease_ts else None
-            if lease_ts and lease_ts > now:
+            if dsh_owned:
+                # DSH Worker 默认 ttl=0，由 dsh-armament 插件生命周期管理（finish 或
+                # Worker 结束自动 release）。历史数据可能残留旧版 lease_until，
+                # 但绝不能把 dsh: owner 当孤儿反复 REPAIR_ORPHAN——graph.reclaim_orphans
+                # 本身也会跳过 dsh:，否则 tick 会卡在无意义的回收动作上。
+                entry["lease_managed_by"] = "dsh-plugin"
+                live = graph.dsh_owner_live(payload, now)
+                entry["lease_expired"] = not live
+                if live:
+                    running.append(entry)
+                else:
+                    orphan.append(entry)
+            elif lease_ts and lease_ts > now:
                 running.append(entry)
             else:
                 entry["lease_expired"] = True

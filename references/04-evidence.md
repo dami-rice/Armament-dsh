@@ -12,7 +12,7 @@
 | `traffic.jsonl` | 旧探针流量：method、url、status、耗时、指纹 | `probe.py`（历史兼容） |
 | `inventory/proxy-logs/flows.jsonl` | 旁路流量：每次 HTTP 交换一行（flow_id、脱敏头、正文 sha、参数、状态） | mproxy 自动采集 |
 | `inventory/proxy-logs/blobs/` | 旁路正文（脱敏后按 sha256 去重）、`bindings.jsonl` 发现-流量绑定 | capture.py |
-| `probe-ledger.jsonl` | 预算占坑：每条请求一行；按 `intent_id` 统计该意图配额（非取证探针消耗，静态取证 `evidence_fetch` 不消耗攻击配额） | `probe.py` 的 `ledger.reserve(intent_id=...)` |
+| `probe-ledger.jsonl` | 预算占坑：每条请求一行；按 `intent_id` 统计该意图配额（非取证探针消耗，静态取证 `evidence_fetch` 不消耗攻击配额）。2026-12-21 起行带 `usage_kind`：只有 `actual`（mproxy/真实发包）扣配额 `used_actual`；DSH 估算 `reported` 只记 `used_reported` 作对照与异常提示 | `probe.py` 的 `ledger.reserve(intent_id=...)` / mproxy 旁路自动记账 |
 | `state.db` | 结构化事实：intent、finding、goal、route | `body.py record` 等 |
 
 自己写 HTTP 客户端直接打目标，会让前两者对不上，**审计直接失去意义**。

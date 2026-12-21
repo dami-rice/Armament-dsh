@@ -9,6 +9,7 @@ primitives / checkpoint / agent / frontier / gap / gate / reporting / probe / lo
 用法：python3 selftest.py [-v]
 输出：`N passed, M skipped, 0 failed`
 """
+import importlib
 import json
 import os
 import subprocess
@@ -51,6 +52,14 @@ from core.policy import Policy  # noqa: E402
 
 PASSED, SKIPPED, FAILED = 0, 0, []
 VERBOSE = "-v" in sys.argv
+LEGACY_TEST_PACKS = (
+    "tests_v52", "tests_v70", "tests_v71", "tests_v72", "tests_v73", "tests_v74",
+    "tests_v741", "tests_v742", "tests_v743", "tests_v744", "tests_v745", "tests_v750",
+    "tests_v770", "tests_v771", "tests_v772", "tests_v773", "tests_v780", "tests_v781",
+    "tests_v782", "tests_v783", "tests_v784", "tests_v785", "tests_v792", "tests_v793",
+    "tests_v795", "tests_v796", "tests_v801", "tests_v802", "tests_v803", "tests_v804",
+    "tests_v805", "tests_v811", "tests_v812", "tests_v813",
+)
 
 
 def check(name, cond, detail=""):
@@ -131,12 +140,14 @@ def _serve():
     return srv, t, srv.server_address[1]
 
 
-def _init(tmp, host, name="t", max_probes=20, min_gap=0.0, lab=True, state_home=""):
+def _init(tmp, host, name="t", max_probes=20, min_gap=0.0, lab=True, state_home="", allow_write=False):
     d = Path(tmp) / name
     argv = [str(ROOT / "target.py"), "init", "--target", str(d), "--host", host,
             "--max-probes", str(max_probes), "--min-gap", str(min_gap)]
     if lab:
         argv.append("--lab")
+    if allow_write:
+        argv.append("--allow-write")
     r = subprocess.run([sys.executable] + argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
                        cwd=str(ROOT))
     if r.returncode != 0:
@@ -202,13 +213,14 @@ def main():  # noqa: C901
             out = Action("a", "http", {"url": "http://example.com/", "method": "GET"})
             check("policy.out_of_scope", not Policy(t).check(out).allowed)
 
-            check("policy.write_in_scope_allowed", Policy(t).check(
+            # v8.4.6：默认只读，POST 必须因 scope.allowed_methods 被拒；显式放行后才允许。
+            check("policy.write_default_denied", not Policy(t).check(
                 Action("a", "http", {"url": "http://%s/x" % host, "method": "POST"})).allowed)
             t_post = Target(root=d, manifest={"lab": True},
                             scope={"hosts": [host], "authorized": True,
                                    "allowed_methods": ["GET", "POST"],
                                    "max_probes": 10})
-            check("policy.write_with_flag", Policy(t_post, allow_write=True).check(
+            check("policy.write_with_scope_method_allowed", Policy(t_post, allow_write=True).check(
                 Action("a", "http", {"url": "http://%s/x" % host, "method": "POST"})).allowed)
             check("policy.read_autonomous", Policy(t).check(
                 Action("a", "http", {"url": "http://%s/x" % host, "method": "GET"})).allowed)
@@ -420,7 +432,7 @@ def main():  # noqa: C901
                 check("report.unknown_plugin", True)
 
             # ---------------- probe CLI / budget / write / verify
-            z = _init(tmp, host, "t-probe", max_probes=6, min_gap=0.0)
+            z = _init(tmp, host, "t-probe", max_probes=6, min_gap=0.0, allow_write=True)
             r = run(["probe.py", "--target", str(z), "send", "--url", "http://%s/login" % host])
             out = json.loads(r.stdout)
             check("probe.evidence_req_resp",
@@ -570,143 +582,30 @@ def main():  # noqa: C901
                     py_compile.compile(str(rp), doraise=True)
             check("compile", True)
 
-            # ---------------- v5.2 新增回归（P0–P5；只加不删旧测试）
-            import tests_v52
-            tests_v52.run_all({"check": check, "run": run, "init": _init,
-                               "profile": _profile, "tmp": tmp, "host": host,
-                               "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v70
-            tests_v70.run_all({"check": check, "run": run, "init": _init,
-                               "profile": _profile, "tmp": tmp, "host": host,
-                               "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v71
-            tests_v71.run_all({"check": check, "run": run, "init": _init,
-                               "profile": _profile, "tmp": tmp, "host": host,
-                               "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v72
-            tests_v72.run_all({"check": check, "run": run, "init": _init,
-                               "profile": _profile, "tmp": tmp, "host": host,
-                               "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v73
-            tests_v73.run_all({"check": check, "run": run, "init": _init,
-                               "profile": _profile, "tmp": tmp, "host": host,
-                               "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v74
-            tests_v74.run_all({"check": check, "run": run, "init": _init,
-                               "profile": _profile, "tmp": tmp, "host": host,
-                               "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v741
-            tests_v741.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v742
-            tests_v742.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v743
-            tests_v743.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v744
-            tests_v744.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v745
-            tests_v745.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v750
-            tests_v750.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v770
-            tests_v770.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v771
-            tests_v771.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v772
-            tests_v772.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v773
-            tests_v773.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v780
-            tests_v780.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v781
-            tests_v781.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v782
-            tests_v782.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v783
-            tests_v783.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v784
-            tests_v784.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v785
-            tests_v785.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v792
-            tests_v792.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v793
-            tests_v793.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v795
-            tests_v795.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v796
-            tests_v796.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v801
-            tests_v801.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v802
-            tests_v802.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v803
-            tests_v803.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v804
-            tests_v804.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v805
-            tests_v805.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v811
-            tests_v811.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v812
-            tests_v812.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
-            import tests_v813
-            tests_v813.run_all({"check": check, "run": run, "init": _init,
-                                "profile": _profile, "tmp": tmp, "host": host,
-                                "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2})
+            # ---------------- 历史/当前回归包（按仓库发布情况可选）
+            # 历史包在 tests_archive/，核心保留包在仓库根；若当前发布副本未携带，
+            # 明确 skip 而不是崩溃（例如 npm 安装包不含 tests_* 目录）。
+            env = {"check": check, "run": run, "init": _init,
+                   "profile": _profile, "tmp": tmp, "host": host,
+                   "host2": host2, "ROOT": ROOT, "srv": srv, "srv2": srv2}
+            missing_packs = []
+            for name in LEGACY_TEST_PACKS:
+                try:
+                    mod = importlib.import_module(name)
+                except ModuleNotFoundError as exc:
+                    if (exc.name or "") == name or (exc.name or "").startswith(name + "."):
+                        missing_packs.append(name)
+                        skip("legacy.%s" % name, "test pack not shipped")
+                        continue
+                    raise
+                if not hasattr(mod, "run_all"):
+                    FAILED.append("%s has no run_all(env)" % name)
+                    print("  FAIL %s has no run_all(env)" % name)
+                    continue
+                mod.run_all(env)
+            if missing_packs:
+                print("  skipped legacy test packs not shipped: %d (%s)"
+                      % (len(missing_packs), ", ".join(missing_packs)))
     finally:
         srv.shutdown()
         srv2.shutdown()

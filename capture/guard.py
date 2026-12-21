@@ -16,11 +16,137 @@ DIRECT，out-of-scope 流量不会进入代理；scope 内主机若未走代理�
 """
 import json
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
 SCHEMA = "capture-guard/v1"
 STATIC_CATEGORIES = ("resource", "js")
+FENCING_MODES = ("off", "audit", "dsh", "enforce")
+
+
+def fencing_mode():
+    """APF_CAPTURE_FENCING：默认 dsh（DSH owner 缺头/旧 token 直接 409）。
+
+    off   = 关闭 fencing 校验；
+    audit = 只记录事件不拦截；
+    dsh   = DSH owner 强制，其他 owner 缺头只告警放行（默认）；
+    enforce = 所有 owner 缺头都 409。
+    """
+    raw = str(os.environ.get("APF_CAPTURE_FENCING", "dsh")).strip().lower()
+    return raw if raw in FENCING_MODES else "dsh"
+
+
+def _fencing_alert(target_dir, intent_id, code, detail, event="fencing_header_missing",
+                   throttle=30.0):
+    """每 intent 节流写一条 fencing 告警事件，避免每个重试都刷 events。"""
+    try:
+        root = Path(target_dir)
+        p = root / "state" / "fencing-alerts.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        now = time.time()
+        cur = data.get(intent_id) or {}
+        last = float(cur.get("ts") or 0)
+        if now - last < float(throttle) and cur.get("code") == code:
+            return False
+        data[intent_id] = {"ts": now, "code": code,
+                           "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        tmp = p.with_name(p.name + ".tmp.%d" % os.getpid())
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(str(tmp), str(p))
+        try:
+            import events as _events
+            _events.append(target_dir, event,
+                           {"id": intent_id, "code": code, "detail": str(detail)[:300]},
+                           actor="capture-guard", ref=intent_id)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _check_fencing(target_dir, intent_id, intent_owner, attempt_id, fencing_token):
+    """校验 X-APF-Attempt / X-APF-Fencing 是否匹配当前活动租约。
+
+    返回 None（旧 intent 无 token，跳过）或 {"allowed": bool, "fencing": ...}。
+    """
+    mode = fencing_mode()
+    if mode == "off":
+        return {"allowed": True, "fencing": "off"}
+    try:
+        import graph as _graph
+        node = _graph.get(target_dir, intent_id) or {}
+    except Exception as exc:
+        if mode == "audit":
+            return {"allowed": True, "fencing": "audit_state_error"}
+        return _deny("FENCING_STATE", "读取 intent 租约状态失败：%s" % exc,
+                     "检查 target/graph.jsonl 与 graph 锁", status=409,
+                     intent_id=intent_id)
+    payload = node.get("payload") or {}
+    expected_token = str(payload.get("fencing_token") or "").strip()
+    expected_attempt = str(payload.get("attempt_id") or "").strip()
+    owner = str(node.get("owner") or intent_owner or "")
+    provided_attempt = str(attempt_id or "").strip()
+    provided_token = str(fencing_token or "").strip()
+    state = str(node.get("state") or "")
+    # 旧 intent（上线 fencing 前创建的 running 节点）：无 token 且请求也没带凭据 → 跳过校验。
+    # 若请求带了旧凭据但节点已不在 running（或 token 已清空），仍按 STALE_LEASE 处理。
+    if not expected_token and not (provided_attempt or provided_token):
+        return {"allowed": True, "fencing": "legacy_no_token"}
+    if not expected_token and state == "running":
+        return {"allowed": True, "fencing": "legacy_no_token"}
+    violation = None
+    lease_ts = float(payload.get("lease_ts") or 0)
+    now = time.time()
+    if provided_attempt or provided_token:
+        if state != "running":
+            violation = ("STALE_LEASE", "意图 %s 当前状态为 %s，不是 running；旧租约发包被拒绝"
+                         % (intent_id, state or "unknown"))
+        elif expected_attempt and provided_attempt != expected_attempt:
+            violation = ("STALE_LEASE", "attempt_id 不匹配：当前 %s，请求携带 %s；请重新 claim"
+                         % (expected_attempt, provided_attempt or "(空)"))
+        elif not expected_token or provided_token != expected_token:
+            violation = ("STALE_LEASE", "fencing_token 与当前租约不匹配（旧 token）；请重新 claim")
+        elif lease_ts and lease_ts <= now:
+            violation = ("LEASE_EXPIRED", "意图 %s 租约已于 %s 过期；需重新 claim/续租"
+                         % (intent_id, payload.get("lease_until") or "-"))
+    elif owner.startswith("dsh:"):
+        if mode in ("dsh", "enforce"):
+            violation = ("FENCING_REQUIRED",
+                         "DSH Worker 请求缺少 X-APF-Attempt / X-APF-Fencing 请求头；"
+                         "发往目标前必须使用 armament_claim 返回的租约凭据")
+        else:
+            _fencing_alert(target_dir, intent_id, "FENCING_REQUIRED",
+                           "DSH Worker 请求缺少 X-APF-Attempt / X-APF-Fencing（audit 放行）")
+            return {"allowed": True, "fencing": "missing_alert"}
+    else:
+        # 非 DSH 旧脚本/人工请求缺头：默认只告警放行，enforce 模式才拦截。
+        if mode == "enforce":
+            violation = ("FENCING_REQUIRED",
+                         "请求缺少 X-APF-Attempt / X-APF-Fencing 请求头（enforce 模式）")
+        else:
+            _fencing_alert(target_dir, intent_id, "FENCING_REQUIRED",
+                           "非 DSH owner 请求缺少 fencing 头（放行并告警）")
+            return {"allowed": True, "fencing": "missing_alert"}
+    if not violation:
+        return {"allowed": True, "fencing": "ok"}
+    code, reason = violation
+    if mode == "audit":
+        _fencing_alert(target_dir, intent_id, code, reason,
+                       event="fencing_violation_audit")
+        return {"allowed": True, "fencing": "audit_%s" % code.lower()}
+    return _deny(code, reason,
+                 "重新调用 armament_claim 获取最新 attempt_id/fencing_token，并把 "
+                 "X-APF-Intent、X-APF-Attempt、X-APF-Fencing 三个请求头带到每条发往目标的请求；"
+                 "旧租约请求不要重试。",
+                 status=409, intent_id=intent_id, fencing_mode=mode)
 
 
 def enabled():
@@ -38,7 +164,7 @@ def _deny(code, reason, fix="", **extra):
 
 
 def evaluate(target_dir, method="GET", url="", intent_id="", intent_owner="",
-             category=""):
+             category="", attempt_id="", fencing_token=""):
     """对单个即将经代理发出的请求做硬闸判定。
 
     返回 {"schema","allowed",...,"code","reason","fix"}；allowed=False 时调用方
@@ -65,6 +191,17 @@ def evaluate(target_dir, method="GET", url="", intent_id="", intent_owner="",
         return _deny("GUARD_BOOT", "加载 core.policy 失败：%s" % exc,
                      "检查 framework 目录与 Python 路径")
     target = Target.from_path(target_dir)
+
+    # 0) WP-1 租约栅栏：非静态请求必须携带当前活动租约的 attempt/fencing 凭据，
+    #    旧租约/旧 token/过期租约直接 409，避免“租约丢失重领后旧脚本还在发包”。
+    fencing = "not_checked"
+    if not static and intent_id:
+        fres = _check_fencing(target_dir, intent_id, intent_owner,
+                              attempt_id, fencing_token)
+        if fres is not None:
+            if not fres.get("allowed"):
+                return fres
+            fencing = str(fres.get("fencing") or "ok")
 
     # 1) campaign 状态：STOP / PAUSED_TIME / STALE / PAUSED_CHANNEL 等一律拒绝。
     try:
@@ -160,7 +297,8 @@ def evaluate(target_dir, method="GET", url="", intent_id="", intent_owner="",
             "reason": "allowed", "method": method, "url": url,
             "host": host, "category": category, "static": static,
             "intent_id": intent_id, "intent_owner": intent_owner,
-            "rate_enforced": rate_enforced}
+            "rate_enforced": rate_enforced, "fencing": fencing,
+            "fencing_mode": fencing_mode()}
 
 
 def _budget_alert(target_dir, intent_id, level, quota, used, held, owner=""):

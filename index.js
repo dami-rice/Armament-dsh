@@ -27,6 +27,7 @@ export function apply(ctx, config = {}) {
     allowControl: config.allowControl !== false,
     auditFile: config.auditFile,
     bindingsFile: config.bindingsFile,
+    workersFile: config.workersFile,
     frameworkDir: config.frameworkDir,
     pythonPath: config.pythonPath,
     projectTimeoutMs: config.projectTimeoutMs,

@@ -39,6 +39,16 @@ sys.path.insert(0, str(ROOT))
 import state  # noqa: E402
 import scope_util  # noqa: E402
 
+
+def _row_is_reported(row):
+    try:
+        import ledger as _ledger
+        return bool(_ledger.is_reported_usage(row))
+    except Exception:
+        return (str(row.get("usage_kind") or "").strip().lower() == "reported"
+                or (str(row.get("source") or "").lower() == "dsh"
+                    and not str(row.get("usage_kind") or "").strip()))
+
 SEVERITIES = ("FAIL", "WARN", "INFO")
 CODES = (
     "GOAL_FROM_CANDIDATE",
@@ -243,18 +253,29 @@ def _duplicate_findings(records, evidence_path):
     return out
 
 
-def _candidate_segment_findings(decisions, evidence_path):
+def _candidate_segment_findings(decisions, evidence_path, target=None):
+    required = list(SEGMENTS)
+    labels = {}
+    if target:
+        try:
+            from reporting import standard as _standard
+            _std = _standard.resolve(target)["standard"]
+            required = list(_std.get("required_segments") or SEGMENTS)
+            labels = dict(_std.get("segment_labels") or {})
+        except Exception:
+            pass
     out = []
     for d in decisions:
         if d.get("suggested_status") != "confirmed_candidate":
             continue
         seg = d.get("segments") or {}
-        missing = [k for k in SEGMENTS if not str(seg.get(k) or "").strip()]
+        missing = [k for k in required if not str(seg.get(k) or "").strip()]
         if missing:
             out.append(_finding(
                 "CANDIDATE_WITHOUT_SEGMENTS", d.get("round"), evidence_path,
                 "confirmed_candidate 缺段：%s" % ", ".join(missing),
-                "补齐 sink/entry/controllability 三段后再给 candidate；缺段只能是 open_proof_gap",
+                "按当前漏洞标准补齐必填证据段后再给 candidate：%s；缺段只能是 open_proof_gap"
+                % " / ".join("%s=%s" % (k, labels.get(k, k)) for k in missing),
                 severity="WARN", decision_id=d.get("decision_id"), missing=missing))
     return out
 
@@ -644,7 +665,9 @@ def _budget_findings(target, base):
     baseline_path = base / "evidence" / "baseline" / "baseline.jsonl"
     if not ledger_path.exists() and not baseline_path.exists():
         return []
-    ledger_rows = _read_jsonl(ledger_path)
+    ledger_rows_all = _read_jsonl(ledger_path)
+    # reported 估算行不扣配额，也不参与 baseline+manual 账本漂移核对。
+    ledger_rows = [r for r in ledger_rows_all if not _row_is_reported(r)]
     # 没有 baseline 账的目标（直接用 probe 打面）不适用"账本=baseline+manual"口径；
     # 只有走过 baseline 流程的目标才检查漂移。
     if not baseline_path.exists():
@@ -662,12 +685,13 @@ def _budget_findings(target, base):
         return []
     return [_finding(
         "BUDGET_DRIFT", 0, str(ledger_path),
-        "probe-ledger 条数 %d != baseline rows %d + manual %d（差值 %d）" % (
+        "probe-ledger actual 条数 %d != baseline rows %d + manual %d（差值 %d；另忽略 reported 估算 %d 条）" % (
             len(ledger_rows), len(baseline_rows), len(manual_rows),
-            len(ledger_rows) - expected),
+            len(ledger_rows) - expected, len(ledger_rows_all) - len(ledger_rows)),
         "每次 GET/HEAD/OPTIONS 都用 ledger.append 记账；NEXT/plan 只从 ledger 算预算；"
-        "补写缺失记录或把手工探针写入 evidence/manual/manual-probes.jsonl",
+        "reported 估算只作对照、不参与漂移；补写缺失记录或把手工探针写入 evidence/manual/manual-probes.jsonl",
         severity="WARN", ledger_count=len(ledger_rows),
+        reported_ignored=len(ledger_rows_all) - len(ledger_rows),
         baseline_rows=len(baseline_rows), manual_rows=len(manual_rows),
         expected_count=expected, delta=len(ledger_rows) - expected)]
 
@@ -736,8 +760,10 @@ def report_facts(target):
     """
     base = Path(target)
     rows = _read_jsonl(base / "probe-ledger.jsonl")
+    actual_rows = [r for r in rows if not _row_is_reported(r)]
+    reported_rows = [r for r in rows if _row_is_reported(r)]
     evidence = set()
-    for r in rows:
+    for r in actual_rows:
         ev = str(r.get("evidence") or "")
         for x in ev.split(","):
             if x.strip():
@@ -767,11 +793,12 @@ def report_facts(target):
         c = {}
     return {
         "schema": "report-facts/v1",
-        "probes_used": len(rows),
+        "probes_used": len(actual_rows),
         "probes_limit": int(b.get("max") or 0),
         "budget_source": b.get("source") or "none",
         "budget_source_text": b.get("source_text") or "",
-        "ledger_rows": len(rows),
+        "ledger_rows": len(actual_rows),
+        "ledger_reported_rows": len(reported_rows),
         "unique_evidence": len(evidence),
         "findings": len(findings),
         "confirmed": len(confirmed),
@@ -821,7 +848,7 @@ def audit(target=None, runs=None, out=None, strict_evidence=False):
         findings += terminal_includes_candidate(
             code_path.read_text(encoding="utf-8", errors="ignore"), str(code_path))
     findings += _duplicate_findings(records, campaign_path)
-    findings += _candidate_segment_findings(decisions, decisions_path)
+    findings += _candidate_segment_findings(decisions, decisions_path, target)
     findings += _decision_drift_findings(decisions, records, statuses, decisions_path)
     findings += _scope_findings(target, runs, records, base / "scope.json")
     findings += _budget_findings(target, base)

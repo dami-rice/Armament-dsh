@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/dami-rice/Armament-dsh/docs/vuln-standard.schema.json",
+  "title": "Armament DSH 漏洞标准覆盖层（vuln-standard/v1）",
+  "description": "写入 <target>/vuln-standard.json 或通过 armament_standard 工具提交。未写字段继承内置 reporting/standards/dsh.json。",
+  "type": "object",
+  "required": ["schema"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "vuln-standard/v1" },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "version": { "type": "string", "minLength": 1, "maxLength": 40 },
+    "description": { "type": "string", "maxLength": 4000 },
+    "based_on": { "type": "string", "maxLength": 80 },
+    "guidance": { "type": "string", "maxLength": 4000 },
+    "required_segments": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "enum": ["entry", "controllability", "sink"] }
+    },
+    "segment_labels": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entry": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "controllability": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "sink": { "type": "string", "minLength": 1, "maxLength": 40 }
+      }
+    },
+    "levels": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "critical": { "$ref": "#/$defs/level" },
+        "high": { "$ref": "#/$defs/level" },
+        "medium": { "$ref": "#/$defs/level" },
+        "low": { "$ref": "#/$defs/level" },
+        "info": { "$ref": "#/$defs/level" }
+      }
+    },
+    "grading": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default_level": { "enum": ["critical", "high", "medium", "low", "info"] },
+        "auth_required_downgrade": { "type": "integer", "minimum": 0, "maximum": 4 },
+        "conditional_downgrade": { "type": "integer", "minimum": 0, "maximum": 4 },
+        "pii_bulk_upgrade": { "type": "integer", "minimum": 0, "maximum": 4 },
+        "category_defaults": {
+          "type": "object",
+          "propertyNames": { "minLength": 1, "maxLength": 80 },
+          "additionalProperties": { "enum": ["critical", "high", "medium", "low", "info"] }
+        }
+      }
+    },
+    "reportable": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min_severity": { "enum": ["critical", "high", "medium", "low", "info"] },
+        "require_evidence": { "type": "boolean" },
+        "require_segments": { "type": "boolean" },
+        "exclude_keywords": {
+          "type": "array",
+          "maxItems": 200,
+          "items": { "type": "string", "minLength": 1, "maxLength": 80 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "level": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rank": { "type": "integer" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 20 }
+      }
+    }
+  }
+}

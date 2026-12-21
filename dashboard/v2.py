@@ -532,8 +532,13 @@ def build_v2(target, snap=None):
             "test_class_cn": _cn_test(pl.get("test_class") or it.get("test_class")),
             "quota": dal._as_int(it.get("quota") if it.get("quota") is not None
                                  else pl.get("quota_probes")),
-            "used": dal._as_int(it.get("used")),
+            "used": dal._as_int(it.get("used_actual") if it.get("used_actual") is not None
+                                 else it.get("used")),
+            "used_actual": dal._as_int(it.get("used_actual") if it.get("used_actual") is not None
+                                        else it.get("used")),
+            "used_reported": dal._as_int(it.get("used_reported")),
             "used_evidence": dal._as_int(it.get("used_evidence")),
+            "reconcile_warning": str(it.get("reconcile_warning") or ""),
         })
         intent_rows.append(row)
 
@@ -615,8 +620,11 @@ def build_v2(target, snap=None):
                 continue
             tb = _build_taskbook(row_intent, (node_by_id.get(row_intent["id"]) or {}).get("payload") or {})
             quota = dal._as_int(row_intent.get("quota"))
-            used = dal._as_int(row_intent.get("used"))
+            used = dal._as_int(row_intent.get("used_actual") if row_intent.get("used_actual") is not None
+                               else row_intent.get("used"))
+            used_reported = dal._as_int(row_intent.get("used_reported"))
             used_evidence = dal._as_int(row_intent.get("used_evidence"))
+            reconcile_warning = str(row_intent.get("reconcile_warning") or "")
             if quota <= 0:
                 quota = 200
             probe_ts = last_probe_by_intent.get(str(row_intent.get("id") or ""), 0.0)
@@ -632,7 +640,9 @@ def build_v2(target, snap=None):
                 "falsify": tb["falsify"],
                 "directions": tb["directions"],
                 "taskbook": tb,
-                "budget": {"used": used, "quota": quota, "used_evidence": used_evidence},
+                "budget": {"used": used, "used_actual": used, "used_reported": used_reported,
+                           "quota": quota, "used_evidence": used_evidence,
+                           "reconcile_warning": reconcile_warning},
                 "last_activity_rel": _rel_time(probe_ts) if probe_ts else "",
                 "rendered_prompt": _render_worker_prompt(
                     slot, str(r.get("agent") or slot), dict(row_intent, **tb), tb),
@@ -988,15 +998,55 @@ def build_v2(target, snap=None):
             continue
         b = ci.get("budget") or {}
         quota = dal._as_int(b.get("quota"))
-        used = dal._as_int(b.get("used"))
+        used = dal._as_int(b.get("used_actual") if b.get("used_actual") is not None
+                           else b.get("used"))
         if quota > 0 and used >= quota * 0.9:
             blockers.append({
                 "id": "budget-%s" % ci["id"], "kind": "budget_threshold", "severity": "warning",
                 "title": "%s 预算已用 %d%%" % (w["slot"], int(used * 100 / quota)),
-                "detail": "已用 %d / %d 次，接近配额" % (used, quota),
+                "detail": "actual 已用 %d / %d 次，接近配额" % (used, quota),
                 "actions": [{"id": "extend", "label": "追加 100", "kind": "primary",
                              "intent_id": ci["id"], "worker": w["slot"]}],
             })
+        reconcile_warning = str(b.get("reconcile_warning") or "")
+        if reconcile_warning:
+            blockers.append({
+                "id": "budget-reconcile-%s" % ci["id"], "kind": "budget_reconcile",
+                "severity": "warning",
+                "title": "%s 预算对账异常" % w["slot"],
+                "detail": reconcile_warning,
+                "actions": [],
+            })
+    try:
+        budget_info = snap.get("budget") or {}
+        gcap = budget_info.get("global_soft_cap") or {}
+        if gcap.get("exceeded"):
+            blockers.append({
+                "id": "budget-global-cap", "kind": "budget_global_cap", "severity": "danger",
+                "title": "全局预算软顶已超限（实际 %s / 软顶 %s）" % (
+                    gcap.get("used_actual", 0), gcap.get("soft_cap", 0)),
+                "detail": str(gcap.get("hint") or "自动派单与新派发已暂停，需用户确认追加预算或显式 override")[:300],
+                "actions": [],
+            })
+        elif gcap.get("warn"):
+            blockers.append({
+                "id": "budget-global-warn", "kind": "budget_global_warn", "severity": "warning",
+                "title": "全局预算接近软顶（实际 %s / 软顶 %s）" % (
+                    gcap.get("used_actual", 0), gcap.get("soft_cap", 0)),
+                "detail": str(gcap.get("hint") or "检查是否有失控重试或未归因流量")[:300],
+                "actions": [],
+            })
+        capture = snap.get("capture") or {}
+        if capture and capture.get("budget_source") != "mproxy_actual":
+            blockers.append({
+                "id": "capture-reported-only", "kind": "capture_reported_only",
+                "severity": "warning",
+                "title": "仅 DSH 估算，不构成实测闭环",
+                "detail": str(capture.get("detail") or "未检测到匹配当前目标的 mproxy；估算不扣配额")[:300],
+                "actions": [],
+            })
+    except Exception:
+        pass
     try:
         eff = snap.get("efficiency") or {}
         if eff.get("low_yield") or eff.get("low_yield_streak", 0) >= 4:
@@ -1199,10 +1249,13 @@ def build_v2(target, snap=None):
         },
         "goals": goals_out,
         "findings": findings_out,
+        "vuln_standard": snap.get("vuln_standard") or {},
         "coverage": coverage,
         "timeline": timeline,
         "mission": mission,
         "intents": intent_rows,
+        "budget": snap.get("budget") or {},
+        "capture": snap.get("capture") or {},
         "debug": {
             "v1_schema": snap.get("schema") or "",
             "campaign": camp,

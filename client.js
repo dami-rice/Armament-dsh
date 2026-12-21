@@ -83,6 +83,22 @@ window.__ModuleLoader__.load({
 .ds-ha-panel-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; min-width: 0; }
 .ds-ha-panel-title { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: 0.1px; }
 .ds-ha-panel-meta { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.ds-ha-sev-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -2px 0 12px; }
+.ds-ha-sev-chip { --sev-color: var(--dsw-alias-label-tertiary); display: inline-flex; align-items: center; gap: 5px; height: 25px; box-sizing: border-box; padding: 0 9px; border-radius: 999px; border: 0.5px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11.5px; font-weight: 500; line-height: 1; white-space: nowrap; cursor: pointer; transition: background-color .12s ease, border-color .12s ease, color .12s ease; }
+.ds-ha-sev-chip:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.ds-ha-sev-chip:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }
+.ds-ha-sev-chip.sev-critical { --sev-color: var(--dsw-alias-state-error-primary); }
+.ds-ha-sev-chip.sev-high { --sev-color: #d96b2b; }
+.ds-ha-sev-chip.sev-medium { --sev-color: #c69318; }
+.ds-ha-sev-chip.sev-low { --sev-color: var(--dsw-alias-state-business-primary); }
+.ds-ha-sev-chip.sev-other { --sev-color: var(--dsw-alias-label-tertiary); }
+.ds-ha-sev-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--sev-color); }
+.ds-ha-sev-count { font-size: 10.5px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-tertiary); }
+.ds-ha-sev-chip:not(.sev-all).is-active { color: var(--sev-color); background: color-mix(in srgb, var(--sev-color) 12%, var(--dsw-alias-bg-layer-1)); border-color: color-mix(in srgb, var(--sev-color) 45%, transparent); font-weight: 600; }
+.ds-ha-sev-chip:not(.sev-all).is-active .ds-ha-sev-count { color: var(--sev-color); opacity: .8; }
+.ds-ha-sev-chip.sev-all.is-active { color: var(--dsw-alias-state-business-primary); background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, var(--dsw-alias-bg-layer-1)); border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 45%, transparent); font-weight: 600; }
+.ds-ha-sev-chip.sev-all.is-active .ds-ha-sev-count { color: var(--dsw-alias-state-business-primary); opacity: .8; }
+.ds-ha-sev-chip.is-zero:not(.is-active) { opacity: .55; }
 .ds-ha-dsh-workers { display: flex; flex-direction: column; gap: 8px; }
 .ds-ha-dsh-worker { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--dsw-alias-bg-layer-2); border-left: 2px solid var(--dsw-alias-state-business-primary); min-width: 0; }
 .ds-ha-dsh-spinner { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--dsw-alias-state-business-primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent); animation: ds-ha-pulse 1.4s ease-in-out infinite; }
@@ -122,6 +138,10 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
 .ds-ha-finding-row:first-child { padding-top: 0; }
 .ds-ha-finding-row:last-child { border-bottom: none; padding-bottom: 0; }
 .ds-ha-finding-row:hover .ds-ha-row-title { color: var(--dsw-alias-state-business-primary); }
+.ds-ha-finding-more { display: block; width: 100%; box-sizing: border-box; margin-top: 9px; padding: 9px 0 0; border: 0; border-top: 0.5px solid var(--dsw-alias-border-l1); background: transparent; color: var(--dsw-alias-state-business-primary); font: inherit; font-size: 11.5px; text-align: center; cursor: pointer; }
+.ds-ha-finding-more:hover { text-decoration: underline; }
+.ds-ha-finding-more:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 2px; border-radius: 6px; }
+.ds-ha-finding-empty { padding: 10px 0 2px; text-align: center; }
 .ds-ha-feed-meta { display: flex; align-items: center; gap: 6px; margin-bottom: 3px; }
 .ds-ha-feed-time { color: var(--dsw-alias-label-tertiary); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ds-ha-feed-kind { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
@@ -351,6 +371,32 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       return ''
     }
 
+    const FINDING_SEVERITY_FILTERS = [
+      { key: 'all', label: '全部' },
+      { key: 'critical', label: '严重' },
+      { key: 'high', label: '高危' },
+      { key: 'medium', label: '中危' },
+      { key: 'low', label: '低危' },
+      { key: 'other', label: '其他' },
+    ]
+    const FINDING_SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, other: 4 }
+    const FINDING_PREVIEW_LIMIT = 6
+
+    function findingSeverityKey(finding) {
+      const f = finding || {}
+      const raw = String(f.severity || f.severity_cn || '').trim().toLowerCase()
+      if (/critical|严重/.test(raw)) return 'critical'
+      if (/high|高危/.test(raw)) return 'high'
+      if (/medium|中危/.test(raw)) return 'medium'
+      if (/low|低危/.test(raw)) return 'low'
+      return 'other'
+    }
+
+    function findingSeverityLabel(key) {
+      const found = FINDING_SEVERITY_FILTERS.find(item => item.key === key)
+      return found ? found.label : '其他'
+    }
+
     function severityLabel(value) {
       const s = String(value || '').toLowerCase()
       if (/critical|high|严重|高危|danger/.test(s)) return '高危'
@@ -407,6 +453,8 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [fetchedAt, setFetchedAt] = useState('')
       const [selectedFindingId, setSelectedFindingId] = useState('')
       const [selectedEventKey, setSelectedEventKey] = useState('')
+      const [findingSeverity, setFindingSeverity] = useState('all')
+      const [findingExpanded, setFindingExpanded] = useState(false)
       const [autoDispatch, setAutoDispatch] = useState(null)
       const [updateInfo, setUpdateInfo] = useState(null)
       const [updateNotice, setUpdateNotice] = useState('')
@@ -418,6 +466,8 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       useEffect(() => {
         let stopped = false
         setBooted(false)
+        setFindingSeverity('all')
+        setFindingExpanded(false)
         const boot = async () => {
           try {
             const [healthData, list, sessionData] = await Promise.all([
@@ -680,13 +730,28 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         setError('')
         setSelectedFindingId('')
         setSelectedEventKey('')
+        setFindingSeverity('all')
+        setFindingExpanded(false)
       }, [sessionId])
 
             const dshWorkers = snap && Array.isArray(snap.dsh_workers) ? snap.dsh_workers : []
       const dshActive = dshWorkers.filter(w => w.status === 'running')
       const intentStatus = snap ? Object.entries(snap.intent_counts.by_status || {}) : []
       const findings = snap && Array.isArray(snap.findings) ? snap.findings.slice() : []
-      const sortedFindings = findings.sort((a, b) => Number(b.reportable) - Number(a.reportable)).slice(0, 6)
+      const severityCounts = { all: findings.length, critical: 0, high: 0, medium: 0, low: 0, other: 0 }
+      for (const f of findings) {
+        const key = findingSeverityKey(f)
+        severityCounts[key] = (severityCounts[key] || 0) + 1
+      }
+      const severityFilters = FINDING_SEVERITY_FILTERS.filter(item => item.key !== 'other' || severityCounts.other > 0)
+      const activeFindingSeverity = severityFilters.some(item => item.key === findingSeverity) ? findingSeverity : 'all'
+      const activeFindingSeverityLabel = findingSeverityLabel(activeFindingSeverity)
+      const filteredFindings = findings
+        .filter(f => activeFindingSeverity === 'all' || findingSeverityKey(f) === activeFindingSeverity)
+        .sort((a, b) => (FINDING_SEVERITY_RANK[findingSeverityKey(a)] - FINDING_SEVERITY_RANK[findingSeverityKey(b)]) || (Number(b.reportable) - Number(a.reportable)))
+      const visibleFindings = findingExpanded ? filteredFindings : filteredFindings.slice(0, FINDING_PREVIEW_LIMIT)
+      const hiddenFindingCount = Math.max(0, filteredFindings.length - visibleFindings.length)
+      const findingEmptyText = activeFindingSeverity === 'all' ? '暂无发现记录' : ('暂无' + activeFindingSeverityLabel + '级别漏洞')
       const selectedFinding = selectedFindingId && snap && Array.isArray(snap.findings)
         ? snap.findings.find(f => f.id === selectedFindingId) || null
         : null
@@ -847,10 +912,31 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
               h('section', { className: 'ds-ha-panel' },
                 h('div', { className: 'ds-ha-panel-head' },
                   h('h3', { className: 'ds-ha-panel-title' }, '确认发现'),
-                  h('span', { className: 'ds-ha-panel-meta' }, '已确认 ' + snap.finding_counts.confirmed + ' · 可报告 ' + snap.finding_counts.reportable + ' · 点击查看详情'),
+                  h('span', { className: 'ds-ha-panel-meta' }, '已确认 ' + snap.finding_counts.confirmed + ' · 可报告 ' + snap.finding_counts.reportable + ' · 点击查看详情' + (snap.vuln_standard && snap.vuln_standard.name ? ' · 标准：' + snap.vuln_standard.name + (snap.vuln_standard.is_custom ? '（自定义）' : '（默认）') : '')),
                 ),
-                sortedFindings.length
-                  ? h('div', { className: 'ds-ha-list' }, sortedFindings.map(f => h('button', {
+                h('div', { className: 'ds-ha-sev-filter', role: 'group', 'aria-label': '按危险等级筛选确认发现' },
+                  severityFilters.map(item => {
+                    const active = activeFindingSeverity === item.key
+                    const count = severityCounts[item.key] || 0
+                    return h('button', {
+                      type: 'button',
+                      key: item.key,
+                      className: 'ds-ha-sev-chip sev-' + item.key + (active ? ' is-active' : '') + (count === 0 ? ' is-zero' : ''),
+                      'aria-pressed': active ? 'true' : 'false',
+                      title: item.key === 'all' ? '显示全部漏洞' : ('只看' + item.label + '级别漏洞'),
+                      onClick: () => {
+                        setFindingSeverity(item.key)
+                        setFindingExpanded(false)
+                      },
+                    },
+                      item.key === 'all' ? null : h('span', { className: 'ds-ha-sev-dot', 'aria-hidden': 'true' }),
+                      h('span', { className: 'ds-ha-sev-name' }, item.label),
+                      h('span', { className: 'ds-ha-sev-count' }, String(count)),
+                    )
+                  }),
+                ),
+                visibleFindings.length
+                  ? h('div', { className: 'ds-ha-list' }, visibleFindings.map(f => h('button', {
                     type: 'button',
                     className: 'ds-ha-finding-row',
                     key: f.id,
@@ -866,7 +952,12 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                     ),
                     h('div', { className: 'ds-ha-row-sub dim' }, f.id + ' · ' + (f.state_cn || f.state || '未知') + (f.category ? ' · ' + f.category : '') + (f.cwe ? ' · ' + f.cwe : '')),
                   )))
-                  : h('div', { className: 'ds-ha-empty' }, '暂无发现记录'),
+                  : h('div', { className: 'ds-ha-empty ds-ha-finding-empty' }, findingEmptyText),
+                hiddenFindingCount > 0
+                  ? h('button', { type: 'button', className: 'ds-ha-finding-more', onClick: () => setFindingExpanded(true) }, '展开其余 ' + hiddenFindingCount + ' 条')
+                  : (findingExpanded && filteredFindings.length > FINDING_PREVIEW_LIMIT
+                    ? h('button', { type: 'button', className: 'ds-ha-finding-more', onClick: () => setFindingExpanded(false) }, '收起列表')
+                    : null),
               ),
 
               h('section', { className: 'ds-ha-panel' },

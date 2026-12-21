@@ -15,7 +15,7 @@
     "./icon": "./icon.svg"
   },
   "scripts": {
-    "test": "node --test tests/bridge.test.mjs"
+    "test": "node --test tests/bridge.test.mjs tests/outbound_policy.test.mjs"
   },
   "files": [
     "index.js",
@@ -23,6 +23,7 @@
     "updater.js",
     "dashboard_host.js",
     "autodispatch.js",
+    "outbound_policy.js",
     "tools.js",
     "client.js",
     "cordis.patch.yml",
@@ -45,6 +46,8 @@
     "dashboard",
     "knowledge",
     "oracles",
+    "proto",
+    "archive",
     "prompts",
     "recon",
     "references",

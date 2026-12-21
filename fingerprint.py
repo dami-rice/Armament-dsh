@@ -275,30 +275,3 @@ def backfill_traffic(target, write=True):
         tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
         tmp.replace(p)
     return {"total": total, "filled": filled, "verdicts": verdicts}
-
-
-if __name__ == "__main__":
-    login = ('HTTP 200\ncontent-type: text/html\n\n<html><head><title>用户登录</title></head>'
-             '<body><form><input type="text" name="u"><input type="password" name="p"></form></body></html>')
-    nf = 'HTTP 200\n\n<html><head><title>404 Not Found</title></head><body>x</body></html>'
-    real = 'HTTP 200\n\n<html><head><title>probe</title></head><body>ABC</body></html>'
-    st, body = split_evidence(login)
-    assert st == 200 and "password" in body
-    c1 = classify_evidence(login)
-    c2 = classify_evidence(nf)
-    c3 = classify_evidence(real)
-    assert c1["verdict"] == "login_wall" and c1["wall_by"] == "heuristic", c1
-    assert c2["verdict"] == "soft_404", c2
-    assert c3["verdict"] == "hit", c3
-    import tempfile
-    with tempfile.TemporaryDirectory() as td:
-        # 登记后同一 sha 必须走 baseline 命中；不同尺寸的同款登录页走启发式
-        register(td, "login_wall", c3, url="http://x/", note="手工确认")
-        bl = load_baselines(td)
-        c4 = classify_evidence(real, bl)
-        assert c4["verdict"] == "login_wall" and c4["wall_by"] == "baseline", c4
-        c5 = classify_evidence(login, bl)
-        assert c5["verdict"] == "login_wall" and c5["wall_by"] == "heuristic", c5
-        assert classify(0, b"", bl)["verdict"] == "unreachable"
-        assert classify(404, b"x", bl)["verdict"] == "not_found"
-    print(json.dumps({"selftest": "ok", "login": c1["sha"], "hit": c3["sha"]}, ensure_ascii=False))

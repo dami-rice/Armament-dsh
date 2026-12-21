@@ -1908,7 +1908,14 @@ def main():
                 args.target, "verify", role=args.body_role,
                 token=args.role_token, agent=args.agent)
             verifier_agent = str(vg.get("agent") or args.agent or "")
-            verifier_pid = int(os.environ.get("BODY_ROLE_PID") or 0)
+            _raw_role_pid = str(os.environ.get("BODY_ROLE_PID") or "").strip()
+            if _raw_role_pid.lower() == "self":
+                verifier_pid = os.getpid()
+            else:
+                try:
+                    verifier_pid = int(_raw_role_pid or 0)
+                except Exception:
+                    verifier_pid = 0
             if args.mode == "mutate":
                 import mutate
                 if not args.url:

@@ -165,7 +165,7 @@ test('ArmamentService reads, caches, redacts and executes one-time approved acti
   })
   try {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-test-'))
-    const svc = new ArmamentService({ dashboardUrl: url, cacheMs: 50, auditFile: join(dir, 'audit.jsonl'), logger: { warn() {} } })
+    const svc = new ArmamentService({ dashboardUrl: url, dataDir: dir, cacheMs: 50, auditFile: join(dir, 'audit.jsonl'), logger: { warn() {} } })
 
     const health = await svc.health()
     assert.equal(health.ok, true)
@@ -384,7 +384,8 @@ test('ArmamentService DSH worker write-back validates params and forwards to das
     calls.push({ method: req.method, path: parsed.pathname, body: body ? JSON.parse(body) : null })
     const json = (status, data) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(data)) }
     if (parsed.pathname === '/api/targets') return json(200, { ok: true, targets: [{ name: 'alpha-20261220', path: TARGET_PATH, current: true }], workspace: 'D:/fake-workspace', has_workspace: true })
-    if (parsed.pathname === '/api/dsh/claim') return json(200, { ok: true, intent_id: 'I22', owner: 'dsh:worker-1', state: 'running', summary: 'I22 SQLi 复核', lease_until: '2026-12-20T15:00:00' })
+    if (parsed.pathname === '/api/dsh/claim') return json(200, { ok: true, intent_id: 'I22', owner: 'dsh:worker-1', state: 'running', summary: 'I22 SQLi 复核', lease_until: '' })
+    if (parsed.pathname === '/api/dsh/usage') return json(200, { ok: true, recorded: 2, budget: { intent_id: 'I22', used: 2, quota: 400 } })
     if (parsed.pathname === '/api/dsh/record') {
       const reqBody = body ? JSON.parse(body) : {}
       if (reqBody.kind === 'finding') {
@@ -397,22 +398,38 @@ test('ArmamentService DSH worker write-back validates params and forwards to das
   })
   try {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-dsh-'))
-    const svc = new ArmamentService({ dashboardUrl: url, auditFile: join(dir, 'audit.jsonl'), logger: { warn() {} } })
+    const svc = new ArmamentService({ dashboardUrl: url, dataDir: dir, auditFile: join(dir, 'audit.jsonl'), logger: { warn() {} } })
     const wakeCalls = []
     svc.autoDispatch = { async notifyWorkerFinished(info) { wakeCalls.push(info); return { ok: true, delivered: 1, queued: 0 } } }
     svc.registerDshWorker({ childId: 'child-abc', name: 'agent-4', label: '短信找回测试', target: 'alpha-20261220', intentId: 'I22', sessionId: 'parent-session-1' })
-    const claimed = await svc.dshClaim({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', ttl: 900 })
+    const claimed = await svc.dshClaim({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', ttl: 900, sessionId: 'child-abc' })
     assert.equal(claimed.ok, true)
     assert.equal(claimed.owner, 'dsh:worker-1')
     assert.deepEqual(calls.find(c => c.path === '/api/dsh/claim').body, { target: TARGET_PATH, intent_id: 'I22', agent: 'dsh:worker-1', ttl: 900 })
 
-    // DSH Worker 默认不设自动过期租约：省略 ttl 时传 0，而不是旧的 1800 秒。
-    await svc.dshClaim({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1' })
-    assert.deepEqual(calls.filter(c => c.path === '/api/dsh/claim').at(-1).body, { target: TARGET_PATH, intent_id: 'I22', agent: 'dsh:worker-1', ttl: 0 })
+    // DSH 默认租约 600 秒并由插件心跳续租；省略 ttl 时传 600，不再传 0（永久锁死）。
+    await svc.dshClaim({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', sessionId: 'child-abc' })
+    assert.deepEqual(calls.filter(c => c.path === '/api/dsh/claim').at(-1).body, { target: TARGET_PATH, intent_id: 'I22', agent: 'dsh:worker-1', ttl: 600 })
+
+    // DSH Worker 原生工具（pwsh/web_fetch/浏览器）发出的请求自动计入预算账本。
+    const usage = await svc.noteDshUsage({ agent: 'dsh:worker-1', sessionId: 'child-abc', tool: 'dsh:pwsh', count: 2, method: 'POST', url: 'http://localhost:8080/api/login', status: 200, note: 'DSH pwsh 发包估算' })
+    assert.equal(usage.ok, true)
+    const usageCall = calls.filter(c => c.path === '/api/dsh/usage').at(-1)
+    assert.deepEqual(usageCall.body, {
+      target: TARGET_PATH, intent_id: 'I22', agent: 'dsh:worker-1', count: 2, method: 'POST',
+      url: 'http://localhost:8080/api/login', status: 200, via: 'dsh:pwsh', note: 'DSH pwsh 发包估算',
+    })
+    // 未 claim 的 Worker 不能把请求记到别人意图上。
+    const unclaimed = svc.registerDshWorker({ childId: 'child-xyz', name: 'agent-5', label: '未领取', target: 'alpha-20261220', intentId: 'I23', sessionId: 'parent-session-2' })
+    assert.ok(unclaimed.id)
+    const skipped = await svc.noteDshUsage({ agent: 'dsh:worker-2', sessionId: 'child-xyz', tool: 'dsh:pwsh', count: 1 })
+    assert.equal(skipped.skipped, 'no-claimed-intent')
 
     const recorded = await svc.dshRecord({ target: 'alpha-20261220', intentId: 'I22', agent: 'dsh:worker-1', kind: 'evidence', payload: { title: '时间盲注证据', summary: 'SLEEP 延迟验证', url: 'http://localhost:8081/api/products' } })
     assert.equal(recorded.evidence_ref, 'evidence/body/BR-1.json')
-    assert.equal(calls.find(c => c.path === '/api/dsh/record').body.payload.title, '时间盲注证据')
+    const recordCall = calls.find(c => c.path === '/api/dsh/record')
+    assert.equal(recordCall.body.payload.title, '时间盲注证据')
+    assert.equal(recordCall.body.agent_pid, process.pid)
 
     // kind=finding 进入待复核候选：服务端强制 open_proof_gap，Router 可省略 intent_id。
     const finding = await svc.dshRecord({
@@ -426,6 +443,7 @@ test('ArmamentService DSH worker write-back validates params and forwards to das
     assert.equal(finding.finding_id, 'F-9')
     const findingCall = calls.filter(c => c.path === '/api/dsh/record').at(-1)
     assert.equal(findingCall.body.intent_id, '')
+    assert.equal(findingCall.body.agent_pid, process.pid)
     assert.equal(findingCall.body.payload.status, 'open_proof_gap')
     assert.deepEqual(findingCall.body.payload.evidence, ['evidence/body/BR-1.json'])
     assert.equal('evidence_refs' in findingCall.body.payload, false)
@@ -1338,6 +1356,76 @@ test('client update flow uses confirmation modal with release summary and progre
   assert.equal(client.includes('一键更新'), false)
 })
 
+test('DSH native tools auto-account requests into intent budget without probe.py', async () => {
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const tools = await readFile(join(repoRoot, 'tools.js'), 'utf8')
+  const service = await readFile(join(repoRoot, 'service.js'), 'utf8')
+  const bodyApi = await readFile(join(repoRoot, 'body_api.py'), 'utf8')
+  const actions = await readFile(join(repoRoot, 'dashboard', 'actions.py'), 'utf8')
+  const server = await readFile(join(repoRoot, 'dashboard', 'server.py'), 'utf8')
+  const campaign = await readFile(join(repoRoot, 'campaign.py'), 'utf8')
+  const graph = await readFile(join(repoRoot, 'graph.py'), 'utf8')
+  const hostWatch = await readFile(join(repoRoot, 'host_watch.py'), 'utf8')
+  for (const needle of [
+    'inferDshHttpUsage', "ctx.on('tools/result'", 'noteDshUsage', 'armament_note_usage',
+    '配额唯一扣减来源是 mproxy 旁路记录的实际流量（used_actual）',
+    '只记入 used_reported（不扣配额，仅作对照和漏记提示）',
+    'DSH web_fetch 自动记账', 'DSH cua_run_code',
+    '默认获得 600 秒租约', 'armament_worker_cancel',
+  ]) assert.ok(tools.includes(needle), `tools.js 缺少 DSH 预算适配要素：${needle}`)
+  assert.equal(tools.includes('每次批量脚本后必须用 armament_note_usage 补记差额'), false)
+  assert.ok(service.includes('DSH_DEFAULT_LEASE_TTL'))
+  assert.ok(service.includes("'/api/dsh/usage'"))
+  assert.ok(service.includes('noteDshUsage'))
+  assert.ok(service.includes('used_reported'))
+  assert.ok(bodyApi.includes('def record_dsh_usage('))
+  assert.ok(bodyApi.includes('"class": "probe"'))
+  assert.ok(bodyApi.includes('USAGE_KIND_REPORTED'))
+  assert.ok(bodyApi.includes('"counts_budget": False'))
+  const mitmAddon = await readFile(join(repoRoot, 'capture', 'mitm_addon.py'), 'utf8')
+  assert.ok(mitmAddon.includes('"usage_kind": "actual"'))
+  assert.ok(bodyApi.includes('role_pid=None'))
+  assert.ok(bodyApi.includes('_finder_pid'))
+  assert.ok(actions.includes('def dsh_usage('))
+  assert.ok(actions.includes('DSH_DEFAULT_LEASE_TTL'))
+  assert.ok(server.includes('"/api/dsh/usage"'))
+  assert.equal(server.includes('body.get("ttl", 1800)'), false)
+  assert.equal(server.includes('body.get("ttl", 0)'), false)
+  assert.ok(server.includes('ttl=body.get("ttl")'))
+  assert.ok(server.includes('agent_pid=body.get("agent_pid")'))
+  assert.ok(campaign.includes('lease_managed_by'))
+  assert.ok(campaign.includes('dsh_owned'))
+  assert.ok(campaign.includes('graph.dsh_owner_live'))
+  assert.ok(graph.includes('def dsh_owner_live('))
+  assert.ok(graph.includes('DSH_HEARTBEAT_STALE_SECONDS'))
+  assert.ok(service.includes('_heartbeatDshWorkers'))
+  assert.ok(service.includes('ttl: DSH_DEFAULT_LEASE_TTL'))
+  assert.ok(service.includes('agent_pid: process.pid'))
+  assert.ok(service.includes("BODY_ROLE_PID: 'self'"))
+  assert.ok(hostWatch.includes('handle_orphans'))
+})
+
+test('client findings panel exposes four severity filters and filters the full list before preview cap', async () => {
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const client = await readFile(join(repoRoot, 'client.js'), 'utf8')
+  for (const needle of [
+    'FINDING_SEVERITY_FILTERS',
+    "label: '严重'", "label: '高危'", "label: '中危'", "label: '低危'",
+    'findingSeverityKey',
+    'ds-ha-sev-filter',
+    'ds-ha-sev-chip',
+    "'aria-pressed'",
+    'filter(f => activeFindingSeverity',
+    '.slice(0, FINDING_PREVIEW_LIMIT)',
+    '展开其余 ',
+    '收起列表',
+    '暂无\' + activeFindingSeverityLabel + \'级别漏洞',
+  ]) {
+    assert.ok(client.includes(needle), `client.js 缺少漏洞等级筛选要素：${needle}`)
+  }
+  assert.equal(client.includes('sortedFindings'), false)
+})
+
 test('single-package layout: root package bundles JS plugin + Python framework and excludes tests/caches', async () => {
   const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'))
@@ -1353,7 +1441,12 @@ test('single-package layout: root package bundles JS plugin + Python framework a
   assert.ok(existsSync(join(repoRoot, 'dashboard', 'server.py')))
   assert.ok(existsSync(join(repoRoot, 'tests', 'bridge.test.mjs')))
   assert.equal(existsSync(join(repoRoot, 'tests_v869')), false) // 纯净仓库不携带本地回归套件；测试套件留在开发环境
-  assert.equal(existsSync(join(repoRoot, 'archive')), false)
+  assert.equal(existsSync(join(repoRoot, 'tests_archive')), false)
+  assert.ok(existsSync(join(repoRoot, 'proto', 'bridge.py'))) // 运行时兼容依赖：门禁桥/权限矩阵/浏览器回填
+  assert.ok(existsSync(join(repoRoot, 'archive', 'legacy', 'sidecar', 'launcher.py'))) // sidecar 兼容 shim 目标
+  for (const runtimeDir of ['proto', 'archive']) {
+    assert.ok(pkg.files.includes(runtimeDir), `files 缺少运行时依赖 ${runtimeDir}`)
+  }
 })
 
 test('service defaults to bundled framework root, managed workspace/data dir and bundled body.py', async () => {
@@ -1367,6 +1460,7 @@ test('service defaults to bundled framework root, managed workspace/data dir and
   assert.equal(svc.workspaceDir, resolve(join(dir, 'data', 'workspace')))
   assert.equal(svc.auditFile, join(resolve(join(dir, 'data')), 'audit.jsonl'))
   assert.equal(svc.bindingsFile, join(resolve(join(dir, 'data')), 'session-bindings.json'))
+  assert.equal(svc.workersFile, join(resolve(join(dir, 'data')), 'dsh-workers.json'))
   assert.equal(svc.autoStartDashboard, false)
   const tooling = await svc._resolveTooling('')
   assert.equal(resolve(tooling.bodyPath), resolve(join(repoRoot, 'body.py')))
@@ -1408,4 +1502,163 @@ test('autoStartDashboard reuses healthy external dashboard and dispose does not 
   } finally {
     server.close()
   }
+})
+test('DSH vuln standard: default files, Router tool, record segments and snapshot wiring exist', async () => {
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+  const tools = await readFile(join(root, 'tools.js'), 'utf8')
+  const client = await readFile(join(root, 'client.js'), 'utf8')
+  const svc = await readFile(join(root, 'service.js'), 'utf8')
+  assert.match(tools, /name: 'armament_standard'/)
+  assert.match(tools, /action: \{ type: 'string', required: true, description: 'show（查看当前生效标准）/)
+  assert.match(tools, /segments: \{ type: 'string'/)
+  assert.match(tools, /mergeSegments\(/, 'finding record must merge segments into payload')
+  assert.match(svc, /async dshStandard\(/)
+  assert.match(svc, /vuln_standard: vulnStandard/)
+  assert.match(client, /snap\.vuln_standard/)
+  assert.ok(existsSync(join(root, 'reporting', 'standards', 'dsh.json')))
+  assert.ok(existsSync(join(root, 'reporting', 'standard.py')))
+  assert.ok(existsSync(join(root, 'docs', 'vuln-standard.schema.json')))
+  assert.ok(existsSync(join(root, 'VULN_STANDARD.md')))
+  const snap = normalizeSnapshot({ ...fakeSnapshot(), vuln_standard: {
+    id: 'dsh', name: 'Armament DSH 通用漏洞标准', version: '1.0', source: 'builtin',
+    required_segments: ['entry', 'controllability', 'sink'], reportable: { min_severity: 'low' },
+  } })
+  assert.equal(snap.vuln_standard.id, 'dsh')
+  assert.equal(snap.vuln_standard.is_custom, false)
+  assert.deepEqual(snap.vuln_standard.required_segments, ['entry', 'controllability', 'sink'])
+})
+
+test('ArmamentService cancels DSH workers through host handles, persists history and marks restart leftovers lost', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-cancel-'))
+  const svc = new ArmamentService({ dashboardUrl: 'http://127.0.0.1:9', dataDir: dir, logger: { warn() {} } })
+  const releases = []
+  svc._releaseDshRunIntent = async (run, why) => { releases.push({ intentId: run.intentId, why }) }
+
+  let disposed = 0
+  svc.registerDshWorker({
+    childId: 'child-1', name: 'w1', target: 'alpha-20261220', targetPath: '',
+    intentId: 'I21', sessionId: 'sess-1', handle: { dispose: async () => { disposed += 1 } },
+  })
+  assert.equal(svc.listDshWorkers('alpha-20261220', 'sess-1').length, 1)
+  assert.equal(svc.listDshWorkers('alpha-20261220', 'sess-1')[0].status, 'running')
+
+  const cancelled = await svc.cancelDshWorker({ intentId: 'I21', sessionId: 'sess-1', reason: '测试取消' })
+  assert.equal(cancelled.ok, true)
+  assert.equal(cancelled.confirmed, true)
+  assert.equal(cancelled.status, 'cancelled')
+  assert.equal(cancelled.mode, 'dispose')
+  assert.equal(disposed, 1)
+  assert.equal(releases.length, 1)
+  assert.equal(releases[0].intentId, 'I21')
+  assert.match(releases[0].why, /已取消/)
+
+  const again = await svc.cancelDshWorker({ childId: 'child-1', sessionId: 'sess-1' })
+  assert.equal(again.skipped, 'not_running')
+  await assert.rejects(() => svc.cancelDshWorker({ childId: 'missing' }), (e) => e.code === 'WORKER_NOT_FOUND')
+
+  let interrupted = 0
+  svc.registerDshWorker({
+    childId: 'child-2', name: 'w2', target: 'alpha-20261220', targetPath: '',
+    intentId: 'I22', sessionId: 'sess-1', handle: { interrupt: async () => { interrupted += 1 } },
+  })
+  const cancelled2 = await svc.cancelDshWorker({ childId: 'child-2', sessionId: 'sess-1' })
+  assert.equal(cancelled2.mode, 'interrupt')
+  assert.equal(interrupted, 1)
+
+  let disposed3 = 0
+  svc.registerDshWorker({
+    childId: 'child-3', name: 'w3', target: 'alpha-20261220', targetPath: '',
+    intentId: 'I23', sessionId: 'sess-1', handle: { dispose: async () => { disposed3 += 1 } },
+  })
+  await assert.rejects(
+    () => svc.cancelDshWorker({ childId: 'child-3', sessionId: 'sess-other' }),
+    (e) => e.code === 'WORKER_SESSION_MISMATCH',
+  )
+  assert.equal(disposed3, 0)
+
+  const releasesBefore = releases.length
+  svc.registerDshWorker({
+    childId: 'child-4', name: 'w4', target: 'alpha-20261220', targetPath: '',
+    intentId: 'I24', sessionId: 'sess-1',
+  })
+  const unconfirmed = await svc.cancelDshWorker({ childId: 'child-4', sessionId: 'sess-1' })
+  assert.equal(unconfirmed.ok, false)
+  assert.equal(unconfirmed.confirmed, false)
+  assert.equal(unconfirmed.status, 'running')
+  const w4 = svc.listDshWorkers('alpha-20261220', 'sess-1').find(w => w.id === 'child-4')
+  assert.equal(w4.cancel_requested, true)
+  assert.equal(releases.length, releasesBefore)
+
+  await svc._saveDshWorkers()
+  const svc2 = new ArmamentService({ dashboardUrl: 'http://127.0.0.1:9', dataDir: dir, logger: { warn() {} } })
+  const loaded = svc2.listDshWorkers('alpha-20261220', 'sess-1')
+  const lost = loaded.find(w => w.id === 'child-4')
+  assert.ok(lost)
+  assert.equal(lost.status, 'lost')
+  assert.equal(lost.stop_reason, 'plugin_restart')
+  assert.equal(loaded.some(w => w.status === 'running'), false)
+})
+
+test('AutoDispatchManager backs off repeated identical pending state and resets on state change', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-auto-backoff-'))
+  const file = join(dir, 'auto-dispatch.json')
+  const service = makeFakeAutoService()
+  const schedule = makeFakeAutoSchedule()
+  const manager = new AutoDispatchManager({ service, getSchedule: () => schedule, file, logger: { warn() {} } })
+  await manager.enable('sess-auto-backoff', { intervalSeconds: 60, maxWorkers: 2 })
+  await manager.tick()
+  assert.equal(schedule.submits.length, 1)
+  const first = JSON.parse(schedule.submits[0].candidate.text)
+  assert.match(first.state_hash, /^[0-9a-f]{16}$/)
+  assert.equal(first.same_state_count, 0)
+
+  const managerAt = async (msAgo) => {
+    const saved = JSON.parse(await readFile(file, 'utf8'))
+    saved.sessions['sess-auto-backoff'].last_wake_at = new Date(Date.now() - msAgo).toISOString()
+    await writeFile(file, JSON.stringify(saved), 'utf8')
+    return new AutoDispatchManager({ service, getSchedule: () => schedule, file, logger: { warn() {} } })
+  }
+
+  // 60s 基础节流已过，但同状态退避为 60*2^1=120s：90s 时不得重复唤醒。
+  let m = await managerAt(90_000)
+  await m.tick()
+  assert.equal(schedule.submits.length, 1)
+
+  // 超过 120s：允许一次同状态唤醒，计数 +1。
+  m = await managerAt(130_000)
+  await m.tick()
+  assert.equal(schedule.submits.length, 2)
+  const second = JSON.parse(schedule.submits[1].candidate.text)
+  assert.equal(second.state_hash, first.state_hash)
+  assert.equal(second.same_state_count, 1)
+
+  // 下一次同状态退避为 60*2^2=240s：200s 时不唤醒。
+  m = await managerAt(200_000)
+  await m.tick()
+  assert.equal(schedule.submits.length, 2)
+
+  // 队列状态变化后计数归零，基础节流过后立即唤醒。
+  service.state.intents.push({ id: 'I23', status: 'proposed', status_cn: '待领取', owner: '', summary: 'I23 新意图', priority: 5, test_class: 'idor' })
+  m = await managerAt(70_000)
+  await m.tick()
+  assert.equal(schedule.submits.length, 3)
+  const third = JSON.parse(schedule.submits[2].candidate.text)
+  assert.notEqual(third.state_hash, first.state_hash)
+  assert.equal(third.same_state_count, 0)
+})
+
+test('DSH worker tools fail closed on snapshot errors, pass host cancel handles, and drop legacy lease prompts', async () => {
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const tools = await readFile(join(repoRoot, 'tools.js'), 'utf8')
+  for (const needle of [
+    '未派发：无法读取目标', '为防止重复派发，已暂停启动 Worker',
+    'dispose: () => started.dispose()', 'subs.interrupt(started.childId',
+    "name: 'armament_worker_cancel'", '/abort|cancel|interrupt/i',
+    '默认获得 600 秒租约',
+    '配额唯一扣减来源是 mproxy 旁路记录的实际流量（used_actual）',
+  ]) assert.ok(tools.includes(needle), `tools.js 缺少健壮性要素：${needle}`)
+  assert.equal(tools.includes('默认不设自动过期租约'), false)
+  assert.equal(tools.includes('无需 heartbeat，长任务不会被回收'), false)
+  assert.equal(tools.includes('不需要改用 probe.py'), false)
+  assert.ok(tools.includes('只记入 used_reported（不扣配额，仅作对照和漏记提示）'))
 })

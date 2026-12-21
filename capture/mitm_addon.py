@@ -120,7 +120,7 @@ def _log_unattributed(method, url, category, flow_id):
         pass
 
 
-def _sync_ledger(row, intent_id, owner, mode):
+def _sync_ledger(row, intent_id, owner, mode, attempt_id=""):
     if not intent_id:
         return
     try:
@@ -133,6 +133,8 @@ def _sync_ledger(row, intent_id, owner, mode):
             "status": row.get("status"), "bytes": int(row.get("response_size") or 0),
             "via": "capture-proxy", "source": "capture", "intent_id": intent_id,
             "attribution": "intent", "role": role, "agent": owner or "",
+            "class": "probe", "usage_kind": "actual",
+            "attempt_id": str(attempt_id or ""),
             "note": "旁路流量自动记账(%s)" % (mode or "auto"),
             "body_sha": row.get("response_body_sha") or "",
         })
@@ -206,6 +208,7 @@ def _record(flow, status, req, resp):
     flow_id = store.new_flow_id(RUN_ID, _SEQ[0])
     category = _recorder.category(url, ctype)
     intent_id, intent_owner, intent_mode = _intent_for_request(req_headers, category)
+    attempt_id = (_header_ci(req_headers, "x-apf-attempt") or "").strip()[:160]
     meta = {
         "flow_id": flow_id, "uid": uid, "run_id": RUN_ID, "source": "mproxy",
         "url": url, "method": method, "status": code,
@@ -213,6 +216,7 @@ def _record(flow, status, req, resp):
         "first_seen": state.get("first_seen") or now, "last_seen": now,
         "seen_at": now, "category": category,
         "intent_id": intent_id, "intent_attribution": intent_mode,
+        "attempt_id": attempt_id,
         "params": names,
         "request_headers": req_headers, "response_headers": resp_headers,
         "error": str(getattr(flow, "error", "") or "") if resp is None else "",
@@ -221,7 +225,7 @@ def _record(flow, status, req, resp):
                                 content_type=ctype)
     if intent_mode == "unattributed":
         _log_unattributed(method, url, category, flow_id)
-    _sync_ledger(row, intent_id, intent_owner, intent_mode)
+    _sync_ledger(row, intent_id, intent_owner, intent_mode, attempt_id=attempt_id)
     _recorder.append_jsonl(URL_INDEX if 200 <= code < 400 else FAILED_INDEX, row)
     if params:
         param_extract.merge_file(PARAMS_DIR / ("%s.json" % uid), params)
@@ -245,17 +249,32 @@ class _FallbackResponse:
 
 def _set_block_response(flow, res):
     code = str(res.get("code") or "DENIED")
+    try:
+        status = int(res.get("status") or 403)
+    except Exception:
+        status = 403
     headers = {
         "Content-Type": "application/json; charset=utf-8",
         "X-APF-Guard": code,
+        "X-APF-Fencing-Mode": str(res.get("fencing_mode") or ""),
         "Connection": "close",
     }
     body = _guard.block_body(res)
     try:
         from mitmproxy import http as _http
-        flow.response = _http.Response.make(403, body, headers)
+        flow.response = _http.Response.make(status, body, headers)
     except Exception:
-        flow.response = _FallbackResponse(403, body, headers)
+        flow.response = _FallbackResponse(status, body, headers)
+
+
+def _strip_fencing_header(req):
+    """fencing_token 是租约凭据，校验通过后剥离，绝不能转发给目标或落进请求日志。"""
+    try:
+        for key in list(req.headers.keys()):
+            if str(key).lower() == "x-apf-fencing":
+                del req.headers[key]
+    except Exception:
+        pass
 
 
 def request(flow):
@@ -279,10 +298,14 @@ def request(flow):
     headers = dict(getattr(req, "headers", {}) or {})
     category = _recorder.category(url)
     intent_id, intent_owner, intent_mode = _intent_for_request(headers, category)
+    attempt_id = (_header_ci(headers, "x-apf-attempt") or "").strip()[:160]
+    fencing_token = (_header_ci(headers, "x-apf-fencing") or "").strip()[:200]
     res = _guard.evaluate(TARGET, method=method, url=url,
                           intent_id=intent_id, intent_owner=intent_owner,
-                          category=category)
+                          category=category, attempt_id=attempt_id,
+                          fencing_token=fencing_token)
     if res.get("allowed"):
+        _strip_fencing_header(req)
         return
     _BLOCKED_FLOWS.add(_flow_key(flow))
     try:
@@ -291,9 +314,11 @@ def request(flow):
             "run_id": RUN_ID, "method": method, "url": url,
             "host": res.get("host") or "", "category": category,
             "code": res.get("code") or "DENIED",
+            "status": int(res.get("status") or 403),
             "reason": res.get("reason") or "",
             "fix": res.get("fix") or "",
             "intent_id": intent_id, "intent_owner": intent_owner,
+            "attempt_id": attempt_id,
             "intent_mode": intent_mode, "action": "blocked",
         })
     except Exception:

@@ -506,19 +506,32 @@ def _dsh_clean_value(value, depth=0):
     return str(value)[:500]
 
 
+DSH_DEFAULT_LEASE_TTL = 600
+DSH_MIN_LEASE_TTL = 60
+DSH_MAX_LEASE_TTL = 7200
+
+
+def _dsh_lease_ttl(ttl):
+    """DSH 默认 600 秒正租约；ttl<=0 或缺省不再表示永久不回收。"""
+    try:
+        ttl_i = int(ttl) if ttl not in (None, "") else DSH_DEFAULT_LEASE_TTL
+    except Exception:
+        ttl_i = DSH_DEFAULT_LEASE_TTL
+    if ttl_i <= 0:
+        ttl_i = DSH_DEFAULT_LEASE_TTL
+    return max(DSH_MIN_LEASE_TTL, min(DSH_MAX_LEASE_TTL, ttl_i))
+
+
 def dsh_claim(target, intent_id, agent, ttl=0):
     target = str(target)
     iid = _dsh_intent_id(intent_id)
     agent = _dsh_agent(agent)
-    try:
-        ttl_i = int(ttl) if ttl not in (None, "") else 0
-    except Exception:
-        ttl_i = 0
-    # DSH Worker 默认不设自动过期租约（ttl=0）；由 Worker finish / 手动处置收尾，避免长任务被误回收。
-    ttl_i = 0 if ttl_i <= 0 else min(7200, ttl_i)
+    # 默认 600 秒租约，由 DSH 插件每 60 秒 heartbeat 续租；插件崩溃后最多约 10 分钟可被接管。
+    ttl_i = _dsh_lease_ttl(ttl)
     out = body_api.intent_claim(target, iid, agent, ttl=ttl_i)
     node = out.get("node") or {}
     payload = node.get("payload") or {}
+    ib = ledger.intent_budget(target, node.get("id") or iid)
     _audit(target, "dsh_claim", {"intent_id": iid, "agent": agent, "ttl": ttl_i})
     return {
         "schema": "dashboard-dsh-claim/v1", "ok": True, "action": "dsh_claim",
@@ -526,11 +539,17 @@ def dsh_claim(target, intent_id, agent, ttl=0):
         "owner": node.get("owner") or agent,
         "state": node.get("state") or "running",
         "summary": str(payload.get("summary") or "")[:600],
-        "quota": payload.get("quota", payload.get("budget", 0)),
-        "used": payload.get("used", 0),
-        "remaining": payload.get("remaining", None),
+        "quota": int(ib.get("quota") or 0),
+        "used": int(ib.get("used_actual") or 0),
+        "used_actual": int(ib.get("used_actual") or 0),
+        "used_reported": int(ib.get("used_reported") or 0),
+        "remaining": ib.get("remaining"),
+        "reconcile_warning": str(ib.get("reconcile_warning") or ""),
         "lease_until": node.get("lease_until") or payload.get("lease_until") or "",
         "ttl": ttl_i,
+        "attempt_id": str(payload.get("attempt_id") or ""),
+        "fencing_token": str(payload.get("fencing_token") or ""),
+        "fencing_epoch": int(payload.get("fencing_epoch") or 0),
     }
 
 
@@ -538,22 +557,51 @@ def dsh_heartbeat(target, intent_id, agent, ttl=0):
     target = str(target)
     iid = _dsh_intent_id(intent_id)
     agent = _dsh_agent(agent)
-    try:
-        ttl_i = int(ttl) if ttl not in (None, "") else 0
-    except Exception:
-        ttl_i = 0
-    ttl_i = 0 if ttl_i <= 0 else min(7200, ttl_i)
+    ttl_i = _dsh_lease_ttl(ttl)
     out = body_api.intent_heartbeat(target, iid, agent, ttl=ttl_i)
     _audit(target, "dsh_heartbeat", {"intent_id": iid, "agent": agent, "ttl": ttl_i})
+    node = out.get("node") or {}
+    payload = node.get("payload") or {}
     return {
         "schema": "dashboard-dsh-heartbeat/v1", "ok": bool(out.get("ok", True)),
         "action": "dsh_heartbeat", "intent_id": iid, "owner": agent,
-        "lease_until": (out.get("node") or {}).get("lease_until") or "",
+        "lease_until": node.get("lease_until") or payload.get("lease_until") or "",
+        "ttl": ttl_i,
+    }
+
+
+def dsh_usage(target, intent_id, agent, count=1, method="GET", url="",
+              status=None, via="dsh", note="", attempt_id=""):
+    """记录 DSH Worker 原生工具（pwsh/web_fetch/浏览器等）的请求估算。
+
+    2026-12-21 起：该动作只写 usage_kind=reported 的估算行（used_reported，
+    仅对照/异常提示），**不扣意图配额**；配额唯一扣减来源是 mproxy 旁路自动
+    写入的 actual 行。
+    """
+    target = str(target)
+    iid = _dsh_intent_id(intent_id)
+    agent = _dsh_agent(agent)
+    out = body_api.record_dsh_usage(
+        target, iid, agent, count=count, method=method, url=url,
+        status=status, via=via or "dsh", note=note, attempt_id=attempt_id)
+    _audit(target, "dsh_usage", {"intent_id": iid, "agent": agent,
+                                 "count": out.get("recorded") or 0,
+                                 "attempt_id": str(attempt_id or "")[:160],
+                                 "via": str(via or "dsh")[:60],
+                                 "method": str(method or "GET").upper(),
+                                 "url": str(url or "")[:300]})
+    return {
+        "schema": "dashboard-dsh-usage/v1", "ok": True, "action": "dsh_usage",
+        "intent_id": iid, "agent": agent,
+        "recorded": out.get("recorded") or 0,
+        "usage_kind": "reported", "counts_budget": False,
+        "attempt_id": out.get("attempt_id") or "",
+        "budget": out.get("budget") or {},
     }
 
 
 def dsh_record(target, intent_id, agent, kind="evidence", payload=None,
-               related_intent_id="", force_new_finding=False):
+               related_intent_id="", force_new_finding=False, agent_pid=None):
     target = str(target)
     # Router 直接回写发现/独立复核证据时可以不挂 intent；Worker 仍会带自己的 intent_id，
     # body_api.record 会在有 intent_id 时执行 owner 校验。
@@ -602,7 +650,8 @@ def dsh_record(target, intent_id, agent, kind="evidence", payload=None,
         raise ValueError("证据载荷过大（上限 12000 字符），请精简后再记录")
     out = body_api.record(target, k, clean, source="dsh-armament",
                           intent_id=iid, agent=agent,
-                          related_intent_id=rel_iid)
+                          related_intent_id=rel_iid,
+                          role_pid=agent_pid)
     _audit(target, "dsh_record", {"intent_id": iid, "related_intent_id": rel_iid,
                                   "agent": agent, "kind": k,
                                   "evidence_id": out.get("id"), "path": out.get("path"),
@@ -617,6 +666,70 @@ def dsh_record(target, intent_id, agent, kind="evidence", payload=None,
         "evidence_ref": out.get("path") or out.get("storage") or "",
         "graph_state": out.get("graph_state") or "",
         "downgraded": out.get("downgraded") or "",
+    }
+
+
+def dsh_standard(target, action="show", standard=None, by="user"):
+    """DSH 漏洞标准：查看/校验/设置/重置目标级自定义标准。"""
+    target = str(target)
+    from reporting import standard as standard_mod
+    act = str(action or "show").strip().lower()
+    if act not in ("show", "validate", "set", "reset"):
+        raise ValueError("action 只允许 show / validate / set / reset")
+    if act == "show":
+        return {
+            "schema": "dashboard-dsh-standard/v1", "ok": True,
+            "action": "show", "standard": standard_mod.summary(target),
+        }
+    if act == "validate":
+        if standard is None or standard == "":
+            raise ValueError("validate 需要提供 standard（JSON 对象或字符串）")
+        res = standard_mod.validate_input(standard)
+        return {
+            "schema": "dashboard-dsh-standard/v1", "ok": True,
+            "action": "validate", "valid": bool(res.get("valid")),
+            "errors": list(res.get("errors") or []),
+            "standard": res.get("standard") or None,
+        }
+    if act == "set":
+        if standard is None or standard == "":
+            raise ValueError("set 需要提供 standard（JSON 对象或字符串）")
+        try:
+            out = standard_mod.set_custom(target, standard, by=by)
+        except standard_mod.StandardError as exc:
+            raise ValueError(str(exc))
+        _audit(target, "dsh_standard_set", {
+            "id": (out.get("standard") or {}).get("id") or "",
+            "name": (out.get("standard") or {}).get("name") or "",
+            "version": (out.get("standard") or {}).get("version") or "",
+            "sha256": out.get("standard", {}).get("sha256") or "",
+            "by": str(by or "user"),
+        })
+        try:
+            events.append(target, "vuln_standard_updated",
+                          {"id": (out.get("standard") or {}).get("id") or "",
+                           "version": (out.get("standard") or {}).get("version") or "",
+                           "source": "custom"}, actor=str(by or "user"))
+        except Exception:
+            pass
+        return {
+            "schema": "dashboard-dsh-standard/v1", "ok": True,
+            "action": "set", "standard": out.get("standard") or {},
+        }
+    out = standard_mod.reset_custom(target, by=by)
+    _audit(target, "dsh_standard_reset", {"removed": bool(out.get("removed")),
+                                           "by": str(by or "user")})
+    try:
+        events.append(target, "vuln_standard_updated",
+                      {"id": (out.get("standard") or {}).get("id") or "",
+                       "version": (out.get("standard") or {}).get("version") or "",
+                       "source": "builtin"}, actor=str(by or "user"))
+    except Exception:
+        pass
+    return {
+        "schema": "dashboard-dsh-standard/v1", "ok": True,
+        "action": "reset", "removed": bool(out.get("removed")),
+        "standard": out.get("standard") or {},
     }
 
 

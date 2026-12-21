@@ -8,8 +8,10 @@
  */
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { access, appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { promisify } from 'node:util'
 
 import { DashboardHost, DashboardHostError, PACKAGE_ROOT, defaultArmamentDataDir, resolvePython } from './dashboard_host.js'
@@ -27,6 +29,27 @@ const MAX_TEXT = 2000
 const MAX_DETAIL = 12000
 const MAX_DSH_WORKER_RUNS = 32
 const DSH_WORKER_KEEP_MS = 120_000
+export const DSH_DEFAULT_LEASE_TTL = 600
+export const DSH_MIN_LEASE_TTL = 60
+export const DSH_MAX_LEASE_TTL = 7200
+const DSH_WORKER_STATUSES = new Set(['running', 'done', 'failed', 'cancelled', 'lost'])
+
+function normalizeDshLeaseTtl(raw) {
+  const n = Number(raw)
+  const base = Number.isFinite(n) && n > 0 ? n : DSH_DEFAULT_LEASE_TTL
+  return Math.max(DSH_MIN_LEASE_TTL, Math.min(DSH_MAX_LEASE_TTL, Math.floor(base)))
+}
+
+function normalizeScopeHosts(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(/[\s,，]+/)
+  const out = []
+  for (const item of list) {
+    const value = item && typeof item === 'object' ? (item.host ?? item.endpoint ?? item.url ?? '') : item
+    const cleaned = text(value, 200).trim()
+    if (cleaned && !out.includes(cleaned)) out.push(cleaned)
+  }
+  return out.slice(0, 32)
+}
 
 export class BridgeError extends Error {
   constructor(code, message, status = 502, details) {
@@ -246,7 +269,9 @@ export function pickTarget(raw) {
       reportable: num(obj(t.finding_counts).reportable),
     },
     intent_budget: {
-      used: num(budget.used),
+      used: num(budget.used_actual ?? budget.used),
+      used_actual: num(budget.used_actual ?? budget.used),
+      used_reported: num(budget.used_reported),
       allocated: num(budget.allocated),
       pct: num(budget.pct),
       intent_count: num(budget.intent_count),
@@ -358,7 +383,11 @@ export function normalizeSnapshot(snap, meta = {}) {
       owner: text(item.owner, 80),
       budget: num(item.budget ?? item.quota),
       quota: num(item.quota ?? item.budget),
-      used: num(item.used),
+      used: num(item.used_actual ?? item.used),
+      used_actual: num(item.used_actual ?? item.used),
+      used_reported: num(item.used_reported),
+      used_evidence: num(item.used_evidence),
+      reconcile_warning: text(item.reconcile_warning, 300),
       remaining: num(item.remaining),
       reserved: num(item.reserved),
       attempts: num(item.attempts),
@@ -522,6 +551,47 @@ export function normalizeSnapshot(snap, meta = {}) {
     forbidden: arr(missionRaw.forbidden).slice(0, 20).map(x => text(x, 300)),
     notes: text(missionRaw.notes ?? '', 800),
   }
+  const stdRaw = obj(s.vuln_standard)
+  const vulnStandard = Object.keys(stdRaw).length
+    ? {
+        id: text(stdRaw.id, 80),
+        name: text(stdRaw.name, 160),
+        version: text(stdRaw.version, 40),
+        description: text(stdRaw.description ?? '', 2000),
+        guidance: text(stdRaw.guidance ?? '', 4000),
+        source: text(stdRaw.source ?? 'builtin', 40),
+        path: text(stdRaw.path ?? '', 500),
+        error: text(stdRaw.error ?? '', 500),
+        is_custom: bool(stdRaw.is_custom),
+        required_segments: arr(stdRaw.required_segments).slice(0, 8).map(x => text(x, 40)),
+        segment_labels: obj(stdRaw.segment_labels),
+        levels: obj(stdRaw.levels),
+        reportable: obj(stdRaw.reportable),
+      }
+    : {}
+
+  const budgetRaw = obj(s.budget)
+  const globalRaw = obj(budgetRaw.global_soft_cap || s.budget_global)
+  const budgetGlobal = {
+    factor: num(globalRaw.factor, 1.5),
+    running_quota: num(globalRaw.running_quota),
+    used_actual: num(globalRaw.used_actual),
+    soft_cap: num(globalRaw.soft_cap),
+    ratio: num(globalRaw.ratio),
+    warn: bool(globalRaw.warn),
+    exceeded: bool(globalRaw.exceeded),
+    hint: text(globalRaw.hint ?? '', 500),
+  }
+  const captureRaw = obj(s.capture)
+  const capture = {
+    active: bool(captureRaw.active),
+    proxy_port: num(captureRaw.proxy_port),
+    listen: text(captureRaw.listen ?? '', 120),
+    target: text(captureRaw.target ?? '', 300),
+    budget_source: text(captureRaw.budget_source ?? '', 60),
+    budget_source_cn: text(captureRaw.budget_source_cn ?? '', 120),
+    detail: text(captureRaw.detail ?? '', 400),
+  }
 
   return {
     schema: NORMALIZED_SCHEMA,
@@ -542,7 +612,10 @@ export function normalizeSnapshot(snap, meta = {}) {
     blockers,
     timeline,
     dsh_workers: [],
+    budget_global: budgetGlobal,
+    capture,
     mission,
+    vuln_standard: vulnStandard,
     debug: {
       next_action: text(debugRaw.next_action ?? '', 500),
       verdict: text(debugRaw.verdict ?? '', 80),
@@ -645,6 +718,7 @@ export class ArmamentService {
     this.dataDir = resolve(dataDirRaw)
     this.auditFile = options.auditFile || join(this.dataDir, 'audit.jsonl')
     this.bindingsFile = options.bindingsFile || join(this.dataDir, 'session-bindings.json')
+    this.workersFile = options.workersFile || join(this.dataDir, 'dsh-workers.json')
     // 默认使用包内 framework（body.py 与本文件同级）；仍允许显式覆盖，兼容独立开发目录。
     this.frameworkDir = String(options.frameworkDir || process.env.ARMAMENT_FRAMEWORK_DIR || PACKAGE_ROOT).trim()
     this.pythonPath = String(options.pythonPath || process.env.ARMAMENT_PYTHON || '').trim()
@@ -675,6 +749,11 @@ export class ArmamentService {
     this._actionRefs = new Map()
     this._channels = {}
     this._dshWorkers = new Map()
+    this._dshWorkerHandles = new Map()
+    this._dshWorkersSave = Promise.resolve()
+    this._dshHeartbeatTimer = null
+    this._dshHeartbeatBusy = false
+    this._loadDshWorkers()
     this._sessionBindings = new Map()
     this._bindingsLoaded = false
     this._inflightTargets = undefined
@@ -752,7 +831,7 @@ export class ArmamentService {
   }
 
   /** Track one DSH Worker subagent spawned by armament_worker_run while it is alive. */
-  registerDshWorker({ childId, name, label, target, targetPath, intentId, agent, sessionId } = {}) {
+  registerDshWorker({ childId, name, label, target, targetPath, scopeHosts, intentId, agent, sessionId, handle } = {}) {
     const id = text(childId, 120).trim()
     if (!id) return null
     const now = Date.now()
@@ -763,6 +842,7 @@ export class ArmamentService {
       const oldest = [...this._dshWorkers.entries()].sort((a, b) => a[1].startedAt - b[1].startedAt)[0]
       if (!oldest) break
       this._dshWorkers.delete(oldest[0])
+      this._dshWorkerHandles.delete(oldest[0])
     }
     const run = {
       childId: id,
@@ -770,32 +850,175 @@ export class ArmamentService {
       label: text(label, 300),
       target: text(target, 160),
       targetPath: text(targetPath, 500),
+      scopeHosts: normalizeScopeHosts(scopeHosts),
       intentId: text(intentId, 120),
+      attemptId: '',
       agent: text(agent, 130),
       conversationId: text(sessionId, 200).trim(),
       status: 'running',
+      claimed: false,
+      cancelRequested: false,
       startedAt: now,
       settledAt: 0,
       stopReason: '',
     }
     this._dshWorkers.set(id, run)
+    if (handle && typeof handle === 'object') this._dshWorkerHandles.set(id, handle)
+    void this._saveDshWorkers()
     return this._publicDshWorker(run)
   }
 
   settleDshWorker(childId, { status = 'done', stopReason = '', release = true } = {}) {
-    const run = this._dshWorkers.get(text(childId, 120).trim())
+    const id = text(childId, 120).trim()
+    const run = this._dshWorkers.get(id)
     if (!run) return
     if (run.status !== 'running') return
-    run.status = status === 'failed' ? 'failed' : 'done'
-    run.stopReason = text(stopReason, 60)
+    const nextStatus = DSH_WORKER_STATUSES.has(status) && status !== 'running' ? status : 'done'
+    run.status = nextStatus
+    run.stopReason = text(stopReason, 80)
     run.settledAt = Date.now()
-    // A1：Worker 结束/异常死亡后若意图仍停在 running，自动放回 open，避免 ttl=0 + owner 锁死。
+    this._dshWorkerHandles.delete(id)
+    void this._saveDshWorkers()
+    // A1：Worker 结束/异常死亡后若意图仍停在 running，自动放回 open，避免 owner 锁死。
     if (release !== false && run.intentId) {
-      const why = run.status === 'failed'
-        ? `DSH Worker 异常结束（${run.stopReason || 'error'}），自动释放 running 意图`
-        : `DSH Worker 已结束但未 finish（${run.stopReason || 'done'}），自动释放 running 意图`
-      void this._releaseDshRunIntent(run, why)
+      const whyMap = {
+        failed: `DSH Worker 异常结束（${run.stopReason || 'error'}），自动释放 running 意图`,
+        cancelled: `DSH Worker 已取消（${run.stopReason || 'cancelled'}），自动释放 running 意图`,
+        lost: `DSH Worker 状态丢失（${run.stopReason || 'lost'}），自动释放 running 意图`,
+        done: `DSH Worker 已结束但未 finish（${run.stopReason || 'done'}），自动释放 running 意图`,
+      }
+      void this._releaseDshRunIntent(run, whyMap[run.status] || whyMap.done)
     }
+  }
+
+  /** Cancel a live DSH Worker through host dispose()/interrupt(); never claims success without confirmation. */
+  async cancelDshWorker({ childId, intentId, sessionId, reason = '' } = {}) {
+    const cid = text(childId, 120).trim()
+    const iid = text(intentId, 120).trim()
+    const sid = text(sessionId, 200).trim()
+    const matchIntent = (run) => iid && run.intentId && (
+      run.intentId === iid || run.intentId.startsWith(iid) || iid.startsWith(run.intentId)
+    )
+    let run = cid ? this._dshWorkers.get(cid) : null
+    if (!run && iid) {
+      const matches = [...this._dshWorkers.values()].filter(r => r.status === 'running' && matchIntent(r))
+      run = matches.find(r => !sid || !r.conversationId || r.conversationId === sid) || matches[0] || null
+    }
+    if (!run && (cid || iid)) {
+      run = [...this._dshWorkers.values()].find(r => (cid && r.childId === cid) || matchIntent(r)) || null
+    }
+    if (!run) throw new BridgeError('WORKER_NOT_FOUND', '未找到匹配的 DSH Worker 运行记录', 404)
+    if (run.status !== 'running') {
+      return {
+        ok: true, confirmed: false, skipped: 'not_running', status: run.status,
+        child_id: run.childId, name: run.name, intent_id: run.intentId,
+        message: `Worker ${run.name || run.childId} 当前状态为 ${run.status}，无需取消。`,
+      }
+    }
+    if (sid && run.conversationId && sid !== run.conversationId) {
+      throw new BridgeError('WORKER_SESSION_MISMATCH', '该 Worker 不属于当前会话，拒绝跨会话取消', 409)
+    }
+    const handle = this._dshWorkerHandles.get(run.childId) || null
+    run.cancelRequested = true
+    let confirmed = false
+    let mode = 'none'
+    let lastError = ''
+    const attempts = []
+    if (handle && typeof handle.dispose === 'function') attempts.push(['dispose', handle.dispose])
+    if (handle && typeof handle.interrupt === 'function') attempts.push(['interrupt', handle.interrupt])
+    for (const [name, fn] of attempts) {
+      try {
+        await Promise.resolve(fn.call(handle))
+        confirmed = true
+        mode = name
+        break
+      } catch (error) {
+        lastError = text(error?.message ?? error, 300)
+      }
+    }
+    if (confirmed) {
+      this.settleDshWorker(run.childId, {
+        status: 'cancelled',
+        stopReason: `cancelled:${text(reason || 'router', 80)}`,
+        release: true,
+      })
+    } else {
+      if (!lastError) lastError = '宿主未提供 dispose/interrupt 句柄，仅记录取消请求'
+      run.stopReason = text(`cancel_requested:${reason || ''}`, 120)
+      void this._saveDshWorkers()
+    }
+    await this._audit({
+      kind: 'dsh_worker_cancel',
+      ok: confirmed,
+      child_id: run.childId,
+      intent_id: run.intentId,
+      mode,
+      error: confirmed ? '' : lastError,
+    })
+    return {
+      ok: confirmed,
+      confirmed,
+      child_id: run.childId,
+      name: run.name,
+      intent_id: run.intentId,
+      status: run.status,
+      mode,
+      message: confirmed
+        ? `已取消 Worker ${run.name || run.childId}（${mode}），状态 ${run.status}。`
+        : `取消请求未获宿主确认：${lastError}`,
+    }
+  }
+
+  _loadDshWorkers() {
+    try {
+      if (!existsSync(this.workersFile)) return
+      const raw = JSON.parse(readFileSync(this.workersFile, 'utf8'))
+      const items = Array.isArray(raw?.workers) ? raw.workers : []
+      for (const item of items.slice(-MAX_DSH_WORKER_RUNS)) {
+        const childId = text(item?.childId, 120).trim()
+        if (!childId) continue
+        const statusRaw = text(item.status, 20).trim()
+        const stale = statusRaw === 'running' || !DSH_WORKER_STATUSES.has(statusRaw)
+        this._dshWorkers.set(childId, {
+          childId,
+          name: text(item.name || childId, 80),
+          label: text(item.label, 300),
+          target: text(item.target, 160),
+          targetPath: text(item.targetPath, 500),
+          scopeHosts: normalizeScopeHosts(item.scopeHosts),
+          intentId: text(item.intentId, 120),
+          attemptId: text(item.attemptId, 160),
+          agent: text(item.agent, 130),
+          conversationId: text(item.conversationId, 200).trim(),
+          status: stale ? 'lost' : statusRaw,
+          claimed: item.claimed === true,
+          cancelRequested: item.cancelRequested === true,
+          startedAt: num(item.startedAt, Date.now()),
+          settledAt: stale ? Date.now() : num(item.settledAt, 0),
+          stopReason: stale ? 'plugin_restart' : text(item.stopReason, 80),
+        })
+      }
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 读取 DSH Worker 记录失败：${text(error?.message ?? error, 300)}`)
+    }
+  }
+
+  _saveDshWorkers() {
+    // 串行化写盘，避免 register/settle/cancel 几乎同时触发时旧快照覆盖新快照。
+    const payload = JSON.stringify({
+      version: 1,
+      workers: [...this._dshWorkers.values()].slice(-MAX_DSH_WORKER_RUNS),
+    }, null, 2)
+    const next = this._dshWorkersSave.catch(() => {}).then(async () => {
+      try {
+        await mkdir(dirname(this.workersFile), { recursive: true })
+        await writeFile(this.workersFile, payload, 'utf8')
+      } catch (error) {
+        this.logger?.warn?.(`dsh-armament: 保存 DSH Worker 记录失败：${text(error?.message ?? error, 300)}`)
+      }
+    })
+    this._dshWorkersSave = next
+    return next
   }
 
   async _releaseDshRunIntent(run, reason = '') {
@@ -875,9 +1098,60 @@ export class ArmamentService {
     return null
   }
 
+  /**
+   * WP-1：给 tools/pre-execute 出站闸门提供当前 Worker 作用域与 mproxy 端口。
+   * 只读取 ~/.apf/active-proxy.json 这一份代理元数据，不读取任何目标文件内容。
+   */
+  _outboundProxyInfo(targetPath) {
+    try {
+      const activePath = join(homedir(), '.apf', 'active-proxy.json')
+      const active = JSON.parse(readFileSync(activePath, 'utf8'))
+      const activeTarget = resolve(String(active?.target || ''))
+      const sameTarget = Boolean(targetPath) && activeTarget.toLowerCase() === resolve(String(targetPath)).toLowerCase()
+      const port = Math.floor(Number(active?.port || 0))
+      return {
+        activeProxyPort: sameTarget && port > 0 && port < 65536 ? port : 0,
+        activeProxyTarget: text(active?.target || '', 500),
+        activeProxyForTarget: sameTarget,
+      }
+    } catch {
+      return { activeProxyPort: 0, activeProxyTarget: '', activeProxyForTarget: false }
+    }
+  }
+
+  /** Return endpoint/scope context for a live DSH Worker tool call; null when not managed. */
+  outboundContext({ sessionId, agent } = {}) {
+    const run = this._findDshWorkerRun({ sessionId, agent })
+    if (!run || run.status !== 'running') return null
+    let scopeHosts = normalizeScopeHosts(run.scopeHosts)
+    if (!scopeHosts.length) {
+      const cached = this._targetsCache?.value
+      const target = Array.isArray(cached?.targets)
+        ? cached.targets.find(t => t && (t.name === run.target || resolve(String(t.path || '')) === resolve(String(run.targetPath || ''))))
+        : null
+      if (target?.hosts) scopeHosts = normalizeScopeHosts(target.hosts)
+    }
+    const proxy = this._outboundProxyInfo(run.targetPath)
+    return {
+      target: run.target,
+      targetPath: run.targetPath,
+      intentId: run.intentId,
+      scopeHosts,
+      activeProxyPort: proxy.activeProxyPort,
+      activeProxyForTarget: proxy.activeProxyForTarget,
+    }
+  }
+
   _publicDshWorker(run) {
     const now = Date.now()
     const end = run.status === 'running' ? now : (run.settledAt || now)
+    const statusCn = {
+      running: '执行中',
+      done: '已完成',
+      failed: '异常结束',
+      cancelled: '已取消',
+      lost: '状态丢失（插件重启）',
+    }
     return {
       id: run.childId,
       name: run.name || run.childId,
@@ -885,7 +1159,8 @@ export class ArmamentService {
       target: run.target,
       intent_id: run.intentId,
       status: run.status,
-      status_cn: run.status === 'running' ? '执行中' : (run.status === 'failed' ? '异常结束' : '已完成'),
+      status_cn: statusCn[run.status] || run.status,
+      cancel_requested: Boolean(run.cancelRequested),
       elapsed_seconds: Math.max(0, Math.round((end - run.startedAt) / 1000)),
       started_at: new Date(run.startedAt).toISOString(),
       settled_at: run.settledAt ? new Date(run.settledAt).toISOString() : '',
@@ -898,7 +1173,10 @@ export class ArmamentService {
     const wantedSession = text(sessionId, 200).trim()
     const now = Date.now()
     for (const [key, run] of this._dshWorkers) {
-      if (run.status !== 'running' && now - run.settledAt > DSH_WORKER_KEEP_MS) this._dshWorkers.delete(key)
+      if (run.status !== 'running' && now - run.settledAt > DSH_WORKER_KEEP_MS) {
+        this._dshWorkers.delete(key)
+        this._dshWorkerHandles.delete(key)
+      }
     }
     return [...this._dshWorkers.values()]
       .filter(run => (!wanted || !run.target || run.target === wanted) && (!wantedSession || run.conversationId === wantedSession))
@@ -1054,6 +1332,10 @@ export class ArmamentService {
   }
 
   async dispose() {
+    if (this._dshHeartbeatTimer) {
+      clearInterval(this._dshHeartbeatTimer)
+      this._dshHeartbeatTimer = null
+    }
     try {
       await this.dashboardHost?.dispose?.()
     } catch (error) {
@@ -1398,7 +1680,11 @@ export class ArmamentService {
       priority: num(found.priority),
       owner: text(found.owner, 80),
       budget: num(found.budget ?? found.quota),
-      used: num(found.used),
+      used: num(found.used_actual ?? found.used),
+      used_actual: num(found.used_actual ?? found.used),
+      used_reported: num(found.used_reported),
+      used_evidence: num(found.used_evidence),
+      reconcile_warning: text(found.reconcile_warning, 300),
       remaining: num(found.remaining),
       goal_id: text(found.goal_id, 100),
       why: text(found.why, 3000),
@@ -1441,9 +1727,8 @@ export class ArmamentService {
   async dshClaim({ target, intentId, agent, ttl, sessionId } = {}) {
     const id = this.cleanDshIntent(intentId)
     const worker = this.cleanDshAgent(agent)
-    const leaseRaw = num(ttl, 0)
-    // DSH Worker 默认不设自动过期租约（ttl=0），由 Worker finish / 手动处置收尾。
-    const lease = leaseRaw > 0 ? Math.max(60, Math.min(7200, Math.floor(leaseRaw))) : 0
+    // DSH 默认 600 秒正租约，由插件每 60 秒 heartbeat 续租；崩溃后租约自然过期可被接管。
+    const lease = normalizeDshLeaseTtl(ttl)
     const resolved = await this.resolveTarget(target, { sessionId })
     const result = await this._dshWrite(resolved.path, '/api/dsh/claim', {
       target: resolved.path, intent_id: id, agent: worker, ttl: lease,
@@ -1451,9 +1736,13 @@ export class ArmamentService {
     const run = this._findDshWorkerRun({ sessionId, agent: worker })
     if (run) {
       run.agent = worker
+      run.claimed = true
       run.targetPath = resolved.path
       if (result?.intent_id || id) run.intentId = text(result?.intent_id ?? id, 120)
+      run.attemptId = text(result?.attempt_id ?? '', 160)
+      void this._saveDshWorkers()
     }
+    this._startDshHeartbeatTimer()
     return {
       ok: result.ok !== false,
       target: resolved.name,
@@ -1463,6 +1752,13 @@ export class ArmamentService {
       summary: text(result.summary ?? '', 800),
       lease_until: text(result.lease_until ?? '', 60),
       ttl: num(result.ttl, lease),
+      attempt_id: text(result.attempt_id ?? '', 160),
+      fencing_token: text(result.fencing_token ?? '', 200),
+      fencing_epoch: num(result.fencing_epoch, 0),
+      used_actual: num(result.used_actual ?? result.used, 0),
+      used_reported: num(result.used_reported, 0),
+      quota: num(result.quota, 0),
+      reconcile_warning: text(result.reconcile_warning ?? '', 500),
       message: text(result.message ?? '', 300),
     }
   }
@@ -1470,8 +1766,7 @@ export class ArmamentService {
   async dshHeartbeat({ target, intentId, agent, ttl, sessionId } = {}) {
     const id = this.cleanDshIntent(intentId)
     const worker = this.cleanDshAgent(agent)
-    const leaseRaw = num(ttl, 0)
-    const lease = leaseRaw > 0 ? Math.max(60, Math.min(7200, Math.floor(leaseRaw))) : 0
+    const lease = normalizeDshLeaseTtl(ttl)
     const resolved = await this.resolveTarget(target, { sessionId })
     const result = await this._dshWrite(resolved.path, '/api/dsh/heartbeat', {
       target: resolved.path, intent_id: id, agent: worker, ttl: lease,
@@ -1482,10 +1777,68 @@ export class ArmamentService {
       intent_id: text(result.intent_id ?? id, 120),
       owner: text(result.owner ?? worker, 130),
       lease_until: text(result.lease_until ?? '', 60),
+      ttl: num(result.ttl, lease),
     }
   }
 
   /** Record evidence/fact/finding candidate through Armament's official body_api (visible in dashboard). */
+  _startDshHeartbeatTimer() {
+    if (this._dshHeartbeatTimer) return
+    this._dshHeartbeatTimer = setInterval(() => { void this._heartbeatDshWorkers() }, 60_000)
+    if (typeof this._dshHeartbeatTimer.unref === 'function') this._dshHeartbeatTimer.unref()
+  }
+
+  async _heartbeatDshWorkers() {
+    if (!this.allowControl || this._dshHeartbeatBusy) return
+    this._dshHeartbeatBusy = true
+    try {
+      for (const run of this._dshWorkers.values()) {
+        if (run.status !== 'running' || !run.claimed || !run.intentId || !run.targetPath || !run.agent) continue
+        try {
+          await this._requestJson('/api/dsh/heartbeat', {
+            method: 'POST',
+            body: { target: run.targetPath, intent_id: run.intentId, agent: run.agent, ttl: DSH_DEFAULT_LEASE_TTL },
+          })
+        } catch {
+          // 心跳失败不打断 Worker；下一轮或 finish 时再收口。
+        }
+      }
+    } finally {
+      this._dshHeartbeatBusy = false
+    }
+  }
+
+  /** Auto-account HTTP requests made by a DSH Worker through native DSH tools. */
+  async noteDshUsage({ agent, sessionId, tool, count = 1, method = 'GET', url = '', status, note = '' } = {}) {
+    const worker = this.cleanDshAgent(agent)
+    const run = this._findDshWorkerRun({ sessionId, agent: worker })
+    if (!run || !run.intentId || !run.claimed) return { ok: false, skipped: 'no-claimed-intent' }
+    const targetPath = text(run.targetPath || '', 500).trim()
+    if (!targetPath) return { ok: false, skipped: 'no-target-path' }
+    const owner = text(run.agent || worker, 130).trim()
+    const n = Math.max(1, Math.min(50, Math.floor(num(count, 1) || 1)))
+    const result = await this._dshWrite(targetPath, '/api/dsh/usage', {
+      target: targetPath,
+      intent_id: run.intentId,
+      agent: owner,
+      count: n,
+      method: text(method || 'GET', 12).toUpperCase() || 'GET',
+      url: text(url || '', 900),
+      status: Number.isFinite(Number(status)) ? Number(status) : null,
+      via: text(tool || 'dsh', 60) || 'dsh',
+      note: text(note || '', 300),
+      ...(run.attemptId ? { attempt_id: text(run.attemptId, 160) } : {}),
+    }, {
+      target: run.target || '',
+      action: 'dsh_usage',
+      intent_id: run.intentId,
+      agent: owner,
+      tool: text(tool || 'dsh', 60),
+      count: n,
+    })
+    return result
+  }
+
   async dshRecord({ target, intentId, relatedIntentId, forceNewFinding, agent, kind, payload, sessionId } = {}) {
     const rawId = text(intentId ?? '', 120).trim()
     const id = rawId ? this.cleanDshIntent(rawId) : ''
@@ -1519,7 +1872,7 @@ export class ArmamentService {
     const result = await this._dshWrite(resolved.path, '/api/dsh/record', {
       target: resolved.path, intent_id: id, related_intent_id: relId,
       force_new_finding: Boolean(forceNewFinding),
-      agent: worker, kind: k, payload: cleanPayload,
+      agent: worker, agent_pid: process.pid, kind: k, payload: cleanPayload,
     }, { target: resolved.name, action: 'dsh_record', intent_id: id, related_intent_id: relId, agent: worker, kind: k })
     return {
       ok: result.ok !== false,
@@ -1534,6 +1887,55 @@ export class ArmamentService {
       evidence_ref: text(result.evidence_ref ?? '', 300),
       graph_state: text(result.graph_state ?? '', 40),
       downgraded: text(result.downgraded ?? '', 80),
+    }
+  }
+
+  /**
+   * View / validate / set / reset the target-level vulnerability standard
+   * (`<target>/vuln-standard.json`). Built-in default is the Armament DSH standard;
+   * users may supply their own JSON definition (overlay on the default).
+   */
+  async dshStandard({ target, action = 'show', standard, by = 'user', sessionId } = {}) {
+    const act = text(action ?? 'show', 20).trim().toLowerCase()
+    if (!['show', 'validate', 'set', 'reset'].includes(act)) {
+      throw new BridgeError('INVALID_PARAMS', 'action 只允许 show / validate / set / reset', 400)
+    }
+    let payload
+    if (act === 'validate' || act === 'set') {
+      if (standard === undefined || standard === null || standard === '') {
+        throw new BridgeError('INVALID_PARAMS', `${act} 需要提供标准 JSON（standard）或 standard_file`, 400)
+      }
+      if (typeof standard === 'string') {
+        try {
+          payload = JSON.parse(standard)
+        } catch {
+          throw new BridgeError('INVALID_STANDARD', '标准 JSON 无法解析，请检查引号/逗号/花括号', 400)
+        }
+      } else if (typeof standard === 'object' && !Array.isArray(standard)) {
+        payload = standard
+      } else {
+        throw new BridgeError('INVALID_PARAMS', '标准必须是 JSON 对象', 400)
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        throw new BridgeError('INVALID_PARAMS', '标准必须是 JSON 对象', 400)
+      }
+    }
+    const resolved = await this.resolveTarget(target, { sessionId })
+    const actor = text(by ?? 'user', 80).trim() || 'user'
+    const result = await this._dshWrite(resolved.path, '/api/dsh/standard', {
+      target: resolved.path,
+      action: act,
+      ...(payload !== undefined ? { standard: payload } : {}),
+      by: actor,
+    }, { target: resolved.name, action: 'dsh_standard', standard_action: act, by: actor })
+    return {
+      ok: result.ok !== false,
+      target: resolved.name,
+      action: text(result.action ?? act, 30),
+      valid: result.valid !== undefined ? Boolean(result.valid) : undefined,
+      errors: arr(result.errors).map(x => text(x, 500)).filter(Boolean),
+      removed: result.removed !== undefined ? Boolean(result.removed) : undefined,
+      standard: obj(result.standard),
     }
   }
 
@@ -1597,6 +1999,7 @@ export class ArmamentService {
       try {
         run = await this._runTool(python, buildArgs(token, verifier.agent), this.projectTimeoutMs, {
           cwd: resolved.path, code: 'VERIFY_FAILED', label: 'Verifier 复核失败',
+          env: { BODY_ROLE_PID: 'self' },
         })
       } catch (firstError) {
         // 角色收据可能被其他进程重签：丢弃缓存并重新签一次再试。
@@ -1609,6 +2012,7 @@ export class ArmamentService {
           verifierAgent = verifier.agent || 'Verifier'
           run = await this._runTool(python, buildArgs(token, verifier.agent), this.projectTimeoutMs, {
             cwd: resolved.path, code: 'VERIFY_FAILED', label: 'Verifier 复核失败',
+            env: { BODY_ROLE_PID: 'self' },
           })
         } else {
           throw firstError
@@ -1852,7 +2256,7 @@ export function formatTargetsText(payload) {
   for (const t of payload.targets) {
     const budget = t.intent_budget
     lines.push(
-      `- ${t.name}${t.current ? '（当前）' : ''}｜状态：${t.status || '未知'}｜已确认发现：${t.finding_counts.confirmed}｜可报告：${t.finding_counts.reportable}｜意图预算：${budget.used}/${budget.allocated}（${budget.pct}%）｜意图数：${budget.intent_count}`,
+      `- ${t.name}${t.current ? '（当前）' : ''}｜状态：${t.status || '未知'}｜已确认发现：${t.finding_counts.confirmed}｜可报告：${t.finding_counts.reportable}｜意图预算(实际)：${budget.used}/${budget.allocated}（${budget.pct}%）${budget.used_reported ? `｜估算对照：${budget.used_reported} 条(不扣配额)` : ''}｜意图数：${budget.intent_count}`,
     )
   }
   return lines.join('\n')
@@ -1866,6 +2270,17 @@ export function formatSnapshotText(s) {
     s.active_intent ? `当前执行意图：${s.active_intent.id}｜${s.active_intent.summary}` : '当前执行意图：无',
     `覆盖：观测 ${s.coverage.observed}｜已测 ${s.coverage.tested}｜已验证 ${s.coverage.verified}｜盲区 ${s.coverage.blind_spot_count}`,
   ].filter(Boolean)
+  if (s.capture?.budget_source) {
+    const capLine = s.capture.budget_source === 'mproxy_actual'
+      ? `出站计量：mproxy 实际流量（used_actual 是唯一扣配额来源）${s.capture.proxy_port ? `｜代理端口 ${s.capture.proxy_port}` : ''}`
+      : `出站计量：仅 DSH 估算（used_reported 不扣配额；未检测到匹配当前目标的 mproxy）${s.capture.detail ? `｜${s.capture.detail}` : ''}`
+    lines.push(capLine)
+  }
+  const gb = s.budget_global || {}
+  if (gb.soft_cap) {
+    const pct = Math.round((Number(gb.ratio) || 0) * 100)
+    lines.push(`全局预算软顶：实际 ${gb.used_actual}/${gb.soft_cap}（running 配额 ${gb.running_quota} × ${gb.factor}，${pct}%）${gb.exceeded ? '｜已超限，自动派单与新派发暂停' : gb.warn ? '｜接近软顶' : ''}${gb.hint ? `｜${gb.hint}` : ''}`)
+  }
   if (s.goals.length) {
     lines.push('目标：')
     for (const g of s.goals.slice(0, 6)) lines.push(`- ${g.id}｜${g.text}｜${g.state_cn}｜关联发现 ${g.linked_findings}｜运行意图 ${g.running_intents}`)
@@ -1888,7 +2303,8 @@ export function formatIntentBriefText(brief) {
   return [
     `【Worker 任务简报】目标：${brief.target}｜意图：${brief.id}｜状态：${brief.status_cn}｜类别：${brief.test_class}｜优先级：${brief.priority}`,
     `摘要：${brief.summary}`,
-    `预算：${brief.used}/${brief.budget}，剩余 ${brief.remaining}｜负责人：${brief.owner || '未领取'}｜关联目标：${brief.goal_id || '无'}`,
+    `预算(实际扣配额)：${brief.used_actual ?? brief.used}/${brief.budget}，剩余 ${brief.remaining} · 估算对照 ${brief.used_reported || 0} 条（不扣配额）｜负责人：${brief.owner || '未领取'}｜关联目标：${brief.goal_id || '无'}`,
+    brief.reconcile_warning ? `预算对账提示：${brief.reconcile_warning}` : '',
     brief.why ? `\n为什么做：\n${brief.why}` : '',
     brief.falsify ? `\n证伪条件：\n${brief.falsify}` : '',
     brief.acceptance ? `\n验收标准：\n${brief.acceptance}` : '',

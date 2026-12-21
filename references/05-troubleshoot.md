@@ -159,6 +159,12 @@ nonce 一次性。`must_run` 只能执行一次。
 | `doctor runtime` 漂移 | `runtime_env.framework_drift()` 发现副本 VERSION/关键文件哈希不一致 | 把当前仓库根镜像同步到各副本 `framework/`，保留 `_user_meta.json`，同步后重跑 `selftest_gate.py` 与 `doctor` |
 | 平台创建子代理 403 | WorkBuddy/ZCode 等审查长角色卡文本 | 用角色卡 `neutral_prompt` 创建，子代理读取 `prompt_file`（`state/spawn-prompts/...`），再单独发送 `must_run` 完成 hello |
 | `INTENT_BUDGET_EXCEEDED`（旁路 403） | 经 mproxy 的请求被 intent 配额硬闸拦下 | 看响应头 `X-APF-Guard` 与正文 `fix`；Planner 用 `intent budget --extend` 追加，或暂停该意图；被拦记录在 `inventory/proxy-logs/blocked_index.jsonl` |
+| `FENCING_REQUIRED`（旁路 409） | DSH Worker 发往目标的请求缺 `X-APF-Attempt`/`X-APF-Fencing` 头 | 重新 `armament_claim` 取最新 `attempt_id`/`fencing_token`，按三头模板重发（`X-APF-Intent` + `X-APF-Attempt` + `X-APF-Fencing`）；409 是本地闸门，不是目标响应 |
+| `STALE_LEASE`（旁路 409） | 请求携带的 `attempt_id`/`fencing_token` 与当前活动租约不符（意图已 release/pause/完成，或已被重新 claim） | 旧请求作废、不要重试；若仍应执行，重新 `armament_claim` 用新三头发包；旧脚本继续跑会被持续拒绝 |
+| `LEASE_EXPIRED`（旁路 409） | token 正确但租约 TTL 已过期（心跳未续上） | 插件心跳续租后再发；已过期则重新 claim；检查 DSH 插件/8799 是否存活 |
+| `DIRECT_HTTP_NOT_PROXIED` / `PROXY_BYPASS_DENIED` / `WEB_FETCH_NOT_PROXIED`（插件拒绝） | `tools/pre-execute` 出站闸门发现直连目标、删除代理变量/`--noproxy`，或使用无法走 mproxy 的 DSH `web_fetch` | 按错误里的 `修复`：用 pwsh 加载 `inventory/proxy-logs/proxy-env.ps1` 或 `capture.py --target <T> run -- <cmd>`，带齐三头；不要换直连方式规避 |
+| `capture.budget_source=reported_only`（Dashboard 黄条） | 未检测到匹配当前目标的存活 mproxy（只存在 DSH 估算） | 估算 `used_reported` 不扣配额；检查 `capture.py --target <T> doctor` / `capture status`，确认 active-proxy.json 指向当前目标且端口监听 |
+| `budget_global_cap`（Dashboard 红条 / 自动派单暂停） | 当前 running 意图总配额 × 1.5 的全局防失控软顶被突破（含未归因 actual 流量） | 由用户确认追加预算/暂停意图；如确认继续，派发时显式 `budget_override=true`；同时排查失控重试与未归因流量 |
 | `CAMPAIGN_*` / `RATE` / `SCOPE`（旁路 403） | 旁路代理 request 钩子硬闸拒绝（campaign 状态/限速/scope/约束） | 按响应正文 `fix` 处理；等待限速窗口或让 Leader 恢复 campaign；静态资源/JS 不走限速与配额 |
 | `SIDECAR_*` | sidecar 状态问题 | 见下 |
 

@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
-"""run_suite.py —— 跑指定测试包（tests_v843 / tests_v842 / tests_v841 / tests_v52）。
+"""run_suite.py —— 跑指定测试包（当前根目录 tests_v* 或 tests_archive/ 历史包）。
 
-R6 CL-6 起旧测试包移入 `tests_archive/`，run_suite.py 仍统一入口，
-既可从框架根导入保留包，也可从 tests_archive/ 导入旧包：
-
-    python run_suite.py tests_v842
+    python run_suite.py tests_v843
+    python run_suite.py tests_v831   # 自动从 tests_archive/ 导入
 
 它复用 selftest.py 的本地 lab 与 target 初始化，不改变任何业务状态；
-测试包只需要暴露 run_all(env) 或 run(env)。
+测试包只需要暴露 run_all(env) 或 run(env)。仓库源码副本应同时携带
+tests_v52 等保留包与 tests_archive/；未携带时本入口给出明确错误而非裸 traceback。
 """
 import importlib
 import sys
@@ -60,7 +59,14 @@ def main():
                    "profile": getattr(selftest, "_profile", None), "tmp": tmp,
                    "host": host, "host2": host2, "ROOT": ROOT, "srv": srv,
                    "srv2": srv2}
-            m = importlib.import_module(mod)
+            try:
+                m = importlib.import_module(mod)
+            except ModuleNotFoundError as exc:
+                if (exc.name or "") == mod or (exc.name or "").startswith(mod + "."):
+                    print("ERROR: 找不到测试包 %s（已查找：%s 与 %s）"
+                          % (mod, ROOT, ARCHIVE_TESTS))
+                    return 2
+                raise
             if hasattr(m, "run_all"):
                 m.run_all(env)
             elif hasattr(m, "run"):

@@ -15,6 +15,7 @@
  *
  * No model turn is spent while the queue is empty or Workers are saturated.
  */
+import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -26,6 +27,7 @@ export const AUTO_DISPATCH_MIN_INTERVAL_SECONDS = 60
 export const AUTO_DISPATCH_MAX_INTERVAL_SECONDS = 3600
 export const AUTO_DISPATCH_DEFAULT_MAX_WORKERS = 2
 export const AUTO_DISPATCH_MAX_WORKERS = 6
+export const AUTO_DISPATCH_MAX_BACKOFF_SECONDS = 900
 // The Schedule task stays active all day; host source submissions are the real trigger.
 const FALLBACK_OCCURRENCE_SECONDS = 86400
 const MAX_SUMMARY = 260
@@ -158,6 +160,8 @@ export class AutoDispatchManager {
       created_at: text(raw.created_at ?? raw.createdAt, 60),
       updated_at: text(raw.updated_at ?? raw.updatedAt, 60),
       last_wake_at: text(raw.last_wake_at ?? raw.lastWakeAt, 60),
+      last_wake_hash: text(raw.last_wake_hash ?? raw.lastWakeHash, 64),
+      same_state_count: clampInt(raw.same_state_count ?? raw.sameStateCount, 0, 20, 0),
       last_error: text(raw.last_error ?? raw.lastError, 500),
     }
   }
@@ -241,6 +245,9 @@ export class AutoDispatchManager {
       max_workers: maxWorkers ?? before?.max_workers,
       created_at: before?.created_at || now,
       updated_at: now,
+      last_wake_at: '',
+      last_wake_hash: '',
+      same_state_count: 0,
       last_error: '',
     })
     let task
@@ -491,6 +498,8 @@ export class AutoDispatchManager {
       next_run_at: '',
       last_delivery_at: '',
       last_wake_at: record?.last_wake_at || '',
+      last_wake_hash: record?.last_wake_hash || '',
+      same_state_count: record?.same_state_count ?? 0,
       last_error: record?.last_error || '',
       created_at: record?.created_at || '',
       updated_at: record?.updated_at || '',
@@ -613,6 +622,18 @@ export class AutoDispatchManager {
     if (snapshot.target_name && snapshot.target_name !== record.target) {
       record.target = snapshot.target_name
     }
+    // WP-1：全局预算软顶超限后停止自动派单，等用户确认追加预算/暂停意图/显式 override。
+    const gcap = snapshot.budget_global || {}
+    if (gcap.exceeded) {
+      const capMsg = `全局预算软顶已超限（实际 ${gcap.used_actual ?? '-'} / 软顶 ${gcap.soft_cap ?? '-'}），自动派单已暂停；请用户确认追加预算/暂停意图，或在明确要求“超软顶继续”后显式 override`
+      if (record.last_error !== capMsg) {
+        record.last_error = capMsg
+        record.updated_at = nowIso()
+        this._sessions.set(record.session_id, record)
+        await this._save()
+      }
+      return
+    }
     const pending = (snapshot.intents || []).filter(isClaimableIntent)
     if (!pending.length) return
 
@@ -624,12 +645,32 @@ export class AutoDispatchManager {
     const candidates = pending.filter(i => !runningIntentIds.has(i.id)).slice(0, slots)
     if (!candidates.length) return
 
+    const statePayload = {
+      target: snapshot.target_name || record.target,
+      pending: pending.map(i => [i.id, i.priority ?? '', i.test_class || '']).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+      running: running.map(w => [w.id, w.intent_id || '']).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+      slots,
+    }
+    const stateHash = createHash('sha256').update(JSON.stringify(statePayload)).digest('hex').slice(0, 16)
+    const sameState = Boolean(record.last_wake_hash) && record.last_wake_hash === stateHash
+    const sameStateCount = sameState ? record.same_state_count + 1 : 0
+    if (sameState && Number.isFinite(lastWake)) {
+      // 同一队列状态反复唤醒时指数退避：60s→120s→240s→480s→900s，避免每 60 秒空转。
+      const backoffSeconds = Math.min(
+        record.interval_seconds * Math.pow(2, Math.min(sameStateCount, 6)),
+        AUTO_DISPATCH_MAX_BACKOFF_SECONDS,
+      )
+      if (now - lastWake < backoffSeconds * 1000) return
+    }
+
     const observation = {
       target: snapshot.target_name || record.target,
       checked_at: nowIso(now),
       pending_count: pending.length,
       running_count: running.length,
       slots,
+      state_hash: stateHash,
+      same_state_count: sameStateCount,
       claimable_intents: candidates.map(i => ({
         id: i.id,
         summary: text(i.summary, MAX_SUMMARY),
@@ -661,6 +702,8 @@ export class AutoDispatchManager {
       throw error
     }
     record.last_wake_at = nowIso(now)
+    record.last_wake_hash = stateHash
+    record.same_state_count = sameStateCount
     record.last_error = ''
     record.updated_at = nowIso(now)
     this._sessions.set(record.session_id, record)
@@ -673,6 +716,8 @@ export class AutoDispatchManager {
       schedule_id: record.schedule_id,
       intent_ids: candidates.map(i => i.id),
       slots,
+      state_hash: stateHash,
+      same_state_count: sameStateCount,
     })
   }
 }

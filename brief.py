@@ -210,19 +210,29 @@ def _planner_budget(b):
             "intent_id": it.get("intent_id") or "",
             "state": it.get("state") or "",
             "quota": int(it.get("quota") or 0),
-            "used": int(it.get("used") or 0),
+            "used": int(it.get("used_actual") or it.get("used") or 0),
+            "used_actual": int(it.get("used_actual") or it.get("used") or 0),
+            "used_reported": int(it.get("used_reported") or 0),
             "reserved": int(it.get("reserved") or 0),
             "remaining": it.get("remaining"),
+            "reconcile_warning": str(it.get("reconcile_warning") or ""),
             "summary": _short(it.get("summary") or "", 120),
         })
     return {"mode": "per_intent",
             "used": int(b.get("used") or 0),
+            "used_actual": int(b.get("used_actual") or 0),
+            "used_reported": int(b.get("used_reported") or 0),
             "used_attack": int(b.get("used_attack") or 0),
             "used_evidence": int(b.get("used_evidence") or 0),
             "intent_allocated": int(b.get("intent_allocated") or 0),
             "intent_used": int(b.get("intent_used") or 0),
+            "reconcile_warnings": [
+                {"intent_id": it.get("intent_id") or "",
+                 "warning": str(it.get("reconcile_warning") or "")}
+                for it in rows if it.get("reconcile_warning")
+            ][:10],
             "intents": rows[:40],
-            "note": "预算按 intent 分配；全渗透没有总请求数上限，只由用户停止或目标达成结束"}
+            "note": "配额只扣 mproxy 实际流量 used_actual；DSH 估算只记 used_reported 供对照、不扣配额；预算按 intent 分配，全渗透没有总请求数上限，只由用户停止或目标达成结束"}
 
 
 def _planner(target, scenario="", top=3):
@@ -339,9 +349,12 @@ def _intent_budget_view(target, intent_id):
         import ledger as _ledger
         ib = _ledger.intent_budget(target, intent_id)
         return {"quota": int(ib.get("quota") or 0),
-                "used": int(ib.get("used") or 0),
+                "used": int(ib.get("used_actual") or 0),
+                "used_actual": int(ib.get("used_actual") or 0),
+                "used_reported": int(ib.get("used_reported") or 0),
                 "reserved": int(ib.get("reserved") or 0),
-                "remaining": ib.get("remaining")}
+                "remaining": ib.get("remaining"),
+                "reconcile_warning": str(ib.get("reconcile_warning") or "")}
     except Exception:
         return {}
 
@@ -409,7 +422,7 @@ def _worker(target, intent_id):
             "只做这一条 intent；越界线索只写 trace，不自己追；先读 skills/候选的 digest 与 requires。",
             "先完整阅读 intent 的 summary/details/directions/why/falsify/acceptance：这是 Planner 给你的详细任务书；directions 是 1–3 个参考假设/起点（不是必做 3 条清单），一条 intent 允许多方向多次发包，可按证据自主扩展，不是一次请求。",
             "每个方向完成后立刻写回证据/观察，不要攒到最后；第一次 403/404/302/空响应不等于路线已死，directions 内变体走完再下结论；未覆盖完写进 --remaining，不能伪判 ruled_out。",
-            "只按该 intent 的 quota_probes 配额发包（起步 100，配额是给你这个意图的预算，不是全渗透上限）。出现新接口、200 差异、报错泄露、部分回显且已用≥70%时，立刻用 msg 向 Planner 申请追加（body intent budget --id <id> --extend 100），不要自己改预算；遥遥无期则汇报让 Planner pause。",
+            "只按该 intent 的 quota_probes 配额发包（起步 100，配额是给你这个意图的预算，不是全渗透上限）；配额只扣 mproxy 实际流量 used_actual，DSH 估算 used_reported 仅作对照不扣配额；出现新接口、200 差异、报错泄露、部分回显且配额用≥70%时，立刻用 msg 向 Planner 申请追加（body intent budget --id <id> --extend 100），不要自己改预算；遥遥无期则汇报让 Planner pause。",
             "risk=red 只取判据；risk=mixed 只做 allowed_actions 内动作；requires(write_auth/verifier/two_accounts) 不满足写 open_proof_gap。",
             "证据不足写 open_proof_gap，不把失败写 ruled_out；finish 只能 done/exhausted/blocked/stopped；完成后 skill log 并给 Planner 发 status。每完成 2–3 条 intent 用 role checkpoint --kind worker-summary --count <N> --text \"摘要\" 写检查点。",
         ] + (["方向缺失（缺 %s）：先回消息给 Planner 要方向/判据，不要自己猜攻击面。"
