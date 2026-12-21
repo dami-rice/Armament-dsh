@@ -32,7 +32,7 @@
 
 ---
 
-> **项目状态**：Armament `v8.4.6` + DSH 插件 `0.5.0`（单包安装、内置 Python 框架、自动拉起本地仪表盘）。主仓库：`hdfaisuaj/Armament-dsh`。
+> **项目状态**：Armament `v8.4.6` + DSH 插件 `0.5.0`（单包安装、内置 Python 框架、自动拉起本地仪表盘）。主仓库：`dami-rice/Armament-dsh`。
 > 仅用于**已获得明确授权**的安全测试、漏洞复现与防御研究；使用者需自行确认目标授权与法律合规。
 
 ## 这是什么
@@ -199,7 +199,7 @@ export PYTHONIOENCODING=utf-8
 ### 1. 获取代码
 
 ```bash
-git clone https://github.com/hdfaisuaj/Armament-dsh.git
+git clone https://github.com/dami-rice/Armament-dsh.git
 cd Armament-dsh
 ```
 

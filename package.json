@@ -5,7 +5,7 @@
   "description": "Armament DSH 插件与内置 Python 框架：单包安装即可直接创建项目、派发 Worker 并自动拉起本地仪表盘。",
   "repository": {
     "type": "git",
-    "url": "https://github.com/hdfaisuaj/Armament-dsh.git"
+    "url": "https://github.com/dami-rice/Armament-dsh.git"
   },
   "exports": {
     ".": "./index.js",

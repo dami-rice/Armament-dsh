@@ -8,7 +8,7 @@
 # 幂等：重复执行不报错。认证走已配置的 SSH key，脚本内不含任何密钥。
 set -euo pipefail
 
-REPO_URL="https://github.com/hdfaisuaj/Armament-dsh.git"
+REPO_URL="https://github.com/dami-rice/Armament-dsh.git"
 DEFAULT_DIR="${HOME}/.doubao/agent_mode/workspace/work/Armament-dsh"
 MIN_PY_MINOR=8
 
