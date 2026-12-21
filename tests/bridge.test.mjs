@@ -283,12 +283,12 @@ test('Host plugin registers routes, proxies GET APIs, rejects unapproved POST ac
     assert.equal(h.status, 200)
     assert.equal(h.body.plugin, 'dsh-armament')
     assert.equal(h.body.ok, true)
-    assert.equal(h.body.version, '0.7.0')
+    assert.equal(h.body.version, '0.7.1')
 
     const upd = await readJson(await fetch(`${web.url}/api/armament/update`))
     assert.equal(upd.status, 200)
     assert.equal(upd.body.plugin, 'dsh-armament')
-    assert.equal(upd.body.current_version, '0.7.0')
+    assert.equal(upd.body.current_version, '0.7.1')
     assert.equal(upd.body.latest_version, '')
     assert.equal(upd.body.stale, true)
     const badUpd = await readJson(await fetch(`${web.url}/api/armament/update`, {
@@ -1169,6 +1169,63 @@ test('PluginUpdater checks latest version via GitHub API and never stores the to
   assert.deepEqual(cachedStatus.release_notes, ['新功能：升级确认弹窗。', '修复已知问题。'])
 })
 
+test('PluginUpdater ignores legacy cache older than installed version and auto refreshes stale cache', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-update-stale-'))
+  const packageRoot = join(dir, 'dsh-armament')
+  const dataDir = join(dir, 'data')
+  await writePackageFixture(packageRoot, '0.7.0', 'old')
+  await mkdir(dataDir, { recursive: true })
+  const nowIso = '2026-12-21T10:00:00.000Z'
+  // 模拟 0.7.0 启动时读到的旧版（0.6.2 时代）缓存：没有 checked_current_version。
+  await writeFile(join(dataDir, 'plugin-update.json'), JSON.stringify({
+    latest_version: '0.6.2',
+    checked_at: nowIso,
+    source: 'github-api',
+    repo: 'dami-rice/Armament-dsh',
+  }), 'utf8')
+  const calls = []
+  const fetchImpl = async (url) => {
+    const text = String(url)
+    calls.push(text)
+    if (text.includes('/contents/package.json')) {
+      return new Response(JSON.stringify({ name: 'dsh-armament', version: '0.7.1' }), { status: 200 })
+    }
+    if (text.includes('/contents/CHANGELOG.md')) {
+      return new Response('## DSH 插件 0.7.1：修复更新缓存跨版本残留（2026-12-21）\n\n- 修复旧缓存导致的版本显示问题。\n', { status: 200 })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  const now = () => Date.parse(nowIso)
+  const updater = new PluginUpdater({ packageRoot, dataDir, fetchImpl, now, checkTtlMs: 6 * 60 * 60 * 1000 })
+  const before = await updater.status()
+  assert.equal(before.current_version, '0.7.0')
+  assert.equal(before.latest_version, '0.7.0') // 旧缓存 0.6.2 不得显示为最新版本
+  assert.equal(before.update_available, false)
+  assert.equal(before.stale, true)
+
+  const checked = await updater.check({ force: false }) // 旧缓存过期，即使非强制也应重新检查
+  assert.ok(calls.some(url => url.includes('/contents/package.json')))
+  assert.equal(checked.latest_version, '0.7.1')
+  assert.equal(checked.update_available, true)
+  assert.equal(checked.stale, false)
+  const saved = JSON.parse(await readFile(join(dataDir, 'plugin-update.json'), 'utf8'))
+  assert.equal(saved.checked_current_version, '0.7.0')
+
+  // 模拟本机随后升级到 0.7.1：同一个缓存文件因 checked_current_version 不一致而自动过期。
+  await writePackageFixture(packageRoot, '0.7.1', 'new')
+  const upgraded = new PluginUpdater({
+    packageRoot,
+    dataDir,
+    fetchImpl: async () => { throw new Error('status should not fetch') },
+    now: () => Date.parse(nowIso) + 60000,
+    checkTtlMs: 6 * 60 * 60 * 1000,
+  })
+  const afterLocalUpgrade = await upgraded.status()
+  assert.equal(afterLocalUpgrade.current_version, '0.7.1')
+  assert.equal(afterLocalUpgrade.latest_version, '0.7.1')
+  assert.equal(afterLocalUpgrade.stale, true)
+})
+
 test('PluginUpdater falls back to raw.githubusercontent.com when GitHub API is unavailable', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-update-raw-'))
   const packageRoot = join(dir, 'dsh-armament')
@@ -1239,6 +1296,8 @@ test('PluginUpdater downloads, validates, backs up and installs a newer GitHub t
   assert.equal(existsSync(join(packageRoot, '.gitignore')), false)
   const backup = JSON.parse(await readFile(join(dataDir, 'updates', 'backup', 'package.json'), 'utf8'))
   assert.equal(backup.version, '0.6.0')
+  const appliedState = JSON.parse(await readFile(join(dataDir, 'plugin-update.json'), 'utf8'))
+  assert.equal(appliedState.checked_current_version, '0.7.0')
 
   // 模拟重启 DSH：新实例读取磁盘上的新版本，不再提示更新或重启。
   const restarted = new PluginUpdater({ packageRoot, dataDir, token: 'TEST_TOKEN', fetchImpl })
@@ -1283,7 +1342,7 @@ test('single-package layout: root package bundles JS plugin + Python framework a
   const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-armament')
-  assert.equal(pkg.version, '0.7.0')
+  assert.equal(pkg.version, '0.7.1')
   const files = pkg.files
   for (const required of ['index.js', 'service.js', 'updater.js', 'dashboard_host.js', 'autodispatch.js', 'tools.js', 'client.js', 'cordis.patch.yml', '*.py', 'dashboard']) {
     assert.ok(files.includes(required), `files 缺少 ${required}`)

@@ -5,7 +5,7 @@
 <h1 align="center">dsh-armament · DSH 插件</h1>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.7.0-7C3AED?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.7.1-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <a href="../README.md"><b>← 返回 Armament 主文档</b></a>
@@ -15,7 +15,14 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 
 > **免责声明**：本项目（含插件与内置 Armament 框架）仅允许用于已获得明确授权的安全测试、漏洞复现、防御研究与教学靶场；严禁任何未授权扫描、探测、入侵、攻击、数据窃取或破坏行为。使用者应自行确认测试授权与行为合规，因违规或滥用造成的一切后果由使用者自行承担（违规后果自负），项目作者与贡献者不承担任何责任。
 
-> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效。
+> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题。
+
+## 0.7.1：修复更新缓存跨版本残留（2026-12-21）
+
+- **反向版本显示修复**：更新状态不再把低于当前安装版本的旧缓存作为“最新版本”返回，避免出现“当前 v0.7.0 → 最新 v0.6.2”；此时 `latest_version` 归一化为当前版本、`update_available=false`，界面按已是最新处理。
+- **缓存绑定当前版本**：`plugin-update.json` 新增 `checked_current_version`（检查时的本机插件版本）。读取缓存时若与当前 `package.json` 版本不一致（或旧格式缓存缺少该字段），`stale=true`，面板会自动重新检查；强制检查仍正常拉取远端版本。
+- **写入时机**：检查成功写入当前版本；在线更新成功后写入新安装版本；安装发现远端不高于当前版本时同样更新检查记录。
+- **回归测试**：新增旧缓存跨版本/旧格式自动过期与重新检查、_buildStatus 低版本归一化、更新后缓存版本记录断言；版本号对齐 `package.json` / `PLUGIN_VERSION` = `0.7.1`。
 
 ## 0.7.0：更新确认弹窗与升级摘要（2026-12-21）
 
@@ -63,7 +70,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 1. 先**完全退出 DSH Desktop**，再在终端安装（或直接用 DSH 插件页安装本地路径 / tarball）：
    ```powershell
    dsh plugin --profile desktop add <npm 包名或本地绝对路径>
-   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.0.tgz
+   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.1.tgz
    ```
 2. 重启 DSH Desktop，进入「Armament 指挥台」会话或打开 Armament 页签。
 3. 首次调用工具/页签时，插件自动复用已有仪表盘或拉起内置仪表盘；无需配置 `frameworkDir` / `pythonPath`。

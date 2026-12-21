@@ -323,6 +323,7 @@ export class PluginUpdater {
     this._stateLoaded = false
     this._latest = ''
     this._checkedAt = ''
+    this._checkedCurrent = ''
     this._source = ''
     this._repoSlug = ''
     this._checking = false
@@ -354,6 +355,7 @@ export class PluginUpdater {
       if (data && typeof data.latest_version === 'string' && parseSemver(data.latest_version)) {
         this._latest = data.latest_version
         this._checkedAt = typeof data.checked_at === 'string' ? data.checked_at : ''
+        this._checkedCurrent = typeof data.checked_current_version === 'string' ? data.checked_current_version : ''
         this._source = typeof data.source === 'string' ? data.source : ''
         this._repoSlug = typeof data.repo === 'string' ? data.repo : ''
         this._releaseTitle = typeof data.release_title === 'string' ? data.release_title : ''
@@ -372,6 +374,7 @@ export class PluginUpdater {
       await writeFile(this.stateFile, JSON.stringify({
         latest_version: this._latest,
         checked_at: this._checkedAt,
+        checked_current_version: this._checkedCurrent,
         source: this._source,
         repo: this._repoSlug,
         release_title: this._releaseTitle,
@@ -404,10 +407,13 @@ export class PluginUpdater {
     return repo
   }
 
-  _isStale() {
+  _isStale(currentVersion = '') {
     if (!this._checkedAt || !this._latest) return true
     const checked = Date.parse(this._checkedAt)
     if (!Number.isFinite(checked)) return true
+    // 缓存必须对应当前安装的插件版本；本机升级/回退后旧缓存自动视为过期，
+    // 避免把旧版本的检查结果当成当前版本的最新版本展示。
+    if (currentVersion && this._checkedCurrent !== currentVersion) return true
     return this.now() - checked > this.checkTtlMs
   }
 
@@ -569,6 +575,7 @@ export class PluginUpdater {
       const latest = await this._fetchLatestVersion(repo, token)
       this._latest = latest.version
       this._checkedAt = new Date(this.now()).toISOString()
+      this._checkedCurrent = meta.version
       this._source = latest.source
       this._error = ''
       this._restartRequired = false
@@ -650,6 +657,7 @@ export class PluginUpdater {
       const latest = await this._fetchLatestVersion(repo, token)
       this._latest = latest.version
       this._checkedAt = new Date(this.now()).toISOString()
+      this._checkedCurrent = meta.version
       this._source = latest.source
       if (compareSemver(latest.version, meta.version) <= 0) {
         this._phase = 'up_to_date'
@@ -733,6 +741,7 @@ export class PluginUpdater {
 
       this._latest = staged.version
       this._checkedAt = new Date(this.now()).toISOString()
+      this._checkedCurrent = staged.version
       this._phase = 'done'
       this._restartRequired = true
       this._progress = 100
@@ -753,7 +762,11 @@ export class PluginUpdater {
 
   _buildStatus(meta, repo) {
     const current = meta?.version || ''
-    const latest = this._latest || ''
+    const rawLatest = this._latest || ''
+    // 旧缓存可能来自本机升级前的版本（例如当前 v0.7.0、缓存 v0.6.2）。
+    // 不允许把低于当前安装版本的缓存当作“最新版本”展示。
+    const latestBehindCurrent = Boolean(rawLatest && current && compareSemver(rawLatest, current) < 0)
+    const latest = latestBehindCurrent ? current : rawLatest
     const updateAvailable = Boolean(latest && current && compareSemver(latest, current) > 0)
     const checking = this._checking
     const updating = this._updating
@@ -771,6 +784,9 @@ export class PluginUpdater {
       else if (updating) message = '正在从 GitHub 更新…'
       else if (latest) message = updateAvailable ? `发现新版本 v${latest}` : `当前已是最新版本 v${current}`
       else message = '尚未检查最新版本'
+    }
+    if (latestBehindCurrent && !this._error && !checking && !updating && !this._restartRequired) {
+      message = `当前已是最新版本 v${current}`
     }
     const upgradeSummary = [
       latest ? `从 GitHub 官方仓库下载 v${latest} 源码包，并校验版本号与必要文件` : '从 GitHub 官方仓库下载最新源码包，并校验版本号与必要文件',
@@ -792,7 +808,7 @@ export class PluginUpdater {
       message,
       error: this._error || '',
       checked_at: this._checkedAt || '',
-      stale: this._isStale(),
+      stale: this._isStale(current),
       source: this._source || '',
       repo: repo?.slug || this._repoSlug || '',
       repo_url: repo?.webUrl || '',
@@ -821,7 +837,9 @@ export class PluginUpdater {
   async startCheck({ force = true } = {}) {
     await this._ensureState()
     if (this._updating || this._checking) return await this.status()
-    if (!force && !this._isStale()) return await this.status()
+    let currentVersion = ''
+    try { currentVersion = (await this._localPackage()).version } catch {}
+    if (!force && !this._isStale(currentVersion)) return await this.status()
     this._checking = true
     this._phase = 'checking'
     this._progress = 5
