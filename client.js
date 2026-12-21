@@ -34,6 +34,47 @@ window.__ModuleLoader__.load({
 .ds-ha-update-btn.primary { border-color: transparent; background: var(--dsw-alias-state-business-primary); color: #fff; }
 .ds-ha-update-btn.primary:hover { opacity: 0.9; background: var(--dsw-alias-state-business-primary); }
 .ds-ha-update-btn:disabled { opacity: 0.55; cursor: default; }
+.ds-ha-modal.is-update { width: min(600px, 100%); }
+.ds-ha-update-hero { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 14px; padding: 14px 18px; border-radius: 12px; background: var(--dsw-alias-bg-layer-2); border: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-update-hero-side { min-width: 0; }
+.ds-ha-update-hero-side.right { text-align: right; }
+.ds-ha-update-hero-label { font-size: 11px; color: var(--dsw-alias-label-tertiary); margin-bottom: 3px; }
+.ds-ha-update-hero-num { font-size: 20px; font-weight: 650; line-height: 1.2; font-variant-numeric: tabular-nums; letter-spacing: -0.2px; }
+.ds-ha-update-hero-num.is-new { color: var(--dsw-alias-state-business-primary); }
+.ds-ha-update-hero-arrow { color: var(--dsw-alias-label-tertiary); font-size: 18px; flex: none; }
+.ds-ha-update-meta { margin-top: 9px; display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.ds-ha-update-block { margin-top: 14px; }
+.ds-ha-update-block-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 5px; }
+.ds-ha-update-block-title { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.ds-ha-update-release-title { font-size: 12.5px; font-weight: 600; color: var(--dsw-alias-label-primary); margin-bottom: 5px; word-break: break-word; }
+.ds-ha-update-link { color: var(--dsw-alias-state-business-primary); font-size: 11px; text-decoration: none; white-space: nowrap; flex: none; }
+.ds-ha-update-link:hover { text-decoration: underline; }
+.ds-ha-update-list { margin: 0; padding-left: 18px; color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.65; word-break: break-word; }
+.ds-ha-update-list li + li { margin-top: 4px; }
+.ds-ha-update-list.is-check { list-style: none; padding-left: 0; }
+.ds-ha-update-list.is-check li { position: relative; padding-left: 20px; }
+.ds-ha-update-list.is-check li::before { content: '✓'; position: absolute; left: 0; top: 0; color: var(--dsw-alias-state-success-primary); font-size: 11px; font-weight: 700; }
+.ds-ha-update-banner { display: flex; align-items: flex-start; gap: 10px; padding: 11px 13px; border-radius: 10px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 12.5px; line-height: 1.6; margin-top: 14px; }
+.ds-ha-update-banner.ok { color: var(--dsw-alias-state-success-primary); }
+.ds-ha-update-banner.err { color: var(--dsw-alias-state-error-primary); }
+.ds-ha-update-banner.info { color: var(--dsw-alias-label-secondary); }
+.ds-ha-update-banner-text { min-width: 0; word-break: break-word; }
+.ds-ha-update-banner-sub { margin-top: 3px; color: var(--dsw-alias-label-tertiary); font-size: 11.5px; line-height: 1.55; }
+.ds-ha-update-done-dot { width: 22px; height: 22px; border-radius: 50%; background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 16%, transparent); color: var(--dsw-alias-state-success-primary); display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; flex: none; margin-top: 1px; }
+.ds-ha-update-progress { margin-top: 14px; padding: 13px 14px; border-radius: 10px; background: var(--dsw-alias-bg-layer-2); border: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-update-progress-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--dsw-alias-label-secondary); margin-bottom: 8px; }
+.ds-ha-update-progress-pct { font-weight: 600; color: var(--dsw-alias-label-primary); font-variant-numeric: tabular-nums; flex: none; }
+.ds-ha-update-progress-track { height: 6px; border-radius: 3px; background: var(--dsw-alias-bg-layer-3); overflow: hidden; }
+.ds-ha-update-progress-fill { height: 100%; border-radius: 3px; background: var(--dsw-alias-state-business-primary); transition: width 0.25s ease; }
+.ds-ha-update-spinner { width: 17px; height: 17px; border-radius: 50%; border: 2px solid var(--dsw-alias-bg-layer-3); border-top-color: var(--dsw-alias-state-business-primary); animation: ds-ha-spin 0.8s linear infinite; flex: none; margin-top: 1px; }
+@keyframes ds-ha-spin { to { transform: rotate(360deg); } }
+.ds-ha-update-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-update-actions-note { margin-right: auto; color: var(--dsw-alias-label-tertiary); font-size: 11px; min-width: 0; }
+.ds-ha-upgrade-btn { height: 32px; box-sizing: border-box; border-radius: 8px; border: 0.5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 12.5px; font-weight: 500; padding: 0 14px; cursor: pointer; white-space: nowrap; }
+.ds-ha-upgrade-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.ds-ha-upgrade-btn.primary { border-color: transparent; background: var(--dsw-alias-state-business-primary); color: #fff; }
+.ds-ha-upgrade-btn.primary:hover { opacity: 0.9; background: var(--dsw-alias-state-business-primary); }
+.ds-ha-upgrade-btn:disabled { opacity: 0.55; cursor: default; }
 .ds-ha-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none; background: var(--dsw-alias-label-dimmed); }
 .ds-ha-dot.is-online { background: var(--dsw-alias-state-success-primary); }
 .ds-ha-dot.is-offline { background: var(--dsw-alias-label-dimmed); }
@@ -369,6 +410,8 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [autoDispatch, setAutoDispatch] = useState(null)
       const [updateInfo, setUpdateInfo] = useState(null)
       const [updateNotice, setUpdateNotice] = useState('')
+      const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
+      const [updateAction, setUpdateAction] = useState('')
       const targetRef = useRef('')
       targetRef.current = target
 
@@ -452,9 +495,12 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         const timer = window.setInterval(async () => {
           try {
             const data = await getJson('/api/armament/update')
-            if (!stopped) setUpdateInfo(data)
+            if (!stopped) {
+              setUpdateInfo(data)
+              if (data && (data.checking || data.updating || data.restart_required)) setUpdateNotice('')
+            }
           } catch {}
-        }, 1500)
+        }, 1000)
         return () => {
           stopped = true
           window.clearInterval(timer)
@@ -538,16 +584,16 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       }, [target, refreshNonce, sessionId])
 
       useEffect(() => {
-        if (!selectedFindingId && !selectedEventKey) return undefined
+        if (!selectedFindingId && !selectedEventKey && !updateDialogOpen) return undefined
         const onKeyDown = (event) => {
-          if (event.key === 'Escape') {
-            setSelectedFindingId('')
-            setSelectedEventKey('')
-          }
+          if (event.key !== 'Escape') return
+          if (selectedFindingId) setSelectedFindingId('')
+          if (selectedEventKey) setSelectedEventKey('')
+          if (updateDialogOpen && !(updateInfo && updateInfo.updating)) setUpdateDialogOpen(false)
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-      }, [selectedFindingId, selectedEventKey])
+      }, [selectedFindingId, selectedEventKey, updateDialogOpen, updateInfo])
 
       const manualRefresh = useCallback(() => {
         setError('')
@@ -560,17 +606,62 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         setLoading(true)
       }, [target])
 
-      const onUpdateAction = useCallback(async () => {
-        if (!updateInfo) return
-        const action = updateInfo.update_available && !updateInfo.checking && !updateInfo.updating ? 'apply' : 'check'
+      const openUpdateDialog = useCallback(() => {
         setUpdateNotice('')
+        setUpdateDialogOpen(true)
+      }, [])
+
+      const checkUpdate = useCallback(async () => {
+        setUpdateNotice('')
+        setUpdateAction('check')
+        setUpdateDialogOpen(true)
+        setUpdateInfo(prev => ({
+          ...(prev || { current_version: (health && health.version) || '', latest_version: '' }),
+          checking: true,
+          updating: false,
+          update_available: false,
+          restart_required: false,
+          phase: 'checking',
+          progress: 5,
+          message: '正在检查最新版本…',
+          error: '',
+          release_title: '',
+          release_date: '',
+          release_notes: [],
+        }))
         try {
-          const data = await postJson('/api/armament/update', { action })
+          const data = await postJson('/api/armament/update', { action: 'check', force: true })
           setUpdateInfo(data)
         } catch (err) {
-          setUpdateNotice(err.message || String(err))
+          const message = err.message || String(err)
+          setUpdateNotice(message)
+          setUpdateInfo(prev => prev ? { ...prev, checking: false, updating: false, phase: 'error', error: message } : prev)
         }
-      }, [updateInfo])
+      }, [health])
+
+      const applyUpdate = useCallback(async () => {
+        setUpdateNotice('')
+        setUpdateAction('apply')
+        setUpdateDialogOpen(true)
+        setUpdateInfo(prev => ({
+          ...(prev || {}),
+          checking: false,
+          updating: true,
+          restart_required: false,
+          phase: 'updating',
+          progress: 5,
+          message: '正在从 GitHub 拉取新版本…',
+          error: '',
+        }))
+        try {
+          const data = await postJson('/api/armament/update', { action: 'apply' })
+          setUpdateInfo(data)
+        } catch (err) {
+          const message = err.message || String(err)
+          setUpdateNotice(message)
+          setUpdateInfo(prev => prev ? { ...prev, checking: false, updating: false, phase: 'error', error: message } : prev)
+        }
+      }, [])
 
       const onTargetChange = useCallback(async (event) => {
         const next = event.target.value
@@ -952,6 +1043,186 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         )
       }
 
+      const renderUpdateModal = () => {
+        if (!updateDialogOpen) return null
+        const current = updateCurrent || '—'
+        const latest = updateLatest
+        const errorText = updateNotice || (updateInfo && updateInfo.error) || (updateInfo && updateInfo.phase === 'error' ? updateInfo.message : '')
+        const applying = updateUpdating
+        const checking = updateChecking
+        const done = updateDone
+        const available = updateAvailable
+        const failed = Boolean(errorText) && !applying && !checking && !done
+        const applyFailed = failed && (updateAction === 'apply' || /^更新失败/.test(String(errorText || '')))
+        const releaseNotes = updateInfo && Array.isArray(updateInfo.release_notes)
+          ? updateInfo.release_notes.filter(x => typeof x === 'string' && x.trim())
+          : []
+        const releaseTitle = (updateInfo && updateInfo.release_title) || ''
+        const releaseDate = (updateInfo && updateInfo.release_date) || ''
+        const releaseUrl = (updateInfo && updateInfo.release_url)
+          || ((updateInfo && updateInfo.repo_url) ? updateInfo.repo_url + '/blob/main/CHANGELOG.md' : '')
+        const summary = updateInfo && Array.isArray(updateInfo.upgrade_summary) && updateInfo.upgrade_summary.length
+          ? updateInfo.upgrade_summary
+          : ['从 GitHub 官方仓库下载最新源码包并校验版本与必要文件', '安装前自动备份当前版本，安装失败将尝试回滚', '只更新插件程序文件，保留项目数据、配置与会话绑定', '安装完成后需完全退出并重启 DSH 才会生效']
+        const progress = Math.max(0, Math.min(100, Number((updateInfo && updateInfo.progress) || 0)))
+        const stateKey = applying ? 'updating' : checking ? 'checking' : done ? 'done' : failed ? 'error' : available ? 'available' : 'up_to_date'
+        const close = () => {
+          if (applying) return
+          setUpdateDialogOpen(false)
+        }
+        const tagText = stateKey === 'updating'
+          ? ('升级中 ' + progress + '%')
+          : stateKey === 'checking'
+            ? '检查中'
+            : stateKey === 'done'
+              ? '更新完成'
+              : stateKey === 'error'
+                ? '失败'
+                : stateKey === 'available'
+                  ? '发现更新'
+                  : '已是最新'
+        const tagTone = stateKey === 'done' || stateKey === 'up_to_date' ? 'ok' : stateKey === 'error' ? 'danger' : stateKey === 'available' || stateKey === 'updating' ? 'info' : ''
+        const title = stateKey === 'updating'
+          ? ('正在升级到 v' + (latest || '最新版本'))
+          : stateKey === 'checking'
+            ? '正在检查更新'
+            : stateKey === 'done'
+              ? '更新完成'
+              : stateKey === 'error'
+                ? (applyFailed ? '升级未完成' : '检查更新失败')
+                : stateKey === 'available'
+                  ? ('发现新版本' + (latest ? ' v' + latest : ''))
+                  : '当前已是最新版本'
+        const body = []
+        body.push(h('div', { className: 'ds-ha-update-hero', key: 'hero' },
+          h('div', { className: 'ds-ha-update-hero-side' },
+            h('div', { className: 'ds-ha-update-hero-label' }, '当前版本'),
+            h('div', { className: 'ds-ha-update-hero-num' }, current ? 'v' + current : '—'),
+          ),
+          h('span', { className: 'ds-ha-update-hero-arrow' }, '→'),
+          h('div', { className: 'ds-ha-update-hero-side right' },
+            h('div', { className: 'ds-ha-update-hero-label' }, '最新版本'),
+            h('div', { className: 'ds-ha-update-hero-num' + (available || done || applying ? ' is-new' : '') }, (checking && !available) ? '检查中…' : (latest ? 'v' + latest : '—')),
+          ),
+        ))
+        const metaParts = []
+        if (stateKey !== 'checking' && releaseDate) metaParts.push('发布日期 ' + releaseDate)
+        if (stateKey !== 'checking' && updateInfo && updateInfo.source) metaParts.push('来源 GitHub · ' + (updateInfo.source === 'raw' ? 'raw 回退' : 'API'))
+        if (metaParts.length) {
+          body.push(h('div', { className: 'ds-ha-update-meta', key: 'meta' }, metaParts.map((part, i) => h('span', { key: i }, part))))
+        }
+        if (stateKey === 'checking') {
+          body.push(h('div', { className: 'ds-ha-update-banner info', key: 'banner' },
+            h('span', { className: 'ds-ha-update-spinner' }),
+            h('div', { className: 'ds-ha-update-banner-text' }, '正在从 GitHub 检查最新版本，请稍候…'),
+          ))
+        } else if (stateKey === 'updating') {
+          body.push(h('div', { className: 'ds-ha-update-progress', key: 'progress' },
+            h('div', { className: 'ds-ha-update-progress-head' },
+              h('span', null, (updateInfo && updateInfo.message) || '正在从 GitHub 更新…'),
+              h('span', { className: 'ds-ha-update-progress-pct' }, progress + '%'),
+            ),
+            h('div', { className: 'ds-ha-update-progress-track' },
+              h('div', { className: 'ds-ha-update-progress-fill', style: { width: progress + '%' } }),
+            ),
+          ))
+        } else if (stateKey === 'done') {
+          const doneVersion = latest || current
+          body.push(h('div', { className: 'ds-ha-update-banner ok', key: 'done' },
+            h('span', { className: 'ds-ha-update-done-dot' }, '✓'),
+            h('div', { className: 'ds-ha-update-banner-text' },
+              h('div', null, '新版本 v' + doneVersion + ' 已安装，重启 DSH 后生效'),
+              h('div', { className: 'ds-ha-update-banner-sub' }, '当前运行中的窗口仍在使用旧版本代码，请完全退出并重新打开 DSH。项目数据与配置已保留。'),
+            ),
+          ))
+        } else if (stateKey === 'error') {
+          body.push(h('div', { className: 'ds-ha-update-banner err', key: 'err' },
+            h('div', { className: 'ds-ha-update-banner-text' }, errorText || '操作失败，请稍后重试'),
+          ))
+        } else if (stateKey === 'up_to_date') {
+          body.push(h('div', { className: 'ds-ha-update-banner ok', key: 'ok' },
+            h('span', { className: 'ds-ha-update-done-dot' }, '✓'),
+            h('div', { className: 'ds-ha-update-banner-text' },
+              h('div', null, '当前已是最新版本 v' + (latest || current)),
+              h('div', { className: 'ds-ha-update-banner-sub' }, '无需升级，可以继续使用当前版本。'),
+            ),
+          ))
+        }
+        if (stateKey === 'available') {
+          body.push(h('div', { className: 'ds-ha-update-block', key: 'notes' },
+            h('div', { className: 'ds-ha-update-block-head' },
+              h('span', { className: 'ds-ha-update-block-title' }, '本次更新内容'),
+              releaseUrl ? h('a', { className: 'ds-ha-update-link', href: releaseUrl, target: '_blank', rel: 'noreferrer' }, '查看完整更新日志 ↗') : null,
+            ),
+            releaseTitle ? h('div', { className: 'ds-ha-update-release-title' }, releaseTitle) : null,
+            releaseNotes.length
+              ? h('ul', { className: 'ds-ha-update-list' }, releaseNotes.map((note, idx) => h('li', { key: idx }, note)))
+              : h('div', { className: 'ds-ha-update-banner info', style: { marginTop: '6px' } },
+                h('div', { className: 'ds-ha-update-banner-text' }, '新版本' + (latest ? ' v' + latest : '') + ' 的详细变更请查看仓库 CHANGELOG.md。'),
+              ),
+          ))
+          body.push(h('div', { className: 'ds-ha-update-block', key: 'summary' },
+            h('div', { className: 'ds-ha-update-block-head' }, h('span', { className: 'ds-ha-update-block-title' }, '升级说明')),
+            h('ul', { className: 'ds-ha-update-list is-check' }, summary.map((item, idx) => h('li', { key: idx }, item))),
+          ))
+        }
+        let actions = null
+        if (stateKey === 'checking') {
+          actions = h('div', { className: 'ds-ha-update-actions', key: 'actions' },
+            h('span', { className: 'ds-ha-update-actions-note' }, '正在连接 GitHub 获取最新版本信息'),
+            h('button', { type: 'button', className: 'ds-ha-upgrade-btn', onClick: close }, '取消'),
+          )
+        } else if (stateKey === 'updating') {
+          actions = h('div', { className: 'ds-ha-update-actions', key: 'actions' },
+            h('span', { className: 'ds-ha-update-actions-note' }, '请保持 DSH 运行，升级完成后重启生效'),
+          )
+        } else if (stateKey === 'available') {
+          actions = h('div', { className: 'ds-ha-update-actions', key: 'actions' },
+            h('span', { className: 'ds-ha-update-actions-note' }, '更新完成后需要重启 DSH 生效'),
+            h('button', { type: 'button', className: 'ds-ha-upgrade-btn', onClick: close }, '暂不升级'),
+            h('button', { type: 'button', className: 'ds-ha-upgrade-btn primary', onClick: applyUpdate }, '立即升级'),
+          )
+        } else if (stateKey === 'done' || stateKey === 'up_to_date') {
+          actions = h('div', { className: 'ds-ha-update-actions', key: 'actions' },
+            h('span', { className: 'ds-ha-update-actions-note' }, stateKey === 'done' ? '更新已完成，随时可以重启 DSH' : ('检查时间 ' + (fmtShortDateTime(updateInfo && updateInfo.checked_at) || '刚刚'))),
+            h('button', { type: 'button', className: 'ds-ha-upgrade-btn primary', onClick: close }, '知道了'),
+          )
+        } else if (stateKey === 'error') {
+          actions = h('div', { className: 'ds-ha-update-actions', key: 'actions' },
+            h('span', { className: 'ds-ha-update-actions-note' }, applyFailed ? '原版本未被破坏，可稍后重试' : '请检查网络或 GitHub 访问后重试'),
+            h('button', { type: 'button', className: 'ds-ha-upgrade-btn', onClick: close }, '关闭'),
+            h('button', { type: 'button', className: 'ds-ha-upgrade-btn primary', onClick: applyFailed ? applyUpdate : checkUpdate }, applyFailed ? '重试升级' : '重试检查'),
+          )
+        } else {
+          actions = h('div', { className: 'ds-ha-update-actions', key: 'actions' },
+            h('button', { type: 'button', className: 'ds-ha-upgrade-btn', onClick: close }, '关闭'),
+            h('button', { type: 'button', className: 'ds-ha-upgrade-btn primary', onClick: checkUpdate }, '检查更新'),
+          )
+        }
+        return h('div', { className: 'ds-ha-modal-mask', onClick: close },
+          h('div', {
+            className: 'ds-ha-modal is-update',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '插件更新',
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'ds-ha-modal-head' },
+              h('div', { className: 'ds-ha-modal-heading' },
+                h('div', { className: 'ds-ha-modal-tags' },
+                  h(Tag, { tone: tagTone }, tagText),
+                  h('span', { className: 'ds-ha-panel-meta' }, 'dsh-armament 插件更新'),
+                ),
+                h('h3', { className: 'ds-ha-modal-title' }, title),
+              ),
+              applying ? null : h('button', { type: 'button', className: 'ds-ha-modal-close', onClick: close, 'aria-label': '关闭更新弹窗' }, '×'),
+            ),
+            h('div', { className: 'ds-ha-modal-body' }, body),
+            actions,
+          ),
+        )
+      }
+
       const updateCurrent = String((updateInfo && updateInfo.current_version) || (health && health.version) || '')
       const updateLatest = updateInfo && updateInfo.latest_version ? String(updateInfo.latest_version) : ''
       const updateChecking = Boolean(updateInfo && updateInfo.checking)
@@ -972,10 +1243,12 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
           button = h('button', { type: 'button', className: 'ds-ha-update-btn', disabled: true }, '检查中…')
         } else if (updateDone) {
           note = h('span', { className: 'ds-ha-update-note' }, (updateInfo && updateInfo.message) || '已更新，重启 DSH 后生效')
+          button = h('button', { type: 'button', className: 'ds-ha-update-btn', onClick: openUpdateDialog, title: '查看更新结果' }, '查看结果')
         } else if (updateAvailable) {
-          button = h('button', { type: 'button', className: 'ds-ha-update-btn primary', onClick: onUpdateAction, title: '从 GitHub 拉取最新版本并安装（重启 DSH 后生效）' }, '一键更新')
+          if (!updateFailed) note = h('span', { className: 'ds-ha-update-note' }, '发现新版本')
+          button = h('button', { type: 'button', className: 'ds-ha-update-btn primary', onClick: openUpdateDialog, title: '查看更新摘要并选择是否升级' }, '查看更新')
         } else {
-          button = h('button', { type: 'button', className: 'ds-ha-update-btn', onClick: onUpdateAction }, '检查更新')
+          button = h('button', { type: 'button', className: 'ds-ha-update-btn', onClick: checkUpdate }, '检查更新')
         }
         if (!note && updateFailed && !updateChecking) {
           note = h('span', { className: 'ds-ha-update-err', title: updateErrorText }, updateErrorText)
@@ -1055,6 +1328,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         ),
         renderFindingModal(),
         renderEventModal(),
+        renderUpdateModal(),
       )
     }
 

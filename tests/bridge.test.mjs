@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { ArmamentService, BridgeError, buildControlRequest, normalizeBaseUrl, normalizeSnapshot, workerPermissionCheck } from '../service.js'
 import { AutoDispatchManager, isClaimableIntent } from '../autodispatch.js'
-import { PluginUpdater, compareSemver, parseGitHubRepo } from '../updater.js'
+import { PluginUpdater, compareSemver, extractChangelogSection, parseGitHubRepo } from '../updater.js'
 import { apply as applyHost } from '../index.js'
 
 const TARGET_PATH = 'D:/fake-workspace/alpha-20261220'
@@ -283,12 +283,12 @@ test('Host plugin registers routes, proxies GET APIs, rejects unapproved POST ac
     assert.equal(h.status, 200)
     assert.equal(h.body.plugin, 'dsh-armament')
     assert.equal(h.body.ok, true)
-    assert.equal(h.body.version, '0.6.2')
+    assert.equal(h.body.version, '0.7.0')
 
     const upd = await readJson(await fetch(`${web.url}/api/armament/update`))
     assert.equal(upd.status, 200)
     assert.equal(upd.body.plugin, 'dsh-armament')
-    assert.equal(upd.body.current_version, '0.6.2')
+    assert.equal(upd.body.current_version, '0.7.0')
     assert.equal(upd.body.latest_version, '')
     assert.equal(upd.body.stale, true)
     const badUpd = await readJson(await fetch(`${web.url}/api/armament/update`, {
@@ -1073,6 +1073,28 @@ test('updater helpers: semver comparison and GitHub repository parsing', () => {
   assert.equal(parseGitHubRepo('https://example.com/dami-rice/Armament-dsh'), null)
 })
 
+test('extractChangelogSection parses target version heading, date and notes', () => {
+  const markdown = [
+    '# 更新日志',
+    '',
+    '## DSH 插件 0.7.01：不应匹配（2026-12-23）',
+    '- 错误内容',
+    '',
+    '## DSH 插件 0.7.0：更新确认弹窗与升级摘要（2026-12-21）',
+    '',
+    '- **更新弹窗**：展示 `CHANGELOG` 摘要与[链接](https://example.com)。',
+    '- 修复问题',
+    '',
+    '## DSH 插件 0.6.2：旧版本（2026-12-21）',
+    '- 旧内容',
+  ].join('\n')
+  const parsed = extractChangelogSection(markdown, '0.7.0')
+  assert.equal(parsed.title, '更新确认弹窗与升级摘要')
+  assert.equal(parsed.date, '2026-12-21')
+  assert.deepEqual(parsed.notes, ['更新弹窗：展示 CHANGELOG 摘要与链接。', '修复问题'])
+  assert.deepEqual(extractChangelogSection(markdown, '9.9.9'), { title: '', date: '', notes: [] })
+})
+
 test('PluginUpdater checks latest version via GitHub API and never stores the token', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-update-check-'))
   const packageRoot = join(dir, 'dsh-armament')
@@ -1083,6 +1105,17 @@ test('PluginUpdater checks latest version via GitHub API and never stores the to
     calls.push({ url: String(url), auth: init.headers?.authorization || '' })
     if (String(url).includes('/contents/package.json')) {
       return new Response(JSON.stringify({ name: 'dsh-armament', version: '0.7.0' }), { status: 200 })
+    }
+    if (String(url).includes('/contents/CHANGELOG.md')) {
+      return new Response([
+        '## DSH 插件 0.7.0：测试更新摘要（2026-12-22）',
+        '',
+        '- **新功能**：升级确认弹窗。',
+        '- 修复已知问题。',
+        '',
+        '## DSH 插件 0.6.2：旧版本（2026-12-21）',
+        '- 旧内容',
+      ].join('\n'), { status: 200 })
     }
     return new Response('not found', { status: 404 })
   }
@@ -1100,19 +1133,40 @@ test('PluginUpdater checks latest version via GitHub API and never stores the to
   assert.equal(before.stale, true)
 
   const after = await updater.check()
-  assert.equal(calls.length, 1)
+  assert.equal(calls.length, 2)
   assert.equal(calls[0].auth, 'Bearer TEST_TOKEN_MUST_NOT_LEAK')
   assert.match(calls[0].url, /https:\/\/api\.github\.com\/repos\/dami-rice\/Armament-dsh\/contents\/package\.json\?ref=main/)
+  assert.match(calls[1].url, /https:\/\/api\.github\.com\/repos\/dami-rice\/Armament-dsh\/contents\/CHANGELOG\.md\?ref=main/)
+  assert.equal(calls[1].auth, 'Bearer TEST_TOKEN_MUST_NOT_LEAK')
   assert.equal(after.current_version, '0.6.0')
   assert.equal(after.latest_version, '0.7.0')
   assert.equal(after.update_available, true)
   assert.equal(after.can_update, true)
   assert.equal(after.phase, 'available')
   assert.equal(after.stale, false)
+  assert.equal(after.release_title, '测试更新摘要')
+  assert.equal(after.release_date, '2026-12-22')
+  assert.deepEqual(after.release_notes, ['新功能：升级确认弹窗。', '修复已知问题。'])
+  assert.match(after.release_url, /https:\/\/github\.com\/dami-rice\/Armament-dsh\/blob\/main\/CHANGELOG\.md/)
+  assert.ok(Array.isArray(after.upgrade_summary) && after.upgrade_summary.some(line => line.includes('备份')))
 
   const saved = await readFile(join(dataDir, 'plugin-update.json'), 'utf8')
   assert.match(saved, /0\.7\.0/)
+  assert.match(saved, /测试更新摘要/)
+  assert.match(saved, /升级确认弹窗/)
   assert.equal(saved.includes('TEST_TOKEN_MUST_NOT_LEAK'), false)
+
+  const cached = new PluginUpdater({
+    packageRoot,
+    dataDir,
+    token: 'TEST_TOKEN_MUST_NOT_LEAK',
+    fetchImpl: async () => { throw new Error('cached status should not fetch') },
+    now: () => Date.parse('2026-12-21T00:01:00Z'),
+    checkTtlMs: 60000,
+  })
+  const cachedStatus = await cached.status()
+  assert.equal(cachedStatus.release_title, '测试更新摘要')
+  assert.deepEqual(cachedStatus.release_notes, ['新功能：升级确认弹窗。', '修复已知问题。'])
 })
 
 test('PluginUpdater falls back to raw.githubusercontent.com when GitHub API is unavailable', async () => {
@@ -1215,11 +1269,21 @@ test('PluginUpdater refuses to overwrite a Git development checkout', async () =
   assert.equal(pkg.version, '0.6.0')
 })
 
+test('client update flow uses confirmation modal with release summary and progress states', async () => {
+  const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
+  const client = await readFile(join(repoRoot, 'client.js'), 'utf8')
+  for (const needle of ['renderUpdateModal', '本次更新内容', '升级说明', '暂不升级', '立即升级', 'release_notes', 'upgrade_summary', '重试升级', '查看更新']) {
+    assert.ok(client.includes(needle), `client.js 缺少更新弹窗要素：${needle}`)
+  }
+  assert.equal(client.includes('onUpdateAction'), false)
+  assert.equal(client.includes('一键更新'), false)
+})
+
 test('single-package layout: root package bundles JS plugin + Python framework and excludes tests/caches', async () => {
   const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-armament')
-  assert.equal(pkg.version, '0.6.2')
+  assert.equal(pkg.version, '0.7.0')
   const files = pkg.files
   for (const required of ['index.js', 'service.js', 'updater.js', 'dashboard_host.js', 'autodispatch.js', 'tools.js', 'client.js', 'cordis.patch.yml', '*.py', 'dashboard']) {
     assert.ok(files.includes(required), `files 缺少 ${required}`)

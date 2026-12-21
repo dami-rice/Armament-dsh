@@ -123,6 +123,65 @@ export function parseGitCredentialOutput(output) {
   return ''
 }
 
+function stripMarkdownInline(text) {
+  return String(text || '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * 从仓库 CHANGELOG.md 中提取指定版本所在的章节（标题 / 日期 / 要点列表）。
+ * 用于面板更新确认弹窗展示“本次更新内容”；解析失败时返回空字段，不影响版本检查。
+ */
+export function extractChangelogSection(markdown, version) {
+  const rawVersion = String(version || '').trim().replace(/^v/i, '')
+  if (!rawVersion) return { title: '', date: '', notes: [] }
+  const escaped = rawVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const boundary = new RegExp(`(^|[^0-9.])v?${escaped}($|[^0-9.])`, 'i')
+  const lines = String(markdown || '').split(/\r?\n/)
+  let start = -1
+  let heading = ''
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = lines[i].match(/^##\s+(.+?)\s*$/)
+    if (match && boundary.test(match[1])) {
+      start = i
+      heading = match[1]
+      break
+    }
+  }
+  if (start < 0) return { title: '', date: '', notes: [] }
+  const body = []
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^#{1,2}\s+/.test(lines[i])) break
+    body.push(lines[i])
+  }
+  let title = heading
+  let date = ''
+  const dateMatch = title.match(/[（(](\d{4}-\d{2}-\d{2})[)）]\s*$/)
+  if (dateMatch) {
+    date = dateMatch[1]
+    title = title.slice(0, dateMatch.index).trim()
+  }
+  const versionMatch = title.match(new RegExp(`v?${escaped}`, 'i'))
+  if (versionMatch && versionMatch.index !== undefined) {
+    const remainder = title.slice(versionMatch.index + versionMatch[0].length).replace(/^[：:\-—\s]+/, '').trim()
+    if (remainder) title = remainder
+  }
+  const notes = []
+  for (const line of body) {
+    const match = line.match(/^\s*[-*]\s+(.+)$/)
+    if (!match) continue
+    const cleaned = stripMarkdownInline(match[1])
+    if (cleaned) notes.push(cleaned.length > 260 ? cleaned.slice(0, 257) + '…' : cleaned)
+    if (notes.length >= 8) break
+  }
+  return { title: stripMarkdownInline(title), date, notes }
+}
+
 function runCollect(command, args, { input = '', timeoutMs = 10000, env = process.env, cwd } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     let child
@@ -273,6 +332,10 @@ export class PluginUpdater {
     this._message = ''
     this._error = ''
     this._restartRequired = false
+    this._releaseTitle = ''
+    this._releaseDate = ''
+    this._releaseNotes = []
+    this._releaseUrl = ''
     this._checkPromise = null
     this._applyPromise = null
     this._tokenCache = undefined
@@ -293,6 +356,12 @@ export class PluginUpdater {
         this._checkedAt = typeof data.checked_at === 'string' ? data.checked_at : ''
         this._source = typeof data.source === 'string' ? data.source : ''
         this._repoSlug = typeof data.repo === 'string' ? data.repo : ''
+        this._releaseTitle = typeof data.release_title === 'string' ? data.release_title : ''
+        this._releaseDate = typeof data.release_date === 'string' ? data.release_date : ''
+        this._releaseNotes = Array.isArray(data.release_notes)
+          ? data.release_notes.filter(item => typeof item === 'string' && item.trim()).slice(0, 8)
+          : []
+        this._releaseUrl = typeof data.release_url === 'string' ? data.release_url : ''
       }
     } catch {}
   }
@@ -305,6 +374,10 @@ export class PluginUpdater {
         checked_at: this._checkedAt,
         source: this._source,
         repo: this._repoSlug,
+        release_title: this._releaseTitle,
+        release_date: this._releaseDate,
+        release_notes: this._releaseNotes,
+        release_url: this._releaseUrl,
       }, null, 2), 'utf8')
     } catch (error) {
       this.logger?.warn?.(`dsh-armament: 写入更新缓存失败：${error?.message || error}`)
@@ -456,6 +529,35 @@ export class PluginUpdater {
     return String(error?.message || error || '未知错误').slice(0, 300)
   }
 
+  async _fetchRemoteText(repo, filePath, token) {
+    const apiUrl = `https://api.github.com/repos/${repo.slug}/contents/${filePath}?ref=${encodeURIComponent(this.ref)}`
+    try {
+      const response = await this._request(apiUrl, {
+        token,
+        timeoutMs: 8000,
+        headers: {
+          accept: 'application/vnd.github.raw+json',
+          'x-github-api-version': '2022-11-28',
+        },
+      })
+      if (response.ok) return await response.text()
+    } catch {}
+    try {
+      const rawUrl = `https://raw.githubusercontent.com/${repo.slug}/${encodeURIComponent(this.ref)}/${filePath}`
+      const response = await this._request(rawUrl, { timeoutMs: 8000 })
+      if (response.ok) return await response.text()
+    } catch {}
+    return ''
+  }
+
+  async _fetchReleaseInfo(repo, token, version) {
+    const url = `${repo.webUrl}/blob/${encodeURIComponent(this.ref)}/CHANGELOG.md`
+    const text = await this._fetchRemoteText(repo, 'CHANGELOG.md', token)
+    if (!text) return { title: '', date: '', notes: [], url }
+    const section = extractChangelogSection(text, version)
+    return { ...section, url }
+  }
+
   async _runCheck() {
     this._progress = 15
     try {
@@ -470,6 +572,18 @@ export class PluginUpdater {
       this._source = latest.source
       this._error = ''
       this._restartRequired = false
+      this._releaseTitle = ''
+      this._releaseDate = ''
+      this._releaseNotes = []
+      this._releaseUrl = `${repo.webUrl}/blob/${encodeURIComponent(this.ref)}/CHANGELOG.md`
+      this._progress = 70
+      if (compareSemver(latest.version, meta.version) > 0) {
+        const release = await this._fetchReleaseInfo(repo, token, latest.version)
+        this._releaseTitle = release.title || ''
+        this._releaseDate = release.date || ''
+        this._releaseNotes = Array.isArray(release.notes) ? release.notes : []
+        this._releaseUrl = release.url || this._releaseUrl
+      }
       this._progress = 100
       this._phase = compareSemver(latest.version, meta.version) > 0 ? 'available' : 'up_to_date'
       this._message = this._phase === 'available'
@@ -658,6 +772,12 @@ export class PluginUpdater {
       else if (latest) message = updateAvailable ? `发现新版本 v${latest}` : `当前已是最新版本 v${current}`
       else message = '尚未检查最新版本'
     }
+    const upgradeSummary = [
+      latest ? `从 GitHub 官方仓库下载 v${latest} 源码包，并校验版本号与必要文件` : '从 GitHub 官方仓库下载最新源码包，并校验版本号与必要文件',
+      '安装前自动备份当前版本，安装失败将尝试回滚',
+      '只更新插件程序文件，保留项目数据、配置与会话绑定',
+      '安装完成后需完全退出并重启 DSH 才会生效',
+    ]
     return {
       ok: true,
       plugin: 'dsh-armament',
@@ -677,6 +797,11 @@ export class PluginUpdater {
       repo: repo?.slug || this._repoSlug || '',
       repo_url: repo?.webUrl || '',
       restart_required: this._restartRequired === true,
+      release_title: this._releaseTitle || '',
+      release_date: this._releaseDate || '',
+      release_notes: Array.isArray(this._releaseNotes) ? this._releaseNotes : [],
+      release_url: this._releaseUrl || (repo ? `${repo.webUrl}/blob/${encodeURIComponent(this.ref)}/CHANGELOG.md` : ''),
+      upgrade_summary: upgradeSummary,
       check_ttl_ms: this.checkTtlMs,
     }
   }
