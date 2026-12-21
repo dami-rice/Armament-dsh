@@ -283,12 +283,12 @@ test('Host plugin registers routes, proxies GET APIs, rejects unapproved POST ac
     assert.equal(h.status, 200)
     assert.equal(h.body.plugin, 'dsh-armament')
     assert.equal(h.body.ok, true)
-    assert.equal(h.body.version, '0.6.0')
+    assert.equal(h.body.version, '0.6.1')
 
     const upd = await readJson(await fetch(`${web.url}/api/armament/update`))
     assert.equal(upd.status, 200)
     assert.equal(upd.body.plugin, 'dsh-armament')
-    assert.equal(upd.body.current_version, '0.6.0')
+    assert.equal(upd.body.current_version, '0.6.1')
     assert.equal(upd.body.latest_version, '')
     assert.equal(upd.body.stale, true)
     const badUpd = await readJson(await fetch(`${web.url}/api/armament/update`, {
@@ -1128,6 +1128,8 @@ test('PluginUpdater downloads, validates, backs up and installs a newer GitHub t
     }),
   }
   for (const rel of UPDATER_REQUIRED_FILES) nextFiles[rel] = `new:${rel}`
+  nextFiles['tests/should-not-install.test.mjs'] = 'should be skipped'
+  nextFiles['.gitignore'] = 'should be skipped'
   const archive = makeTarGz('dami-rice-Armament-dsh-abc1234', nextFiles)
   const calls = []
   const fetchImpl = async (url, init = {}) => {
@@ -1155,6 +1157,8 @@ test('PluginUpdater downloads, validates, backs up and installs a newer GitHub t
   assert.equal(installed.version, '0.7.0')
   assert.equal(await readFile(join(packageRoot, 'index.js'), 'utf8'), 'new:index.js')
   assert.equal(await readFile(join(packageRoot, 'dashboard', 'server.py'), 'utf8'), 'new:dashboard/server.py')
+  assert.equal(existsSync(join(packageRoot, 'tests')), false)
+  assert.equal(existsSync(join(packageRoot, '.gitignore')), false)
   const backup = JSON.parse(await readFile(join(dataDir, 'updates', 'backup', 'package.json'), 'utf8'))
   assert.equal(backup.version, '0.6.0')
 
@@ -1191,7 +1195,7 @@ test('single-package layout: root package bundles JS plugin + Python framework a
   const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-armament')
-  assert.equal(pkg.version, '0.6.0')
+  assert.equal(pkg.version, '0.6.1')
   const files = pkg.files
   for (const required of ['index.js', 'service.js', 'updater.js', 'dashboard_host.js', 'autodispatch.js', 'tools.js', 'client.js', 'cordis.patch.yml', '*.py', 'dashboard']) {
     assert.ok(files.includes(required), `files 缺少 ${required}`)

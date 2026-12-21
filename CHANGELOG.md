@@ -1,9 +1,17 @@
+## DSH 插件 0.6.1：公开仓库、免责声明与 DSH 专用介绍（2026-12-21）
+
+- **公开仓库**：`dami-rice/Armament-dsh` 设为公开仓库，并同步 DSH 专用的 GitHub 仓库描述与主题标签；公开状态下面板检查与一键更新无需配置 Token，私有 fork 仍支持 `githubToken` / 本机 Git 凭据。
+- **免责声明**：README、`docs/DSH_PLUGIN.md`、`package.json` 描述与 GitHub 仓库介绍统一加入“仅允许用于已获明确授权的安全测试、漏洞复现与防御研究，严禁未授权非法测试，违规后果自负”的声明。
+- **重写 DSH 专用 README**：首页介绍不再复用纯 Armament 通用框架文案，改为围绕 DSH 会话级项目隔离、Router/Worker 原生预设、DSH 工具链、Worker 回写与发现入账、原生审批与权限预检、宿主自动派单、单包托管仪表盘、会话控制台和面板一键更新展开。
+- **在线更新净化**：`updater.js` 从 GitHub 源码 tarball 覆盖安装时跳过 `tests/`、`__pycache__/`、`.git`、`.gitignore` 等开发文件，保持安装目录与 npm 单包白名单一致。
+- 版本号对齐：`package.json` / `PLUGIN_VERSION` = `0.6.1`；回归测试 20/20 通过。
+
 ## DSH 插件 0.6.0：面板内版本检查与一键更新（2026-12-21）
 
 - **新增 `updater.js`**：`PluginUpdater` 负责解析 GitHub 仓库、检查远程 `package.json` 版本、解析 GitHub Token（配置 → 环境变量 → 本机 `git credential fill`，仅内存使用不落盘）、下载并解压 tarball、校验新包、备份当前版本并覆盖安装；更新状态缓存在 `~/.dsh/armament/plugin-update.json`（不含 Token）。
 - **新增 Host 路由**：`GET /api/armament/update` 返回当前版本、最新版本、是否可更新、阶段/进度/错误/是否需要重启等状态；`POST /api/armament/update` 支持 `{action:"check"|"apply"}` 异步触发检查或安装。
 - **控制台面板入口**：`client.js` 标题右侧上方新增版本胶囊，显示「当前 vX → 最新 vY」；有更新时显示「一键更新」，更新中显示进度，完成后提示「重启 DSH 后生效」；进入面板时若缓存过期自动检查一次。
-- **安全与回滚**：GitHub Token 不写入日志/缓存/API 响应；拒绝覆盖带 `.git` 的开发源码目录；安装前备份到 `~/.dsh/armament/updates/backup`，安装失败自动尝试回滚。
+- **安全与回滚**：GitHub Token 不写入日志/缓存/API 响应；拒绝覆盖带 `.git` 的开发源码目录；安装前备份到 `~/.dsh/armament/updates/backup`，安装失败自动尝试回滚；从 GitHub 源码 tarball 覆盖时跳过 `tests/`、`__pycache__/`、`.git`、`.gitignore` 等开发文件，保持安装目录纯净。
 - **新增配置**：`gitPath`、`tarPath`、`updateRepo`、`updateRef`、`githubToken`、`updateCheckTtlMs`。版本号对齐：`package.json` / `PLUGIN_VERSION` = `0.6.0`，`files` 白名单加入 `updater.js`。
 - **回归测试**：新增 semver/GitHub 地址解析、检查缓存不泄露 Token、tarball 下载校验备份安装与回滚路径、开发目录拒绝更新、Host 更新路由等测试（20/20 通过）。
 

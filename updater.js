@@ -20,6 +20,7 @@ const execFileAsync = promisify(execFile)
 const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_REF = 'main'
 const DEFAULT_CHECK_TTL_MS = 6 * 60 * 60 * 1000
+const INSTALL_SKIP_NAMES = new Set(['.git', '.gitignore', '__pycache__', 'tests', 'tests_archive', 'archive', 'artifacts', 'eval', 'lab'])
 const REQUIRED_PACKAGE_FILES = [
   'index.js',
   'client.js',
@@ -503,11 +504,11 @@ export class PluginUpdater {
   async _backupCurrent() {
     await rm(this.backupDir, { recursive: true, force: true })
     await mkdir(dirname(this.backupDir), { recursive: true })
-    await copyTree(this.packageRoot, this.backupDir, { skipNames: new Set(['.git', '__pycache__']) })
+    await copyTree(this.packageRoot, this.backupDir, { skipNames: INSTALL_SKIP_NAMES })
   }
 
   async _replacePackageFiles(sourceDir) {
-    await copyTree(sourceDir, this.packageRoot, { skipNames: new Set(['.git', '__pycache__']) })
+    await copyTree(sourceDir, this.packageRoot, { skipNames: INSTALL_SKIP_NAMES })
   }
 
   async _runApply() {

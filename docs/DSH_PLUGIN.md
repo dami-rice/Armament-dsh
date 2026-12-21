@@ -5,21 +5,31 @@
 <h1 align="center">dsh-armament · DSH 插件</h1>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.6.0-7C3AED?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.6.1-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <a href="../README.md"><b>← 返回 Armament 主文档</b></a>
 </p>
 
-DeepSeek Harness（DSH）插件：把内置的 Armament Python 框架与本地仪表盘接入 DSH，单包安装后即可在对话里创建独立项目、创建初始意图、派发 Worker，并提供会话内全中文态势视图与受控工具。
+DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与本地仪表盘接入 DSH，单包安装后即可在对话里创建独立项目、创建初始意图、派发 Worker，并提供会话内全中文态势视图与受控工具。
 
-> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新。
+> **免责声明**：本项目（含插件与内置 Armament 框架）仅允许用于已获得明确授权的安全测试、漏洞复现、防御研究与教学靶场；严禁任何未授权扫描、探测、入侵、攻击、数据窃取或破坏行为。使用者应自行确认测试授权与行为合规，因违规或滥用造成的一切后果由使用者自行承担，项目作者与贡献者不承担任何责任。
+
+> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新。
+
+## 0.6.1：公开仓库、免责声明与 DSH 专用介绍（2026-12-21）
+
+- **公开仓库**：`dami-rice/Armament-dsh` 设为公开仓库；面板检查与一键更新在公开状态下无需 Token（私有 fork 仍支持 `githubToken` 或本机 Git 凭据）。
+- **免责声明**：README、插件文档、包描述与 GitHub 仓库介绍统一加入“仅限已获明确授权的安全测试，禁止未授权非法测试，违规后果自负”的声明。
+- **DSH 专用 README**：重写仓库首页介绍，围绕 DSH 会话隔离、Router/Worker 预设、工具链、Worker 回写、原生审批、宿主自动派单、单包仪表盘与面板一键更新展开，不再直接复用纯 Armament 框架的通用宿主介绍。
+- **在线更新净化**：从 GitHub 源码 tarball 覆盖安装时跳过 `tests/`、`__pycache__/`、`.git`、`.gitignore` 等开发文件，与 npm 单包白名单保持一致。
+- 版本号对齐：`package.json` / `PLUGIN_VERSION` 均为 `0.6.1`。
 
 ## 0.6.0：面板内版本检查与一键更新（2026-12-21）
 
 - **面板入口**：Armament 控制台标题右侧上方新增版本区域，显示「当前 vX → 最新 vY」；有更新时按钮为「一键更新」，已是最新时为「检查更新」，检查/更新中显示进度并禁用按钮；检查结果缓存默认 6 小时，过期后打开面板自动检查一次。
-- **更新来源**：从仓库 `package.json` 的 `repository`（或 `updateRepo`）解析 GitHub 仓库，通过 GitHub API 读取 `updateRef`（默认 `main`）上的 `package.json` 版本并比较 semver；私有仓库优先用插件配置 `githubToken` / 环境变量 `ARMAMENT_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN`，未配置时调用本机 `git credential fill` 读取已保存的 GitHub 凭据。Token 只在内存中使用，不写入状态文件、日志或 API 响应。
-- **下载与安装**：点击「一键更新」后异步下载 GitHub tarball 到临时目录，用系统 `tar` 解压并校验包名/版本/必要文件；将当前插件目录备份到 `~/.dsh/armament/updates/backup`，再覆盖安装插件目录；安装失败时尝试从备份回滚并返回中文错误；完成后提示「重启 DSH 后生效」。
+- **更新来源**：从仓库 `package.json` 的 `repository`（或 `updateRepo`）解析 GitHub 仓库，通过 GitHub API / raw 读取 `updateRef`（默认 `main`）上的 `package.json` 版本并比较 semver；公开仓库无需 Token，私有 fork 或 API 限流场景优先用插件配置 `githubToken` / 环境变量 `ARMAMENT_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN`，未配置时调用本机 `git credential fill` 读取已保存的 GitHub 凭据。Token 只在内存中使用，不写入状态文件、日志或 API 响应。
+- **下载与安装**：点击「一键更新」后异步下载 GitHub tarball 到临时目录，用系统 `tar` 解压并校验包名/版本/必要文件；将当前插件目录备份到 `~/.dsh/armament/updates/backup`，再覆盖安装插件目录（跳过 `tests/`、`__pycache__/`、`.git`、`.gitignore` 等开发文件）；安装失败时尝试从备份回滚并返回中文错误；完成后提示「重启 DSH 后生效」。
 - **开发目录保护**：如果插件目录存在 `.git`（运行自 Git 源码仓库），拒绝在线覆盖更新，避免破坏开发工作树。
 - **新增路由**：`GET /api/armament/update` 返回当前更新状态；`POST /api/armament/update` 接收 `{action:"check"|"apply"}`，异步执行，客户端轮询 `/api/armament/update` 获取进度。更新状态缓存在 `~/.dsh/armament/plugin-update.json`（只含版本号/检查时间/来源/仓库，不含 Token）。
 - **配置项**：`gitPath`（本机 git 路径，不在 PATH 中时指定）、`tarPath`、`updateRepo`、`updateRef`、`githubToken`、`updateCheckTtlMs`；运行依赖系统 `tar`（Windows 10+ 自带 bsdtar）和访问 GitHub 的网络。
@@ -40,7 +50,7 @@ DeepSeek Harness（DSH）插件：把内置的 Armament Python 框架与本地�
 1. 先**完全退出 DSH Desktop**，再在终端安装（或直接用 DSH 插件页安装本地路径 / tarball）：
    ```powershell
    dsh plugin --profile desktop add <npm 包名或本地绝对路径>
-   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.6.0.tgz
+   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.6.1.tgz
    ```
 2. 重启 DSH Desktop，进入「Armament 指挥台」会话或打开 Armament 页签。
 3. 首次调用工具/页签时，插件自动复用已有仪表盘或拉起内置仪表盘；无需配置 `frameworkDir` / `pythonPath`。
@@ -171,7 +181,7 @@ DeepSeek Harness（DSH）插件：把内置的 Armament Python 框架与本地�
     # tarPath: C:\Windows\System32\tar.exe # 默认自动查找系统 tar
     # updateRepo: https://github.com/dami-rice/Armament-dsh.git # 默认取 package.json.repository
     # updateRef: main
-    # githubToken: ...                    # 私有仓库 Token；也可用环境变量 ARMAMENT_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN
+    # githubToken: ...                    # 私有 fork 或 API 限流时可选；公开仓库无需 Token（也可用 ARMAMENT_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN）
     # updateCheckTtlMs: 21600000          # 版本检查缓存时长，默认 6 小时
 ```
 
@@ -193,7 +203,7 @@ npm pack --dry-run --json    # 确认包含 body.py/dashboard/ 且不含 tests_v
 ## 当前版本限制（P1 待补）
 
 - 当前实现是可安装、可验证的首版：真实仪表盘快照、全中文视图、工具注册、Worker 派生、按会话绑定项目、宿主条件触发自动派单、带审批的白名单控制动作已打通。
-- 0.5.0 方案 A 已完成单包合并与自动拉起仪表盘；0.6.0 增加面板内版本检查与一键更新（在线覆盖更新需重启 DSH 生效，依赖系统 `tar` 与 GitHub 网络，私有仓库需本机 Git 凭据或配置 Token）。仍依赖目标机器有 Python 3.8+。跨平台便携 Python 运行时（方案 B，真正零系统 Python 依赖）尚未实现，`dashboard_host.js` 已预留 `runtime/<platform>-<arch>/` 候选路径。
+- 0.5.0 方案 A 已完成单包合并与自动拉起仪表盘；0.6.0 增加面板内版本检查与一键更新（在线覆盖更新需重启 DSH 生效，依赖系统 `tar` 与 GitHub 网络；仓库公开后无需 Token，私有 fork 可配置 `githubToken` 或本机 Git 凭据）；0.6.1 公开仓库、补充免责声明并重写 DSH 专用首页介绍。仍依赖目标机器有 Python 3.8+。跨平台便携 Python 运行时（方案 B，真正零系统 Python 依赖）尚未实现，`dashboard_host.js` 已预留 `runtime/<platform>-<arch>/` 候选路径。
 - 已在 DSH 0.3.0-rc.4 实测：`Armament 指挥台` / `Armament Worker` 预设挂载、`armament_health` 工具、`armament_worker_run` 派生 Worker、`armament_action` 原生确认弹窗（取消分支不发送写请求）、会话 `Armament` 页签渲染真实快照。
 - 自动派单依赖 DSH 宿主运行和宿主 Schedule 服务；DSH 关闭时不巡检。每会话的自动派单任务本身保留每天一次的兜底触发，若当天队列为空会唤醒一次 Router 做空检查。
 - 完整事件网关（SSE 事件持久化/断线重放、多 Worker 对账、完整投递留痕）、Worker 崩溃/跨进程冷恢复、宿主内 token 换取全链路、原生 approval 深度整合和页面内控制按钮仍属于后续迭代。
