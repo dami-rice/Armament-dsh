@@ -5,7 +5,7 @@
 <h1 align="center">dsh-armament · DSH 插件</h1>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.6.1-7C3AED?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.6.2-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <a href="../README.md"><b>← 返回 Armament 主文档</b></a>
@@ -15,7 +15,13 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 
 > **免责声明**：本项目（含插件与内置 Armament 框架）仅允许用于已获得明确授权的安全测试、漏洞复现、防御研究与教学靶场；严禁任何未授权扫描、探测、入侵、攻击、数据窃取或破坏行为。使用者应自行确认测试授权与行为合规，因违规或滥用造成的一切后果由使用者自行承担，项目作者与贡献者不承担任何责任。
 
-> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新。
+> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload。
+
+## 0.6.2：公开更新通道容错与文档版本（2026-12-21）
+
+- **API 优先 + 双通道回退**：版本检查优先请求 `api.github.com/.../contents/package.json`（公开仓库匿名可访问，私有 fork 自动携带 Token），仅在 API 失败或限流时回退 `raw.githubusercontent.com`；更新包下载优先 `api.github.com/.../tarball/<ref>`，失败时回退 `codeload.github.com`，提高公开仓库在 raw/codeload 偶发超时网络下的可用性。
+- **其余同 0.6.1**：公开仓库、免责声明、DSH 专用 README、在线更新跳过 `tests/` 等开发文件。
+- 版本号对齐：`package.json` / `PLUGIN_VERSION` 均为 `0.6.2`。
 
 ## 0.6.1：公开仓库、免责声明与 DSH 专用介绍（2026-12-21）
 
@@ -50,7 +56,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 1. 先**完全退出 DSH Desktop**，再在终端安装（或直接用 DSH 插件页安装本地路径 / tarball）：
    ```powershell
    dsh plugin --profile desktop add <npm 包名或本地绝对路径>
-   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.6.1.tgz
+   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.6.2.tgz
    ```
 2. 重启 DSH Desktop，进入「Armament 指挥台」会话或打开 Armament 页签。
 3. 首次调用工具/页签时，插件自动复用已有仪表盘或拉起内置仪表盘；无需配置 `frameworkDir` / `pythonPath`。
@@ -203,7 +209,7 @@ npm pack --dry-run --json    # 确认包含 body.py/dashboard/ 且不含 tests_v
 ## 当前版本限制（P1 待补）
 
 - 当前实现是可安装、可验证的首版：真实仪表盘快照、全中文视图、工具注册、Worker 派生、按会话绑定项目、宿主条件触发自动派单、带审批的白名单控制动作已打通。
-- 0.5.0 方案 A 已完成单包合并与自动拉起仪表盘；0.6.0 增加面板内版本检查与一键更新（在线覆盖更新需重启 DSH 生效，依赖系统 `tar` 与 GitHub 网络；仓库公开后无需 Token，私有 fork 可配置 `githubToken` 或本机 Git 凭据）；0.6.1 公开仓库、补充免责声明并重写 DSH 专用首页介绍。仍依赖目标机器有 Python 3.8+。跨平台便携 Python 运行时（方案 B，真正零系统 Python 依赖）尚未实现，`dashboard_host.js` 已预留 `runtime/<platform>-<arch>/` 候选路径。
+- 0.5.0 方案 A 已完成单包合并与自动拉起仪表盘；0.6.0 增加面板内版本检查与一键更新（在线覆盖更新需重启 DSH 生效，依赖系统 `tar` 与 GitHub 网络；仓库公开后无需 Token，私有 fork 可配置 `githubToken` 或本机 Git 凭据）；0.6.1 公开仓库、补充免责声明并重写 DSH 专用首页介绍；0.6.2 更新通道改为 GitHub API 优先并保留 raw / codeload 回退。仍依赖目标机器有 Python 3.8+。跨平台便携 Python 运行时（方案 B，真正零系统 Python 依赖）尚未实现，`dashboard_host.js` 已预留 `runtime/<platform>-<arch>/` 候选路径。
 - 已在 DSH 0.3.0-rc.4 实测：`Armament 指挥台` / `Armament Worker` 预设挂载、`armament_health` 工具、`armament_worker_run` 派生 Worker、`armament_action` 原生确认弹窗（取消分支不发送写请求）、会话 `Armament` 页签渲染真实快照。
 - 自动派单依赖 DSH 宿主运行和宿主 Schedule 服务；DSH 关闭时不巡检。每会话的自动派单任务本身保留每天一次的兜底触发，若当天队列为空会唤醒一次 Router 做空检查。
 - 完整事件网关（SSE 事件持久化/断线重放、多 Worker 对账、完整投递留痕）、Worker 崩溃/跨进程冷恢复、宿主内 token 换取全链路、原生 approval 深度整合和页面内控制按钮仍属于后续迭代。

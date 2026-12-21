@@ -1,3 +1,11 @@
+## DSH 插件 0.6.2：公开更新通道容错（2026-12-21）
+
+- **版本检查 API 优先**：`updater.js` 优先请求 `api.github.com/repos/<owner>/<repo>/contents/package.json?ref=<ref>`（公开仓库匿名可用，私有 fork 自动带 Token）；API 不可用或限流时回退 `raw.githubusercontent.com`，不再在 raw 偶发超时时直接失败。
+- **更新包双通道下载**：优先下载 `api.github.com/repos/<owner>/<repo>/tarball/<ref>`（跟随重定向到 codeload），失败时回退直接请求 `codeload.github.com/.../tar.gz/refs/heads/<ref>`。
+- 新增测试：覆盖 GitHub API 503 时自动回退 raw 的检查路径；匿名公开仓库检查与更新实测通过（无需 Token，安装后不含 `tests/`）。
+- 回归测试：21/21 通过（在 0.6.1 的 20 项基础上新增 raw 回退测试）。
+- 版本号对齐：`package.json` / `PLUGIN_VERSION` = `0.6.2`。
+
 ## DSH 插件 0.6.1：公开仓库、免责声明与 DSH 专用介绍（2026-12-21）
 
 - **公开仓库**：`dami-rice/Armament-dsh` 设为公开仓库，并同步 DSH 专用的 GitHub 仓库描述与主题标签；公开状态下面板检查与一键更新无需配置 Token，私有 fork 仍支持 `githubToken` / 本机 Git 凭据。

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.6.1-7C3AED?style=flat-square">
+  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.6.2-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="update" src="https://img.shields.io/badge/%E6%9B%B4%E6%96%B0-%E9%9D%A2%E6%9D%BF%E4%B8%80%E9%94%AE%E5%8D%87%E7%BA%A7-22C55E?style=flat-square">
@@ -31,7 +31,7 @@
 
 ---
 
-> **项目状态**：`dsh-armament` **0.6.1**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；纯框架仓库见 [`dami-rice/Armament`](https://github.com/dami-rice/Armament)。
+> **项目状态**：`dsh-armament` **0.6.2**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；纯框架仓库见 [`dami-rice/Armament`](https://github.com/dami-rice/Armament)。
 
 ## 免责声明
 
@@ -83,8 +83,8 @@ git clone https://github.com/dami-rice/Armament-dsh.git
 dsh plugin --profile desktop add D:\path\to\Armament-dsh
 
 # 方式 B：使用 npm pack 产物或发布 tarball
-npm pack                              # 产出 dsh-armament-0.6.1.tgz，不含 tests/缓存/运行数据
-dsh plugin --profile desktop add D:\path\to\dsh-armament-0.6.1.tgz
+npm pack                              # 产出 dsh-armament-0.6.2.tgz，不含 tests/缓存/运行数据
+dsh plugin --profile desktop add D:\path\to\dsh-armament-0.6.2.tgz
 ```
 
 3. 重启 DSH Desktop，新建对话并选择 **「Armament 指挥台」** 预设；需要 Worker 执行具体测试时，将输入框底部访问模式切换为 **「完全权限」**。
@@ -116,11 +116,11 @@ dsh plugin --profile desktop add D:\path\to\dsh-armament-0.6.1.tgz
 
 ## 面板内检查与一键更新
 
-- 控制台标题右侧显示版本区域：`当前 v0.6.1 → 最新 vX.Y.Z`。
+- 控制台标题右侧显示版本区域：`当前 v0.6.2 → 最新 vX.Y.Z`。
 - 进入面板时若检查缓存超过 TTL（默认 6 小时）会自动检查一次；已是最新时显示「检查更新」，有更新时显示蓝色「一键更新」。
 - 点击「一键更新」后：
-  1. 通过 GitHub API / raw 读取仓库 `updateRef`（默认 `main`）的 `package.json` 版本并做 semver 比较；
-  2. 下载仓库 tarball 到临时目录，用系统 `tar` 解压并校验包名、版本与必要文件；
+  1. 优先通过 GitHub API（不可用时回退 raw）读取仓库 `updateRef`（默认 `main`）的 `package.json` 版本并做 semver 比较；
+  2. 优先从 GitHub API 下载仓库 tarball（失败时回退 codeload）到临时目录，用系统 `tar` 解压并校验包名、版本与必要文件；
   3. 将当前插件目录备份到 `~/.dsh/armament/updates/backup`；
   4. 覆盖安装新版本文件（跳过 `tests/`、`__pycache__/`、`.git`、`.gitignore` 等开发文件）；
   5. 提示「重启 DSH 后生效」。重启 DSH 后加载新版本 Host/Client 代码。
@@ -213,7 +213,7 @@ npm test
 node --check index.js; node --check service.js; node --check updater.js; node --check dashboard_host.js; node --check autodispatch.js; node --check tools.js; node --check client.js
 ```
 
-DSH 桥接与 updater 回归共 20 项：路由代理、会话隔离、项目创建、初始意图、Worker 回写、自动派单、版本比较、GitHub 仓库解析、检查缓存不泄露 Token、tarball 下载校验/备份/安装、开发目录保护等。
+DSH 桥接与 updater 回归共 21 项：路由代理、会话隔离、项目创建、初始意图、Worker 回写、自动派单、版本比较、GitHub 仓库解析、检查缓存不泄露 Token、API 失败回退 raw、tarball 下载校验/备份/安装、开发目录保护等。
 
 ---
 
@@ -244,5 +244,5 @@ DSH 桥接与 updater 回归共 20 项：路由代理、会话隔离、项目创
 ---
 
 <p align="center">
-  <sub>dsh-armament 0.6.1 · DeepSeek Harness 专用插件 · 仅限已获授权的安全测试与防御研究</sub>
+  <sub>dsh-armament 0.6.2 · DeepSeek Harness 专用插件 · 仅限已获授权的安全测试与防御研究</sub>
 </p>

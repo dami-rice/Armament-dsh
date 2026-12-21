@@ -415,10 +415,12 @@ export class PluginUpdater {
   }
 
   async _fetchLatestVersion(repo, token) {
-    if (token) {
-      const url = `https://api.github.com/repos/${repo.slug}/contents/package.json?ref=${encodeURIComponent(this.ref)}`
-      const response = await this._request(url, {
+    const apiUrl = `https://api.github.com/repos/${repo.slug}/contents/package.json?ref=${encodeURIComponent(this.ref)}`
+    let apiError = null
+    try {
+      const response = await this._request(apiUrl, {
         token,
+        timeoutMs: 15000,
         headers: {
           accept: 'application/vnd.github.raw+json',
           'x-github-api-version': '2022-11-28',
@@ -427,20 +429,27 @@ export class PluginUpdater {
       if (response.ok) {
         return this._parseRemotePackage(await response.text(), 'github-api')
       }
-      if (response.status === 401) throw new UpdaterError('UPDATE_AUTH_FAILED', 'GitHub Token 无效或已过期')
-      if (response.status === 403) throw new UpdaterError('UPDATE_AUTH_FAILED', 'GitHub 拒绝访问（请检查 Token 权限或 API 限流）')
-      if (response.status === 404) throw new UpdaterError('UPDATE_REPO_NOT_FOUND', `GitHub 仓库或分支不存在：${repo.slug}@${this.ref}`)
-      throw new UpdaterError('UPDATE_HTTP_ERROR', `GitHub 返回 HTTP ${response.status}`)
+      if (response.status === 401) apiError = new UpdaterError('UPDATE_AUTH_FAILED', 'GitHub Token 无效或已过期')
+      else if (response.status === 403) apiError = new UpdaterError('UPDATE_AUTH_FAILED', 'GitHub 拒绝访问（请检查 Token 权限或 API 限流）')
+      else if (response.status === 404) apiError = new UpdaterError('UPDATE_REPO_NOT_FOUND', `GitHub 仓库或分支不存在：${repo.slug}@${this.ref}`)
+      else apiError = new UpdaterError('UPDATE_HTTP_ERROR', `GitHub 返回 HTTP ${response.status}`)
+    } catch (error) {
+      apiError = error
     }
+
+    // 公开仓库匿名访问 / API 限流时的备用通道。
     const rawUrl = `https://raw.githubusercontent.com/${repo.slug}/${encodeURIComponent(this.ref)}/package.json`
-    const response = await this._request(rawUrl, { timeoutMs: 15000 })
-    if (response.ok) {
-      return this._parseRemotePackage(await response.text(), 'raw')
+    try {
+      const response = await this._request(rawUrl, { timeoutMs: 15000 })
+      if (response.ok) return this._parseRemotePackage(await response.text(), 'raw')
+      if (response.status === 404) {
+        throw new UpdaterError('UPDATE_AUTH_REQUIRED', '无法读取远程版本：仓库不存在，或为私有仓库，需要 GitHub Token 或本机 Git 凭据（可配置 githubToken / gitPath）')
+      }
+      throw new UpdaterError('UPDATE_HTTP_ERROR', `GitHub 返回 HTTP ${response.status}`)
+    } catch (error) {
+      if (error?.code === 'UPDATE_AUTH_REQUIRED') throw error
+      throw apiError || error
     }
-    if (response.status === 404) {
-      throw new UpdaterError('UPDATE_AUTH_REQUIRED', '无法读取远程版本：仓库可能是私有的，需要 GitHub Token 或本机 Git 凭据（可配置 githubToken / gitPath）')
-    }
-    throw new UpdaterError('UPDATE_HTTP_ERROR', `GitHub 返回 HTTP ${response.status}`)
   }
 
   _errorText(error) {
@@ -540,21 +549,42 @@ export class PluginUpdater {
       this._progress = 25
       tempDir = await mkdtemp(join(tmpdir(), 'dsh-armament-update-'))
       const archivePath = join(tempDir, 'source.tar.gz')
-      const url = token
-        ? `https://api.github.com/repos/${repo.slug}/tarball/${encodeURIComponent(this.ref)}`
-        : `https://codeload.github.com/${repo.slug}/tar.gz/refs/heads/${encodeURIComponent(this.ref)}`
-      const response = await this._request(url, {
-        token,
-        timeoutMs: 120000,
-        headers: { accept: 'application/vnd.github+json' },
-      })
-      if (!response.ok) {
-        if (response.status === 401 || response.status === 403) throw new UpdaterError('UPDATE_AUTH_FAILED', 'GitHub 拒绝下载更新包（请检查 Token 权限）')
-        if (response.status === 404) throw new UpdaterError('UPDATE_REPO_NOT_FOUND', `GitHub 仓库或分支不存在：${repo.slug}@${this.ref}`)
-        throw new UpdaterError('UPDATE_DOWNLOAD_FAILED', `下载更新包失败：HTTP ${response.status}`)
+      const downloadUrls = [
+        `https://api.github.com/repos/${repo.slug}/tarball/${encodeURIComponent(this.ref)}`,
+        `https://codeload.github.com/${repo.slug}/tar.gz/refs/heads/${encodeURIComponent(this.ref)}`,
+      ]
+      let buffer = null
+      let downloadError = null
+      for (const url of downloadUrls) {
+        try {
+          const response = await this._request(url, {
+            token,
+            timeoutMs: 120000,
+            headers: { accept: 'application/vnd.github+json' },
+          })
+          if (response.ok) {
+            const data = Buffer.from(await response.arrayBuffer())
+            if (!data.length) {
+              downloadError = new UpdaterError('UPDATE_DOWNLOAD_FAILED', '下载到的更新包为空')
+              continue
+            }
+            buffer = data
+            break
+          }
+          if (response.status === 401 || response.status === 403) {
+            downloadError = new UpdaterError('UPDATE_AUTH_FAILED', 'GitHub 拒绝下载更新包（请检查 Token 权限或 API 限流）')
+            continue
+          }
+          if (response.status === 404) {
+            downloadError = new UpdaterError('UPDATE_REPO_NOT_FOUND', `GitHub 仓库或分支不存在：${repo.slug}@${this.ref}`)
+            continue
+          }
+          downloadError = new UpdaterError('UPDATE_DOWNLOAD_FAILED', `下载更新包失败：HTTP ${response.status}`)
+        } catch (error) {
+          downloadError = error
+        }
       }
-      const buffer = Buffer.from(await response.arrayBuffer())
-      if (!buffer.length) throw new UpdaterError('UPDATE_DOWNLOAD_FAILED', '下载到的更新包为空')
+      if (!buffer) throw downloadError || new UpdaterError('UPDATE_DOWNLOAD_FAILED', '下载更新包失败')
       await writeFile(archivePath, buffer)
 
       this._message = '正在解压并校验更新包…'

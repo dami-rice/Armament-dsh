@@ -283,12 +283,12 @@ test('Host plugin registers routes, proxies GET APIs, rejects unapproved POST ac
     assert.equal(h.status, 200)
     assert.equal(h.body.plugin, 'dsh-armament')
     assert.equal(h.body.ok, true)
-    assert.equal(h.body.version, '0.6.1')
+    assert.equal(h.body.version, '0.6.2')
 
     const upd = await readJson(await fetch(`${web.url}/api/armament/update`))
     assert.equal(upd.status, 200)
     assert.equal(upd.body.plugin, 'dsh-armament')
-    assert.equal(upd.body.current_version, '0.6.1')
+    assert.equal(upd.body.current_version, '0.6.2')
     assert.equal(upd.body.latest_version, '')
     assert.equal(upd.body.stale, true)
     const badUpd = await readJson(await fetch(`${web.url}/api/armament/update`, {
@@ -1115,6 +1115,30 @@ test('PluginUpdater checks latest version via GitHub API and never stores the to
   assert.equal(saved.includes('TEST_TOKEN_MUST_NOT_LEAK'), false)
 })
 
+test('PluginUpdater falls back to raw.githubusercontent.com when GitHub API is unavailable', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-update-raw-'))
+  const packageRoot = join(dir, 'dsh-armament')
+  const dataDir = join(dir, 'data')
+  await writePackageFixture(packageRoot, '0.6.2', 'old')
+  const urls = []
+  const fetchImpl = async (url) => {
+    const text = String(url)
+    urls.push(text)
+    if (text.includes('api.github.com')) return new Response('unavailable', { status: 503 })
+    if (text.includes('raw.githubusercontent.com')) {
+      return new Response(JSON.stringify({ name: 'dsh-armament', version: '0.7.0' }), { status: 200 })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  const updater = new PluginUpdater({ packageRoot, dataDir, token: 'TEST_TOKEN', fetchImpl })
+  const status = await updater.check()
+  assert.equal(status.phase, 'available')
+  assert.equal(status.latest_version, '0.7.0')
+  assert.equal(status.source, 'raw')
+  assert.equal(urls.some(u => u.includes('api.github.com')), true)
+  assert.equal(urls.some(u => u.includes('raw.githubusercontent.com')), true)
+})
+
 test('PluginUpdater downloads, validates, backs up and installs a newer GitHub tarball', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-arm-update-apply-'))
   const packageRoot = join(dir, 'node_modules', 'dsh-armament')
@@ -1195,7 +1219,7 @@ test('single-package layout: root package bundles JS plugin + Python framework a
   const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)))
   const pkg = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-armament')
-  assert.equal(pkg.version, '0.6.1')
+  assert.equal(pkg.version, '0.6.2')
   const files = pkg.files
   for (const required of ['index.js', 'service.js', 'updater.js', 'dashboard_host.js', 'autodispatch.js', 'tools.js', 'client.js', 'cordis.patch.yml', '*.py', 'dashboard']) {
     assert.ok(files.includes(required), `files 缺少 ${required}`)
