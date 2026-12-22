@@ -18,7 +18,7 @@ import { DashboardHost, DashboardHostError, PACKAGE_ROOT, defaultArmamentDataDir
 
 const execFileAsync = promisify(execFile)
 
-export const PLUGIN_VERSION = '0.7.1'
+export const PLUGIN_VERSION = '0.7.2'
 export const NORMALIZED_SCHEMA = 'dsh-armament/v1'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])

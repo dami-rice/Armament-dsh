@@ -20,7 +20,7 @@ const execFileAsync = promisify(execFile)
 const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_REF = 'main'
 const DEFAULT_CHECK_TTL_MS = 6 * 60 * 60 * 1000
-const INSTALL_SKIP_NAMES = new Set(['.git', '.gitignore', '__pycache__', 'tests', 'tests_archive', 'archive', 'artifacts', 'eval', 'lab'])
+const INSTALL_SKIP_NAMES = new Set(['.git', '.gitignore', '__pycache__', 'tests', 'tests_archive', 'artifacts', 'eval', 'lab'])
 const REQUIRED_PACKAGE_FILES = [
   'index.js',
   'client.js',
@@ -30,6 +30,8 @@ const REQUIRED_PACKAGE_FILES = [
   'body.py',
   'dashboard/server.py',
   'cordis.patch.yml',
+  'proto/bridge.py',
+  'archive/legacy/sidecar/__init__.py',
 ]
 
 export class UpdaterError extends Error {

@@ -1,4 +1,13 @@
-## 未发布：纯净版清理（2026-12-22）
+## DSH 插件 0.7.2：纯净版与今日功能合入（2026-12-22）
+
+- **版本号更新**：`package.json` / `PLUGIN_VERSION` 对齐为 `0.7.2`，修复远端版本仍为 `0.7.1` 导致面板“检查更新”始终显示已是最新、无法触发升级的问题。
+- **纯净版发布**：移除 `tests/`、`proto/test_*.py`、`archive/legacy/eval/`、`run_suite.py`、`selftest.py`、`scripts/selftest_gate.py`、`prompt_lint.py` 与 `ACCEPTANCE.*`；保留 `proto/` 运行模块与 `archive/legacy/sidecar` 兼容层并随包发布。
+- **控制台与派单**：目标项目下拉支持红色 `×` 确认删除（软删除、运行中 Worker 返回 409）；Planner 单写者派单，Worker 只能 `armament_attach` 绑定派单、禁止自行抢单；派单隔离/重派与收口加固。
+- **预算与审计加固**：mproxy 实际流量作为唯一扣配额来源（`used_actual`），DSH 估算仅记 `used_reported` 不扣配额；修复并发派单误隔离、关闭接口前提校验、preflight 归属保护、attach/watchdog 竞态等审计问题。
+- **更新器兼容修补**：在线覆盖安装不再跳过 `archive` 目录，并在更新包校验中要求 `proto/bridge.py` 与 `archive/legacy/sidecar/__init__.py` 存在，避免升级后运行时兼容层缺失。
+- **校验**：JS 语法检查、Python 关键模块导入、`scripts/preflight.py` 与 `npm pack --dry-run` 均通过；仓库工作树不含测试/评测/缓存文件。
+
+## 0.7.2 明细：纯净版清理（2026-12-22）
 
 - **移除测试与评测文件**：删除 `tests/`、`proto/test_*.py`、`archive/legacy/eval/`、`run_suite.py`、`selftest.py`、`scripts/selftest_gate.py`、`prompt_lint.py`、`ACCEPTANCE.json`、`ACCEPTANCE.md`，仓库仅保留运行模块、用户文档与运行兼容层。
 - **保留运行时兼容**：`proto/` 运行模块与 `archive/legacy/sidecar` 继续随包发布，保证权限矩阵、浏览器回填、门禁桥与 `body.py sidecar` 正常导入/运行。
@@ -6,13 +15,13 @@
 - **文档同步**：README、`docs/DSH_PLUGIN.md`、`docs/OUTBOUND_ACCOUNTING.md`、使用说明、SKILL、START_HERE、排错文档与状态文档移除已删除测试入口的引用。
 - **校验**：`node --check` 全部 JS 通过；Python 关键运行模块导入通过；`npm pack --dry-run --json` 确认包内不含 tests/eval/缓存文件。
 
-## 未发布：控制台项目删除（2026-12-22）
+## 0.7.2 明细：控制台项目删除（2026-12-22）
 
 - **目标下拉项目删除**：Armament 控制台目标项目下拉改为自定义列表，每个项目右侧显示红色 `×`；点击后弹出确认框（确定/取消），确认后调用受控宿主路由 `POST /api/armament/target/delete`，由服务端按目标名解析真实路径并交给 dashboard `/api/project/trash` 软删除到回收站，不接收前端任意路径。
 - **删除保护与清理**：`allowControl=false` 时禁用删除；项目存在运行中的 DSH Worker 时返回 409 `TARGET_BUSY`；删除成功后清理目标/快照缓存、解除指向该项目的会话绑定并关闭对应自动派单；若删除当前项目，面板清空快照并按“一对话一项目”回到未绑定状态。
 - **回归测试**：新增服务层软删除、缓存与绑定清理、活跃 Worker 拦截、只读拒绝测试，宿主路由方法与参数校验测试，以及客户端自定义下拉、红色删除按钮与确认弹窗静态断言。
 
-## 未发布：代码审计加固（2026-12-22）
+## 0.7.2 明细：代码审计加固（2026-12-22）
 
 - **P0 修复·并发派单误隔离**：`tools.js::armament_worker_run` 对 4xx 确定性 assign 拒绝直接返回、不再走“响应丢失”分支；仅网络错误/5xx 才刷新态势，且必须 `assignment_request_id === requestId` 才按精确 `assignment_id` 隔离本次派单，request_id 不匹配绝不触碰其他 Planner 的活跃派单。
 - **P1 修复·关闭接口前提**：`graph.close_assignment` 要求 `mode=open/quarantined` 必须带匹配的 `assignment_id`；`mode=open` 仅允许 `assignment_state=dispatching`（已 attach 只能走 `quarantined` + 显式 `requeue`），并收紧幂等校验与当前 assignment 匹配。
@@ -21,20 +30,20 @@
 - **P2 修复与质量优化**：快照 `dashboard.dal/v2` 与 `normalizeSnapshot` 透传 `assignment_id/assignment_state/assignment_request_id/planner_assignment/quarantine_reason`，前端显示隔离原因与告警色；`index.js` 透传 `attachTimeoutMs` 配置；`createIntent` 对 `budget=null/''` 按默认 200 处理不再误报钳制；关闭重试队列按最早 `nextAt` 调度并支持 generation 防止在途旧请求删掉新指令；重启收口补齐 open/quarantined 未确认任务；`_pruneDshWorkers` 优先淘汰终态 run；`capture/guard.py` 合并 Planner 派单历史判定并复用单次 `graph.load`；估算器代理剔除支持 socks5；修正 preflight/heartbeat/record/finish 文案。
 - **验证**：Python `python -m unittest discover -s tests` 54/54 通过；Node `node --test tests/bridge.test.mjs tests/outbound_policy.test.mjs` 47/47 通过；未引入任何第三方依赖（保持零依赖单包）。
 
-## 未发布：第 0 轮收尾（估算器代理 URL 去噪与报告更正）（2026-12-21）
+## 0.7.2 明细：第 0 轮收尾（估算器代理 URL 去噪与报告更正）（2026-12-21）
 
 - **估算器去噪（P2）**：`tools.js::inferDshHttpUsage` 在统计 shell / `cua_run_code` 请求数前先剔除代理地址（`--proxy` / `--proxy-server` / `--preproxy` / `--socks5(-hostname)` / `-Proxy` / `-x` 后的 URL、`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` 含 `$env:` / `os.environ` 的赋值、Python `proxies={...}`、JS `proxies: {...}`），修复 `curl --proxy http://127.0.0.1:18092 http://target` 被估算为 2 条导致 `used_reported` 虚高 1 条的问题；多个真实目标 URL 仍按 URL 命中数估算，`used_actual` 扣配额口径不变。
 - **回归测试**：`tests/bridge.test.mjs` 新增 `P2 estimator strips proxy endpoints from used_reported request counts`，覆盖真实 E2E curl 命令、多目标 URL、PowerShell `-Proxy/-Uri`、`$env:HTTP_PROXY`、Python `proxies=` 与仅含代理地址的场景（Node 46 pass）。
 - **文档同步**：`docs/OUTBOUND_ACCOUNTING.md` 补充估算器代理地址剔除规则；`Armament-WP2-Planner派单改造验证报告-v7.md` 更正修改清单笔误（25 个已修改文件并补 `state.py`），同步估算项状态。
 
-## 未发布：发布完整性修复（2026-12-21）
+## 0.7.2 明细：发布完整性修复（2026-12-21）
 
 - **补齐运行时依赖**：随包恢复 `proto/` 与 `archive/`（含 `archive/legacy/sidecar`、`archive/legacy/eval`），修复 `permission.py`、`browser/runner.py`、`browser/bib_bridge.py`、`sidecar/__init__.py` 导入失败与 `body.py sidecar` 子命令不可用；`package.json files` 增加 `proto`、`archive`。
 - **门禁 fail-closed**：`body_api.py` can-close 无法导入 `proto.bridge` 时生成 `PROTO_BRIDGE_UNAVAILABLE` 硬阻塞并写入 `hard_reasons`，不再静默返回空 `gate_blockers`。
 - **测试入口清理**：`selftest.py` 对未随仓发布的 34 个 `tests_v*` 包明确 skip 并继续跑核心自测；`run_suite.py` 对缺失测试包返回清晰错误；移除 `fingerprint.py` 的 `__main__` 自测迁入 `tests/test_fingerprint.py`。
 - **文档同步**：`README.md` / `STATE.md` 更新 `proto/`、`archive/` 与测试目录的发布说明。
 
-## 未发布：DSH 默认漏洞标准与用户自定义标准（2026-12-21）
+## 0.7.2 明细：DSH 默认漏洞标准与用户自定义标准（2026-12-21）
 
 - **默认漏洞标准**：新增 `reporting/standards/dsh.json`（`vuln-standard/v1`，Armament DSH 通用漏洞标准 v1.0）与 `reporting/standard.py`；默认判定链路切到 DSH 标准，EDUSRC 保留为显式可选 profile。默认 `entry` / `controllability` / `sink` 三段齐全、证据文件真实存在、等级 ≥ low 才 `reportable`；confirmed 仍需独立复核。
 - **用户自定义标准**：目标级 `<target>/vuln-standard.json` 覆盖层，未写字段继承 DSH 默认；非法文件回退内置并报错；set/reset 写 `ops/standard-audit.jsonl` 并重算 finding。

@@ -5,7 +5,7 @@
 <h1 align="center">dsh-armament · DSH 插件</h1>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.7.1-7C3AED?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.7.2-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <a href="../README.md"><b>← 返回 Armament 主文档</b></a>
@@ -15,16 +15,23 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 
 > **免责声明**：本项目（含插件与内置 Armament 框架）仅允许用于已获得明确授权的安全测试、漏洞复现、防御研究与教学靶场；严禁任何未授权扫描、探测、入侵、攻击、数据窃取或破坏行为。使用者应自行确认测试授权与行为合规，因违规或滥用造成的一切后果由使用者自行承担（违规后果自负），项目作者与贡献者不承担任何责任。
 
-> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题。
+> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题。
 
-## 未发布：纯净版清理（2026-12-22）
+## 0.7.2：纯净版与今日功能合入（2026-12-22）
+
+- **版本发布**：`package.json` / `PLUGIN_VERSION` 提升为 `0.7.2`，使面板检查更新能够识别 `main` 上的新版本并进入升级确认流程。
+- **纯净版清理**：移除测试、评测靶场、开发门禁与验收文件；`proto/` 与 `archive/legacy/sidecar` 运行兼容层继续随仓库与更新包发布。
+- **功能合入**：控制台项目下拉红色 `×` 确认删除、Planner 单写者派单与显式重派、mproxy 实际流量扣配额与 DSH 估算 `used_reported` 分离、代码审计 P0/P1/P2 修复。
+- **更新器修补**：覆盖安装不再跳过 `archive`，并校验 `proto/bridge.py` 与 `archive/legacy/sidecar/__init__.py` 存在，避免在线升级丢失兼容层。
+
+### 0.7.2 明细：纯净版清理（2026-12-22）
 
 - **移除测试与评测文件**：删除 `tests/`、`proto/test_*.py`、`archive/legacy/eval/`、`run_suite.py`、`selftest.py`、`scripts/selftest_gate.py`、`prompt_lint.py`、`ACCEPTANCE.json`、`ACCEPTANCE.md`；仓库只保留运行所需模块、用户文档与兼容层。
 - **保留运行时兼容**：`proto/` 运行模块与 `archive/legacy/sidecar` 继续随包发布，保证权限矩阵、浏览器回填、门禁桥与 `sidecar` 子命令可用。
 - **打包与忽略规则**：`package.json` 移除 `test` 脚本；`.gitignore` 新增 `tests/`、`tests_archive/`、`tests_v*/`、`eval/`、`archive/legacy/eval/`，避免本地测试/评测文件再次混入。
 - **文档同步**：README、使用说明、SKILL、START_HERE、排错文档与预算文档移除已删除测试入口的引用。
 
-## 未发布：发布完整性修复（2026-12-21）
+### 0.7.2 明细：发布完整性修复（2026-12-21）
 
 - **补齐运行时兼容目录**：从完整框架仓库 v8.4.6 恢复 `proto/` 与 `archive/`（含 `archive/legacy/sidecar`、`archive/legacy/eval`），修复 `permission.py`、`browser/runner.py`、`browser/bib_bridge.py`、`sidecar/__init__.py` 的导入与 `body.py sidecar` 子命令；`package.json files` 增加 `proto`、`archive` 随包发布（测试目录仍不进仓/不进包）。
 - **门禁 fail-closed**：`body_api.py` 的 can-close 读取 `proto.bridge` 失败时不再静默返回空 `gate_blockers`，而是生成 `PROTO_BRIDGE_UNAVAILABLE` 硬阻塞并写入 `hard_reasons`。
@@ -33,7 +40,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 - **文案同步**：`README.md` / `STATE.md` 更新“仓库不带 tests 目录、运行时带 proto/archive”的说明。
 - **未提交说明**：本轮只改源码与文档，未提交 Git、未重新打包安装。
 
-## 未发布：DSH 预算记账口径拆分（2026-12-21）
+### 0.7.2 明细：DSH 预算记账口径拆分（2026-12-21）
 
 - **唯一扣配额来源**：`probe-ledger.jsonl` 行新增 `usage_kind`（`actual` / `reported`）；mproxy 旁路写入 `usage_kind=actual`，只有 actual 流量扣减 intent 配额（`used_actual` / `used` / `remaining`）；兼容 `probe.py` 与通用 adapter 也属 actual。
 - **DSH 估算只对照**：`body_api.record_dsh_usage` / `/api/dsh/usage` / 插件 `tools/result` 估算统一写 `usage_kind=reported`，汇总到 `used_reported`，不扣配额、不影响 `remaining`；旧账本 `source=dsh` 行按 reported 兼容识别。
@@ -41,7 +48,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 - **提示词同步**：`tools.js` 与 `prompts/worker.md` 明确“mproxy 实际流量是唯一扣配额来源；`armament_note_usage` 只补 `used_reported` 对照，不替代旁路”；仪表盘与简报改为“实际/估算对照”双栏展示。
 - **未提交说明**：本轮只改源码并补回归测试，未提交 Git，也未打包安装到 DSH profile。
 
-## 未发布：DSH 默认漏洞标准与用户自定义标准（2026-12-21）
+### 0.7.2 明细：DSH 默认漏洞标准与用户自定义标准（2026-12-21）
 
 - **DSH 默认漏洞标准**：新增 `reporting/standards/dsh.json`（`vuln-standard/v1`，`Armament DSH 通用漏洞标准 v1.0`）与 `reporting/standard.py`；默认判定链路（`reporting/base.py`、`state.py`、`dashboard/dal.py`、`body_api.py`、`audit.py`）从 `reporting/edusrc.py` 切到 `reporting/standard.py`，EDUSRC 保留为显式可选 profile。默认要求 `entry` / `controllability` / `sink` 三段证据、证据文件真实存在、等级 ≥ low 才 `reportable`；`confirmed` 仍需独立 Verifier 复核。
 - **用户自定义标准**：支持目标级 `<target>/vuln-standard.json`（覆盖层，未写字段继承 DSH 默认，写入前展开为完整标准并保存；非法文件回退内置并在 `error` 说明）。每次 set/reset 写 `<target>/ops/standard-audit.jsonl`，并按新标准重算 finding。
@@ -102,7 +109,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 1. 先**完全退出 DSH Desktop**，再在终端安装（或直接用 DSH 插件页安装本地路径 / tarball）：
    ```powershell
    dsh plugin --profile desktop add <npm 包名或本地绝对路径>
-   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.1.tgz
+   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.2.tgz
    ```
 2. 重启 DSH Desktop，进入「Armament 指挥台」会话或打开 Armament 页签。
 3. 首次调用工具/页签时，插件自动复用已有仪表盘或拉起内置仪表盘；无需配置 `frameworkDir` / `pythonPath`。

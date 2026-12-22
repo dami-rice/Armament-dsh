@@ -1,6 +1,6 @@
 # 出站计量闭环（Outbound Accounting，WP-1）
 
-> 适用版本：dsh-armament 0.7.1 内置 Armament 8.4.6（2026-12-21 WP-1 起）。
+> 适用版本：dsh-armament 0.7.2 内置 Armament 8.4.6（2026-12-21 WP-1 起）。
 > 目标：**mproxy 旁路实际流量 = 唯一扣配额来源**；DSH 工具调用估算只作 `used_reported` 对照；目标范围直连出站被插件闸门和代理闸门双层拦截；租约变更后旧请求自动失效。
 
 ## 1. 三条防线
