@@ -114,6 +114,22 @@ def _get_trash_dir():
     return (ws / "_trash").resolve()
 
 
+def _stop_project_capture(src: Path):
+    """软删除项目前，先停止该项目仍在运行的 mproxy 录制器以释放文件锁。"""
+    rec = src / "inventory" / "proxy-logs" / "recorder.json"
+    if not rec.is_file():
+        return {"ok": True, "skipped": "no_recorder"}
+    try:
+        from capture import autostart as _capture_autostart
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": "capture_unavailable: %s" % exc}
+    try:
+        result = _capture_autostart.stop(str(src))
+        return result if isinstance(result, dict) else {"ok": True}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+
+
 def _project_roots():
     """允许的项目根目录：workspace + projects.json roots (+ 内存 extra_roots)。"""
     roots = []
@@ -744,6 +760,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         name = _project_display_name(src, manifest)
         now = _now_iso()
         nbytes = dal.dir_size_bytes(src)
+        _stop_project_capture(src)
+        time.sleep(0.15)
 
         with _BUILD_LOCK:
             if not src.is_dir() or not (src / "target.json").is_file():
@@ -756,10 +774,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return self._error_json(403, "TRASH_DIR_FORBIDDEN", "回收站目录必须在 workspace 下")
             dest = _unique_path(td / ("%s_%s" % (
                 _safe_trash_name(name), time.strftime("%Y%m%d-%H%M%S"))))
-            try:
-                shutil.move(str(src), str(dest))
-            except Exception as exc:  # noqa: BLE001
-                return self._error_json(500, "TRASH_MOVE_ERROR", str(exc))
+            move_error = None
+            for attempt in range(4):
+                try:
+                    shutil.move(str(src), str(dest))
+                    move_error = None
+                    break
+                except PermissionError as exc:
+                    move_error = exc
+                    if attempt < 3:
+                        time.sleep(0.2 * (attempt + 1))
+                        continue
+                    return self._error_json(
+                        409, "PROJECT_IN_USE",
+                        "项目文件仍被其他进程占用，无法移入回收站：%s。已尝试停止 mproxy；"
+                        "请关闭正在使用该项目的进程后重试。" % exc)
+                except Exception as exc:  # noqa: BLE001
+                    return self._error_json(500, "TRASH_MOVE_ERROR", str(exc))
+            if move_error is not None:
+                return self._error_json(409, "PROJECT_IN_USE", str(move_error))
             meta = {"origin": str(src), "trashed_at": now, "name": name, "bytes": nbytes}
             try:
                 (dest / _TRASH_META_NAME).write_text(

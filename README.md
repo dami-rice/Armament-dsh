@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.7.2-7C3AED?style=flat-square">
+  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.7.3-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="update" src="https://img.shields.io/badge/%E6%9B%B4%E6%96%B0-%E9%9D%A2%E6%9D%BF%E4%B8%80%E9%94%AE%E5%8D%87%E7%BA%A7-22C55E?style=flat-square">
@@ -31,7 +31,7 @@
 
 ---
 
-> **项目状态**：`dsh-armament` **0.7.2**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；Armament 纯框架运行时文件已随本插件单包内置，无需另外安装。
+> **项目状态**：`dsh-armament` **0.7.3**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；Armament 纯框架运行时文件已随本插件单包内置，无需另外安装。
 
 ## 免责声明
 
@@ -84,8 +84,8 @@ git clone https://github.com/dami-rice/Armament-dsh.git
 dsh plugin --profile desktop add D:\path\to\Armament-dsh
 
 # 方式 B：使用 npm pack 产物或发布 tarball
-npm pack                              # 产出 dsh-armament-0.7.2.tgz，不含 tests/缓存/运行数据
-dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.2.tgz
+npm pack                              # 产出 dsh-armament-0.7.3.tgz，不含 tests/缓存/运行数据
+dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.3.tgz
 ```
 
 3. 重启 DSH Desktop，新建对话并选择 **「Armament 指挥台」** 预设；需要 Worker 执行具体测试时，将输入框底部访问模式切换为 **「完全权限」**。
@@ -117,7 +117,7 @@ dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.2.tgz
 
 ## 面板内检查与一键更新
 
-- 控制台标题右侧显示版本区域：`当前 v0.7.2 → 最新 vX.Y.Z`。
+- 控制台标题右侧显示版本区域：`当前 v0.7.3 → 最新 vX.Y.Z`。
 - 进入面板时若检查缓存超过 TTL（默认 6 小时）会自动检查一次；自动检查不会弹出打扰，已是最新时显示「检查更新」，发现新版本时显示蓝色「查看更新」。
 - 点击「检查更新」后会弹出**升级确认弹窗**：
   1. 正在从 GitHub 检查最新版本（优先 API，不可用时回退 raw）；
@@ -249,5 +249,5 @@ npm pack --dry-run --json    # 确认包内只有运行文件与文档，不含 
 ---
 
 <p align="center">
-  <sub>dsh-armament 0.7.2 · DeepSeek Harness 专用插件 · 仅限已获授权的安全测试与防御研究</sub>
+  <sub>dsh-armament 0.7.3 · DeepSeek Harness 专用插件 · 仅限已获授权的安全测试与防御研究</sub>
 </p>

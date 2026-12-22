@@ -1,3 +1,10 @@
+## DSH 插件 0.7.3：修复项目删除被 mproxy 文件锁阻塞（2026-12-22）
+
+- **删除前停止项目 mproxy**：`service.js::deleteTarget` 在调用 dashboard `/api/project/trash` 前执行 `capture.py --target <path> stop`，停止该项目仍运行的 mitmproxy 录制器并释放 `inventory/proxy-logs/mitm.log` 等 Windows 文件句柄。
+- **Dashboard 侧兜底**：`dashboard/server.py::_api_project_trash` 也在软删除移动目录前停止该项目 recorder；目录仍被占用时重试移动，并把 Windows `WinError 32` 转换为可读的 409 `PROJECT_IN_USE` 提示，不再直接抛出 HTTP 500 原始错误。
+- **防误杀保护**：`capture/recorder.py::stop` 仅在 recorder 状态为 `running` 且 PID 仍存活时终止进程，避免已停止旧状态在 PID 被复用后误杀无关进程。
+- **版本号**：`package.json` / `PLUGIN_VERSION` 对齐为 `0.7.3`。
+
 ## DSH 插件 0.7.2：纯净版与今日功能合入（2026-12-22）
 
 - **版本号更新**：`package.json` / `PLUGIN_VERSION` 对齐为 `0.7.2`，修复远端版本仍为 `0.7.1` 导致面板“检查更新”始终显示已是最新、无法触发升级的问题。

@@ -5,7 +5,7 @@
 <h1 align="center">dsh-armament · DSH 插件</h1>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.7.2-7C3AED?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.7.3-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <a href="../README.md"><b>← 返回 Armament 主文档</b></a>
@@ -15,7 +15,13 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 
 > **免责声明**：本项目（含插件与内置 Armament 框架）仅允许用于已获得明确授权的安全测试、漏洞复现、防御研究与教学靶场；严禁任何未授权扫描、探测、入侵、攻击、数据窃取或破坏行为。使用者应自行确认测试授权与行为合规，因违规或滥用造成的一切后果由使用者自行承担（违规后果自负），项目作者与贡献者不承担任何责任。
 
-> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题。
+> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题；0.7.3 起项目删除前会自动停止该项目仍运行的 mproxy 录制器，解决 Windows 文件占用导致的删除失败。
+
+## 0.7.3：修复项目删除被 mproxy 文件锁阻塞（2026-12-22）
+
+- **删除前停止 mproxy**：插件 `deleteTarget` 在调用 `/api/project/trash` 前执行 `capture.py --target <path> stop`，释放目标项目 `inventory/proxy-logs/mitm.log` 的 Windows 文件锁。
+- **Dashboard 兜底与错误提示**：dashboard 软删除接口同样先停止目标 recorder，并在移动失败时重试；仍被占用时返回 409 `PROJECT_IN_USE` 和中文占用说明，不再返回原始 HTTP 500 `WinError 32`。
+- **Recorder 停止保护**：`capture/recorder.py` 仅终止状态为 running 且 PID 存活的录制器，避免 PID 复用误杀。
 
 ## 0.7.2：纯净版与今日功能合入（2026-12-22）
 
@@ -109,7 +115,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 1. 先**完全退出 DSH Desktop**，再在终端安装（或直接用 DSH 插件页安装本地路径 / tarball）：
    ```powershell
    dsh plugin --profile desktop add <npm 包名或本地绝对路径>
-   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.2.tgz
+   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.3.tgz
    ```
 2. 重启 DSH Desktop，进入「Armament 指挥台」会话或打开 Armament 页签。
 3. 首次调用工具/页签时，插件自动复用已有仪表盘或拉起内置仪表盘；无需配置 `frameworkDir` / `pythonPath`。

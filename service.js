@@ -18,7 +18,7 @@ import { DashboardHost, DashboardHostError, PACKAGE_ROOT, defaultArmamentDataDir
 
 const execFileAsync = promisify(execFile)
 
-export const PLUGIN_VERSION = '0.7.2'
+export const PLUGIN_VERSION = '0.7.3'
 export const NORMALIZED_SCHEMA = 'dsh-armament/v1'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
@@ -857,6 +857,25 @@ export class ArmamentService {
     return { session_id: sid, target: target.name, target_info: pickTarget(target) }
   }
 
+  async _stopProjectCapture(targetPath) {
+    const path = text(targetPath, 1000).trim()
+    if (!path) return false
+    try {
+      const { bodyPath, python } = await this._resolveTooling('')
+      const capturePath = join(dirname(bodyPath), 'capture.py')
+      await access(capturePath)
+      await this._runTool(python, [capturePath, '--target', path, 'stop'], 20000, {
+        cwd: dirname(bodyPath),
+        code: 'CAPTURE_STOP_FAILED',
+        label: '停止项目 mproxy 录制器失败',
+      })
+      return true
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 删除项目前停止 mproxy 未完成（继续尝试删除）：${error?.message || error}`)
+      return false
+    }
+  }
+
   /**
    * 软删除目标项目：始终按目标名在最新目标列表中解析真实路径，再交给 dashboard
    * `/api/project/trash` 移入回收站；同时清理指向它的会话绑定、自动派单与本插件缓存。
@@ -882,6 +901,10 @@ export class ArmamentService {
     if (busy.length) {
       throw new BridgeError('TARGET_BUSY', `项目「${target.name}」仍有 ${busy.length} 个 DSH Worker 在执行，请等待完成或停止后再删除。`, 409)
     }
+
+    // Windows 下目标项目里的 mproxy 录制器会持续持有 inventory/proxy-logs/mitm.log；
+    // 软删除移动目录前必须先停止它，避免 WinError 32 导致 dashboard 移动失败。
+    await this._stopProjectCapture(target.path)
 
     let result
     try {

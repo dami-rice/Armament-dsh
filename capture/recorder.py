@@ -336,7 +336,10 @@ def stop(target):
     if not pid:
         _deactivate_hooks(root)
         return {"schema": "capture-recorder-stop/v1", "ok": True, "already_stopped": True}
-    _stop_process(pid)
+    # 只终止状态仍为 running 且确实存活的录制器；避免已停止的旧状态在 PID 被系统复用后误杀无关进程。
+    was_running = state.get("status") == "running" and _pid_alive(pid)
+    if was_running:
+        _stop_process(pid)
     state["status"] = "stopped"
     state["stopped_at"] = now_iso()
     _write_json(_state_path(target), state)
