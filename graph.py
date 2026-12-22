@@ -40,7 +40,7 @@ FINDING_KINDS = ("finding", "find")
 STATES = {
     "begin": {"open"},
     "goal": {"open", "met", "abandoned"},
-    "intent": {"open", "running", "paused", "done", "blocked", "exhausted", "stopped", "deleted"},
+    "intent": {"open", "running", "paused", "done", "blocked", "exhausted", "stopped", "deleted", "quarantined"},
     # v7.7.3 FI-W03：允许 pending —— 覆盖"有证据但未证实"的侦察观察，
     # 不再被迫在 confirmed/dismissed 之间二选一。
     "find": {"pending", "confirmed", "dismissed"},
@@ -69,8 +69,9 @@ TERMINAL = {
 
 INTENT_FLOW = {
     "open": {"running", "paused", "blocked", "exhausted", "stopped", "deleted"},
-    "running": {"open", "paused", "done", "blocked", "exhausted", "stopped", "deleted"},
+    "running": {"open", "paused", "done", "blocked", "exhausted", "stopped", "deleted", "quarantined"},
     "paused": {"open", "stopped"},
+    "quarantined": {"open", "stopped", "deleted"},
     "done": set(),
     "blocked": {"open"},
     "exhausted": set(),
@@ -445,7 +446,18 @@ def claim_intent(target, node_id, owner, ttl=None):
         if payload.get("blocked_by_scope"):
             raise ValueError("INTENT_ON_HOLD: intent 被范围裁决阻塞（%s）"
                              % str(payload.get("blocked_by_scope"))[:160])
+        # Planner 单写者派单：一旦由 Planner 指派过（含隔离后 requeue 回 open），
+        # 永久保留 planner_assignment 标记，禁止任何 Worker 用 legacy claim/claim-next 抢走。
+        if payload.get("planner_assignment"):
+            raise ValueError("intent 属于 Planner 单写者派单（assignment_mode=%s，state=%s）："
+                             "Worker 禁止自行 claim/抢单；隔离后必须由 Planner 显式 requeue 并重新派发"
+                             % (payload.get("assignment_mode") or "-", st or "unknown"))
         if st == "running":
+            if payload.get("assignment_mode") == "planner":
+                raise ValueError("intent 已由 Planner 指派（assignment_id=%s，状态=%s），"
+                                 "Worker 不可自行 claim；请等待 Planner 派单并 attach"
+                                 % (payload.get("assignment_id") or "-",
+                                    payload.get("assignment_state") or "dispatching"))
             now = time.time()
             lease_ts = float(payload.get("lease_ts") or 0)
             owner_raw = str(node.get("owner") or "")
@@ -466,6 +478,8 @@ def claim_intent(target, node_id, owner, ttl=None):
                     node.get("owner") or "-", payload.get("lease_until") or "-"))
         elif st == "paused":
             raise ValueError("intent 状态 paused 不可 claim（先 intent resume 恢复）")
+        elif st == "quarantined":
+            raise ValueError("intent 状态 quarantined 不可 claim（需 Planner/用户显式 requeue 回 open）")
         elif st != "open":
             raise ValueError("intent 状态 %s 不可 claim（需 open）" % st)
         attempts = int(payload.get("attempts") or 0) + 1
@@ -487,6 +501,257 @@ def claim_intent(target, node_id, owner, ttl=None):
                            "fencing_epoch": attempts, "fencing_issued_at": issued_at})
 
 
+def assign_intent(target, node_id, planner, request_id="", worker_hint=""):
+    """Planner 单写者派单：open → running(dispatching)，原子占用并生成派单凭证。
+
+    与 claim_intent 的区别：调用者是 Planner，不依赖 Worker 抢单；占用后该 intent
+    不再出现在 open/可领取池。Worker 启动后必须用 assignment_id 调用 attach_intent
+    绑定身份；失联/超时不会自动回 open，而是显式 quarantined/requeue。
+    """
+    planner = str(planner or "").strip()
+    if not planner:
+        raise ValueError("intent assign 需要 planner")
+    req = str(request_id or "").strip()[:160]
+    hint = str(worker_hint or "").strip()[:120]
+    with ledger_mod.exclusive(target, "graph"):
+        nodes = load(target)
+        node = nodes.get(str(node_id or ""))
+        if node is None or node.get("kind") != "intent":
+            raise ValueError("intent 不存在: %s" % node_id)
+        payload = dict(node.get("payload") or {})
+        st = node.get("state")
+        hold = payload.get("hold") or {}
+        if isinstance(hold, dict) and hold.get("active"):
+            raise ValueError("INTENT_ON_HOLD: intent 处于持守状态（by=%s, reason=%s）；"
+                             "等待 Planner release-hold 后再派"
+                             % (hold.get("by") or "-", str(hold.get("reason") or "")[:120]))
+        if payload.get("blocked_by_scope"):
+            raise ValueError("INTENT_ON_HOLD: intent 被范围裁决阻塞（%s）"
+                             % str(payload.get("blocked_by_scope"))[:160])
+        # 幂等：同一 request_id 重放返回原指派，不重复占用或叠加 attempts。
+        if (st == "running" and payload.get("assignment_mode") == "planner"
+                and req and str(payload.get("request_id") or "") == req):
+            return node
+        if st == "running":
+            raise ValueError("intent 已被派发（owner=%s，assignment_id=%s，assignment_state=%s），"
+                             "同一意图不可重复派发"
+                             % (node.get("owner") or "-",
+                                payload.get("assignment_id") or "-",
+                                payload.get("assignment_state") or "-"))
+        if st != "open":
+            raise ValueError("intent 状态 %s 不可派发（需 open）" % (st or "unknown"))
+        attempts = int(payload.get("attempts") or 0) + 1
+        issued_at = _now()
+        assignment_id = "asg-%s-%d-%s" % (str(node_id)[-8:], attempts, secrets.token_hex(4))
+        attempt_id = "att-%s-%d-%s" % (str(node_id)[-8:], attempts, secrets.token_hex(4))
+        fencing_token = "fence-" + secrets.token_hex(12)
+        # 占位 owner 以 dsh: 开头：attach 前若误发目标请求会被 capture guard 以
+        # FENCING_REQUIRED / STALE_LEASE 拒绝；attach 成功后 owner 替换为真实 Worker。
+        placeholder_owner = "dsh:assigned-%s" % assignment_id[-12:]
+        return _update_node_locked(
+            target, node_id, state="running", owner=placeholder_owner,
+            origin="planner:%s" % planner[:80],
+            payload_merge={
+                "attempts": attempts,
+                "planner_assignment": True,
+                "assignment_mode": "planner",
+                "assignment_state": "dispatching",
+                "assignment_id": assignment_id,
+                "assigned_by": planner[:130],
+                "assigned_at": issued_at,
+                "request_id": req,
+                "worker_hint": hint,
+                "worker_owner": "",
+                "attached_at": "",
+                "lease_ts": 0,
+                "lease_until": "",
+                "heartbeat_at": issued_at,
+                "attempt_id": attempt_id,
+                "fencing_token": fencing_token,
+                "fencing_epoch": attempts,
+                "fencing_issued_at": issued_at,
+            })
+
+
+def attach_intent(target, node_id, assignment_id, worker):
+    """Worker 启动后绑定 Planner 的派单：dispatching → attached，owner 换成真实 Worker。"""
+    aid = str(assignment_id or "").strip()
+    worker = str(worker or "").strip()
+    if not aid:
+        raise ValueError("intent attach 需要 assignment_id")
+    if not worker:
+        raise ValueError("intent attach 需要 worker")
+    with ledger_mod.exclusive(target, "graph"):
+        node = load(target).get(str(node_id or ""))
+        if node is None or node.get("kind") != "intent":
+            raise ValueError("intent 不存在: %s" % node_id)
+        payload = dict(node.get("payload") or {})
+        if payload.get("assignment_mode") != "planner" or not payload.get("assignment_id"):
+            raise ValueError("intent 不是 Planner 派单模式：请使用旧 claim 流程或重新由 Planner 派发")
+        if node.get("state") != "running":
+            raise ValueError("ASSIGNMENT_STALE: intent 当前状态为 %s，派单已失效"
+                             % (node.get("state") or "unknown"))
+        if str(payload.get("assignment_id") or "") != aid:
+            raise ValueError("ASSIGNMENT_MISMATCH: assignment_id 不匹配（当前 %s，请求 %s）"
+                             % (payload.get("assignment_id") or "-", aid))
+        # worker_hint 一般只是展示标签（真实 DSH Worker 身份 dsh:<UUID> 在 spawn 后才产生），
+        # 但如果调用方显式写成了 dsh:<身份>，就把它当作预期 Worker 身份强校验，不允许其他人冒绑。
+        hint = str(payload.get("worker_hint") or "").strip()
+        if hint.startswith("dsh:") and hint != worker:
+            raise ValueError("ASSIGNMENT_WORKER_MISMATCH: worker_hint 指定预期 Worker %s，拒绝 %s 绑定"
+                             % (hint, worker))
+        astate = str(payload.get("assignment_state") or "dispatching")
+        current_owner = str(node.get("owner") or "")
+        if astate == "attached":
+            if current_owner == worker:
+                return node
+            raise ValueError("ASSIGNMENT_ALREADY_ATTACHED: 该派单已绑定到 %s，拒绝 %s"
+                             % (current_owner or "-", worker))
+        if astate != "dispatching":
+            raise ValueError("ASSIGNMENT_STALE: 派单状态为 %s，不可 attach" % astate)
+        return _update_node_locked(
+            target, node_id, state="running", owner=worker, origin=worker,
+            payload_merge={
+                "assignment_state": "attached",
+                "worker_owner": worker,
+                "attached_at": _now(),
+                "heartbeat_at": _now(),
+            })
+
+
+_ASSIGNMENT_CLEAR_FIELDS = {
+    "assignment_mode": "",
+    "assignment_state": "",
+    "assignment_id": "",
+    "assigned_by": "",
+    "assigned_at": "",
+    "request_id": "",
+    "worker_hint": "",
+    "worker_owner": "",
+    "attached_at": "",
+    "lease_ts": 0,
+    "lease_until": "",
+    "heartbeat_at": "",
+    "attempt_id": "",
+    "fencing_token": "",
+    "fencing_epoch": 0,
+}
+
+
+def finish_assignment_cleanup(node):
+    """正常收口（done/blocked/exhausted/stopped）时清理旧派单凭据与占用字段。
+
+    保留 planner_assignment 永久标记与 last_assignment_id 追溯字段；
+    非 Planner 派单的旧意图不做改动。
+    """
+    payload = (node or {}).get("payload") or {}
+    if not (payload.get("planner_assignment") or payload.get("assignment_mode") == "planner"):
+        return {}
+    merge = dict(_ASSIGNMENT_CLEAR_FIELDS)
+    merge["fencing_issued_at"] = ""
+    merge["assignment_mode"] = ""
+    aid = str(payload.get("assignment_id") or "").strip()
+    if aid:
+        merge["last_assignment_id"] = aid
+    return merge
+
+
+def close_assignment(target, node_id, mode="quarantined", assignment_id="", reason="", actor=""):
+    """显式关闭 Planner 派单，不自动回到可领取池。
+
+    mode=open         : running → open（仅用于明确未启动/已确认取消的派单）
+    mode=quarantined  : running → quarantined（失联/超时/异常，等待人工或 Planner 显式 requeue）
+    mode=requeue      : quarantined → open（显式重派前的解锁，保留 attempts 历史）
+    """
+    mode = str(mode or "quarantined").strip().lower()
+    if mode not in ("open", "quarantined", "requeue"):
+        raise ValueError("mode 只允许 open/quarantined/requeue")
+    aid = str(assignment_id or "").strip()
+    if mode in ("open", "quarantined") and not aid:
+        # 审计加固：关闭 running 派单必须带 assignment_id，防止空 id 误关刚被其他
+        # Planner/Worker 接手的活跃派单（requeue 仍可省略，按 last_assignment_id 校验）。
+        raise ValueError("关闭派单失败：mode=%s 必须提供 assignment_id" % mode)
+    why = str(reason or "").strip()[:500]
+    by = str(actor or "").strip()[:130] or "dsh-armament"
+    with ledger_mod.exclusive(target, "graph"):
+        node = load(target).get(str(node_id or ""))
+        if node is None or node.get("kind") != "intent":
+            raise ValueError("intent 不存在: %s" % node_id)
+        payload = dict(node.get("payload") or {})
+        st = str(node.get("state") or "")
+        # P0-4：关闭接口需可重放（网络抖动/重试队列可能重复投递同一 assignment 的关闭请求）。
+        if mode == "quarantined" and st == "quarantined":
+            qaid = str(payload.get("quarantined_assignment_id") or "")
+            if qaid and qaid == aid:
+                return node
+            raise ValueError("关闭派单失败：intent 已隔离，但 quarantined_assignment_id 不匹配（当前 %s，请求 %s）"
+                             % (qaid or "?", aid))
+        if mode == "open" and st == "open" and payload.get("planner_assignment"):
+            laid = str(payload.get("last_assignment_id") or "")
+            if laid and laid == aid:
+                return node
+            raise ValueError("关闭派单失败：intent 已是 open，但 last_assignment_id 不匹配（当前 %s，请求 %s）"
+                             % (laid or "?", aid))
+        if mode == "requeue" and st == "open":
+            laid = str(payload.get("last_assignment_id") or "")
+            if (aid and laid == aid) or (not aid and payload.get("requeued_at")):
+                return node
+        if mode == "requeue":
+            if st != "quarantined":
+                raise ValueError("requeue 失败：intent 状态不是 quarantined（当前 %s）" % st)
+            old_aid = str(payload.get("last_assignment_id") or payload.get("quarantined_assignment_id") or "")
+            if aid and old_aid and aid != old_aid:
+                raise ValueError("requeue 失败：assignment_id 不匹配（当前 %s，请求 %s）"
+                                 % (old_aid, aid))
+            merge = dict(_ASSIGNMENT_CLEAR_FIELDS)
+            merge.update({
+                "requeued_at": _now(),
+                "requeued_by": by,
+                "requeue_reason": why,
+                "last_assignment_id": old_aid,
+                # P1-3：清掉上一次隔离的投影字段，避免仪表盘在 open 状态仍显示旧隔离信息。
+                "quarantined_assignment_id": "",
+                "quarantine_reason": "",
+                "quarantined_at": "",
+                "quarantined_by": "",
+            })
+            return _update_node_locked(
+                target, node_id, state="open", owner="", origin=by, payload_merge=merge)
+        if st != "running":
+            raise ValueError("关闭派单失败：intent 状态不是 running（当前 %s）" % st)
+        if payload.get("assignment_mode") != "planner":
+            raise ValueError("关闭派单失败：intent 不是 Planner 派单模式，请走 release/reclaim")
+        current_aid = str(payload.get("assignment_id") or "")
+        if not current_aid or aid != current_aid:
+            raise ValueError("关闭派单失败：assignment_id 不匹配（当前 %s，请求 %s）"
+                             % (current_aid or "?", aid))
+        astate = str(payload.get("assignment_state") or "")
+        old_owner = str(node.get("owner") or "")
+        merge = dict(_ASSIGNMENT_CLEAR_FIELDS)
+        merge.update({"last_owner": old_owner, "last_assignment_id": current_aid})
+        if mode == "open":
+            # 仅未 attach 的派单允许退回 open；已 attach 持有凭据的派单只能
+            # quarantine（再显式 requeue），避免绕过隔离语义直接重派。
+            if astate != "dispatching":
+                raise ValueError("关闭派单失败：仅未 attach 的派单可退回 open"
+                                 "（当前 assignment_state=%s），已 attach 请使用 quarantined"
+                                 % (astate or "?"))
+            merge.update({"released_at": _now(), "released_by": by, "release_reason": why})
+            return _update_node_locked(
+                target, node_id, state="open", owner="", origin=by, payload_merge=merge)
+        # quarantined：清空 token，状态不再是 running，旧 Worker 任何迟到请求都会被 409 STALE_LEASE 拒绝。
+        merge.update({
+            "assignment_mode": "planner",
+            "assignment_state": "quarantined",
+            "quarantined_assignment_id": current_aid,
+            "quarantine_reason": why,
+            "quarantined_at": _now(),
+            "quarantined_by": by,
+        })
+        return _update_node_locked(
+            target, node_id, state="quarantined", owner="", origin=by, payload_merge=merge)
+
+
 def heartbeat_intent(target, node_id, owner, ttl=None):
     """续租；只有当前 owner 能续。"""
     owner = str(owner or "").strip()
@@ -502,6 +767,12 @@ def heartbeat_intent(target, node_id, owner, ttl=None):
             raise ValueError("intent 不存在: %s" % node_id)
         if node.get("state") != "running" or str(node.get("owner") or "") != owner:
             raise ValueError("heartbeat 失败：intent 不是 running 或 owner 不匹配")
+        payload = node.get("payload") or {}
+        # Planner 指派模式不使用 TTL 租约：心跳只更新存活时间，不设置 lease_ts/lease_until，
+        # 也不允许过期后被其他 Worker 自动接管。
+        if payload.get("assignment_mode") == "planner":
+            return _update_node_locked(target, node_id, payload_merge={
+                "heartbeat_at": _now(), "lease_until": "", "lease_ts": 0})
         lease_ts, until = 0, ""
         if ttl > 0:
             lease_ts = time.time() + ttl
@@ -521,14 +792,28 @@ def release_intent(target, node_id, owner, force=False):
         node = load(target).get(str(node_id or ""))
         if node is None or node.get("kind") != "intent":
             raise ValueError("intent 不存在: %s" % node_id)
-        if node.get("state") not in ("running", "blocked"):
-            raise ValueError("release 失败：intent 不是 running/blocked")
+        if node.get("state") not in ("running", "blocked", "quarantined"):
+            raise ValueError("release 失败：intent 不是 running/blocked/quarantined")
         if not force and str(node.get("owner") or "") != owner:
             raise ValueError("release 失败：owner 不匹配（修僵尸请用 force）")
+        payload = node.get("payload") or {}
+        if payload.get("planner_assignment") or payload.get("assignment_mode") == "planner":
+            # P2-2：Planner 单写者派单必须走 close/requeue 显式流程；旧 release/force release
+            # 不得把 running/quarantined 的 Planner 派单直接放回 open 绕过确认与审计。
+            raise ValueError(
+                "PLANNER_ASSIGNMENT_RELEASE_FORBIDDEN: intent 由 Planner 单写者派单管理"
+                "（state=%s，assignment_id=%s），禁止使用 release/force release；"
+                "请使用 assignment close（quarantined/open）或显式 requeue 处理"
+                % (node.get("state") or "-",
+                   payload.get("assignment_id") or payload.get("last_assignment_id") or "-"))
+        merge = {"lease_until": "", "lease_ts": 0, "heartbeat_at": "",
+                 "attempt_id": "", "fencing_token": "", "fencing_epoch": 0}
+        if node.get("state") == "quarantined":
+            merge.update(_ASSIGNMENT_CLEAR_FIELDS)
+            merge["last_assignment_id"] = str(
+                payload.get("assignment_id") or payload.get("last_assignment_id") or "")
         return _update_node_locked(
-            target, node_id, state="open", owner="",
-            payload_merge={"lease_until": "", "lease_ts": 0, "heartbeat_at": "",
-                           "attempt_id": "", "fencing_token": "", "fencing_epoch": 0})
+            target, node_id, state="open", owner="", payload_merge=merge)
 
 
 def reclaim_intent(target, node_id, max_attempts=3, force=False):
@@ -548,6 +833,10 @@ def reclaim_intent(target, node_id, max_attempts=3, force=False):
         if node.get("state") != "running":
             raise ValueError("reap 失败：intent 状态不是 running（当前 %s）" % node.get("state"))
         payload = node.get("payload") or {}
+        if payload.get("assignment_mode") == "planner":
+            raise ValueError("intent 由 Planner 单写者派单管理（assignment_id=%s），"
+                             "不能按租约回收；请用 assignment close requeue 显式处理"
+                             % (payload.get("assignment_id") or "-"))
         lease_ts = float(payload.get("lease_ts") or 0)
         if lease_ts and lease_ts > now and not force:
             raise ValueError("租约未过期（租约至 %s），拒绝回收活任务；"
@@ -584,7 +873,7 @@ def reclaim_orphans(target, max_attempts=3, skip_owners=None):
     - attempts >= max_attempts → state=exhausted，payload 记原因，不再无限重试。
     返回 {"reclaimed": [...], "exhausted": [...], "skipped_live": [...]}。
     """
-    out = {"reclaimed": [], "exhausted": [], "skipped_live": []}
+    out = {"reclaimed": [], "exhausted": [], "skipped_live": [], "skipped_assignment": []}
     skip_lower = {str(x).strip().lower() for x in (skip_owners or []) if str(x).strip()}
     now = time.time()
     with ledger_mod.exclusive(target, "graph"):
@@ -593,6 +882,14 @@ def reclaim_orphans(target, max_attempts=3, skip_owners=None):
             if n.get("kind") != "intent" or n.get("state") != "running":
                 continue
             payload = n.get("payload") or {}
+            if payload.get("assignment_mode") == "planner":
+                out["skipped_assignment"].append({
+                    "id": str(n.get("id") or ""),
+                    "owner": str(n.get("owner") or ""),
+                    "assignment_id": str(payload.get("assignment_id") or ""),
+                    "assignment_state": str(payload.get("assignment_state") or ""),
+                })
+                continue
             lease_ts = float(payload.get("lease_ts") or 0)
             if lease_ts and lease_ts > now:
                 continue

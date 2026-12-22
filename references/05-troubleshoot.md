@@ -159,8 +159,8 @@ nonce 一次性。`must_run` 只能执行一次。
 | `doctor runtime` 漂移 | `runtime_env.framework_drift()` 发现副本 VERSION/关键文件哈希不一致 | 把当前仓库根镜像同步到各副本 `framework/`，保留 `_user_meta.json`，同步后重跑 `selftest_gate.py` 与 `doctor` |
 | 平台创建子代理 403 | WorkBuddy/ZCode 等审查长角色卡文本 | 用角色卡 `neutral_prompt` 创建，子代理读取 `prompt_file`（`state/spawn-prompts/...`），再单独发送 `must_run` 完成 hello |
 | `INTENT_BUDGET_EXCEEDED`（旁路 403） | 经 mproxy 的请求被 intent 配额硬闸拦下 | 看响应头 `X-APF-Guard` 与正文 `fix`；Planner 用 `intent budget --extend` 追加，或暂停该意图；被拦记录在 `inventory/proxy-logs/blocked_index.jsonl` |
-| `FENCING_REQUIRED`（旁路 409） | DSH Worker 发往目标的请求缺 `X-APF-Attempt`/`X-APF-Fencing` 头 | 重新 `armament_claim` 取最新 `attempt_id`/`fencing_token`，按三头模板重发（`X-APF-Intent` + `X-APF-Attempt` + `X-APF-Fencing`）；409 是本地闸门，不是目标响应 |
-| `STALE_LEASE`（旁路 409） | 请求携带的 `attempt_id`/`fencing_token` 与当前活动租约不符（意图已 release/pause/完成，或已被重新 claim） | 旧请求作废、不要重试；若仍应执行，重新 `armament_claim` 用新三头发包；旧脚本继续跑会被持续拒绝 |
+| `FENCING_REQUIRED`（旁路 409） | DSH 派单 Worker 发往目标的请求缺 `X-APF-Attempt`/`X-APF-Fencing` 头（未 attach 或 attach 后忘带） | 先确认已用 Planner 任务里的 `assignment_id` 调用 `armament_attach`，拿到 `attempt_id`/`fencing_token` 后按三头模板重发（`X-APF-Intent` + `X-APF-Attempt` + `X-APF-Fencing`）；禁止自行 `armament_claim`；409 是本地闸门，不是目标响应 |
+| `STALE_LEASE`（旁路 409） | 请求携带的 `attempt_id`/`fencing_token` 与当前活动派单不符（意图已隔离/requeue/完成，或已被 Planner 重派新 assignment） | 旧请求与旧 token 永久作废、不要重试；Worker 立刻停手报告 Planner，由 Planner 确认旧 Worker 停止后 `armament_assignment_requeue(confirm=true)` 显式重派，再 `armament_worker_run`；旧 CLI 兼容模式才按旧流程重新 claim |
 | `LEASE_EXPIRED`（旁路 409） | token 正确但租约 TTL 已过期（心跳未续上） | 插件心跳续租后再发；已过期则重新 claim；检查 DSH 插件/8799 是否存活 |
 | `DIRECT_HTTP_NOT_PROXIED` / `PROXY_BYPASS_DENIED` / `WEB_FETCH_NOT_PROXIED`（插件拒绝） | `tools/pre-execute` 出站闸门发现直连目标、删除代理变量/`--noproxy`，或使用无法走 mproxy 的 DSH `web_fetch` | 按错误里的 `修复`：用 pwsh 加载 `inventory/proxy-logs/proxy-env.ps1` 或 `capture.py --target <T> run -- <cmd>`，带齐三头；不要换直连方式规避 |
 | `capture.budget_source=reported_only`（Dashboard 黄条） | 未检测到匹配当前目标的存活 mproxy（只存在 DSH 估算） | 估算 `used_reported` 不扣配额；检查 `capture.py --target <T> doctor` / `capture status`，确认 active-proxy.json 指向当前目标且端口监听 |
@@ -196,41 +196,15 @@ python body.py --target T --role Leader mission bootstrap --file T/MISSION.md --
 
 sidecar 已接管，别抢方向盘。改用 `sidecar status` 与 `msg inbox`。
 
-## 六、已知的框架缺陷（与业务功能无关）
-
-> **这一节会过期。** 下面记的是撰写时在某个版本上实测到的现象，行号尤其容易失效。
-> 新版本里可能已修好——所以**先复现再对照**，别看到 `--- passed` 就以为文档错了。
-> 复现命令：`python scripts/selftest_gate.py --full`，看它报的失败项与堆栈。
-
-### 测试崩溃 A：test_p8_delivery.py 的 read_text
-
-```python
-len((unit / "rotation-attempts.jsonl").read_text().splitlines()) == 3
-```
-
-`read_text()` 漏了 `encoding="utf-8"`，而同函数其他三处都有。
-`rotation-attempts.jsonl` 里的 `reason` 含中文，于是 GBK 解码崩。
-
-**影响**：只影响测试，不影响运行。修法就是补 `encoding="utf-8"`。
-**注意**：若框架已统一加 `PYTHONUTF8=1` 或补了 encoding，这条就不会再出现。
-
-### 测试崩溃 B：test_p2_oracles.py 的空列表索引
-
-```python
-p = next((p for p in matches if p["location"] in ("query","path","body")), matches[0])
-```
-
-`matches` 为空时 `matches[0]` 抛 `IndexError`。单跑通过，全量序列里可能失败
-（依赖前序测试留下的 recon 状态）。
-
-**影响**：只影响测试。它常排在 p8 之前，一崩就会掩盖 A 的现象——
-这是"7 条失败"与"直接崩溃"两种观察结果差异的来源。
+## 六、已知运行边界
 
 ### bound_pid=0
 
 receipt 里 `bound_pid` 记 0，说明 PID 绑定没真正生效。
 用户已明确搁置这一项。**实际影响**：PID 层面的角色隔离强度有限，
 所以 Verifier 的独立性要靠你在编排层保证（见 `04-evidence.md`）。
+
+> 纯净版不附带测试套件与本地评测靶场；排错时以 `body.py --target T doctor` 与 `preflight.py` 的实时输出为准。
 
 ## 七、诊断命令
 
@@ -253,16 +227,13 @@ python body.py --target T --role Leader msg inbox --agent leader
 
 # 环境自检
 python <skill>/scripts/preflight.py --target T
-
-# 门禁是否还拦得住
-python <skill>/scripts/selftest_gate.py
 ```
 
 ## 八、修不好了怎么办
 
-1. **先跑 `scripts/selftest_gate.py`** —— 门禁不过说明副本被改过
-2. **跑 `scripts/preflight.py --target T`** —— 环境问题一目了然
-3. **看 `framework/使用说明.md` 第 9 章「排错速查」** —— 作者原版清单
+1. **先跑 `scripts/preflight.py --target T`** —— 环境问题一目了然
+2. **跑 `body.py --target T doctor`** —— 查看环境/旁路/角色健康与修复建议
+3. **看 `使用说明.md` 第 9 章「排错速查」** —— 常见报错清单
 4. **`body --role Leader intent reap`** —— 回收租约过期/无租约的僵尸 running intent（`--id <iid>` 指定一条，`--force --reason` 仅 Leader 可强制回收活租约）；兼容旧入口 `body repair --orphans`
 5. **`state export` / `traffic-repair --dry-run`** —— 账本不一致时用
 

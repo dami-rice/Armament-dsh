@@ -31,7 +31,7 @@ python body.py --target ./eng host next --brief --json
 已经 init 过目标时，第一步可只保留 `mission bootstrap --brief`（也可用原来的 `init` 再 `mission bootstrap`）。
 `host next --brief` 只裁剪展示字段，`next_action`、tick 推进和全部判定不变；要看完整 `can_close`/`tick_result` 去掉 `--brief` 即可。
 
-就这样。**不需要**先跑 `preflight.py` / `selftest_gate.py` / `prompt_lint.py`，**不需要** `apf.py setup`、`host list`、
+就这样。**不需要**先跑 `preflight.py`，**不需要** `apf.py setup`、`host list`、
 `check_roles.py` 或 Dashboard；这些是排错/进阶工具。需要自定义禁测项或目标时，把 `MISSION.md` 写到 `./eng/MISSION.md`
 （或 `--file` 传入）再 bootstrap 即可，结构见 `references/03-mission.md`。
 
@@ -98,10 +98,10 @@ python body.py --target ./eng --role Leader mission check
 | 常见报错（ROLE_NOT_READY / TARGET_OUTSIDE_WORKSPACE / 403 等） | `references/05-troubleshoot.md` |
 | 共享项目库 `--project`、多宿主配方、Dashboard、web 控制台 | `references/01-quickstart.md`、`docs/HOST_ADAPTERS.md` |
 
-Dashboard、`scripts/preflight.py`、`scripts/selftest_gate.py`、`framework/prompt_lint.py`、`framework/check_roles.py` 都是**可选**工具，
+Dashboard、`scripts/preflight.py`、`scripts/check_roles.py` 都是**可选**工具，
 不是启动前提；`host next` 返回异常或角色持续不工作时再用它们定位。
 
 ## 六、本技能不附带靶场
 
-`framework/lab/` 是框架自测用的，不是开工前提，不要删也不要拿它当唯一目标。用户给了目标就用真实 scope；
+本纯净版不附带测试套件或评测靶场；用户给了目标就用真实 scope；
 没有目标就先问用户。开始前确认：目标已获授权、scope 精确、起点（URL/凭据/测试账号）已明确。

@@ -29,6 +29,8 @@ const MAX_TEXT = 2000
 const MAX_DETAIL = 12000
 const MAX_DSH_WORKER_RUNS = 32
 const DSH_WORKER_KEEP_MS = 120_000
+const DSH_ATTACH_TIMEOUT_MS = 180_000
+const DSH_WATCHDOG_INTERVAL_MS = 15_000
 export const DSH_DEFAULT_LEASE_TTL = 600
 export const DSH_MIN_LEASE_TTL = 60
 export const DSH_MAX_LEASE_TTL = 7200
@@ -292,6 +294,16 @@ export function normalizeTargets(payload) {
   }
 }
 
+function comparablePath(value) {
+  const raw = String(value ?? '').trim()
+  if (!raw) return ''
+  try {
+    return resolve(raw).toLowerCase()
+  } catch {
+    return raw.toLowerCase()
+  }
+}
+
 function countList(value) {
   if (Array.isArray(value)) return value.length
   return num(value)
@@ -388,6 +400,11 @@ export function normalizeSnapshot(snap, meta = {}) {
       used_reported: num(item.used_reported),
       used_evidence: num(item.used_evidence),
       reconcile_warning: text(item.reconcile_warning, 300),
+      assignment_id: text(item.assignment_id, 120),
+      assignment_state: text(item.assignment_state, 30),
+      assignment_request_id: text(item.assignment_request_id, 120),
+      planner_assignment: bool(item.planner_assignment),
+      quarantine_reason: text(item.quarantine_reason, 500),
       remaining: num(item.remaining),
       reserved: num(item.reserved),
       attempts: num(item.attempts),
@@ -753,11 +770,21 @@ export class ArmamentService {
     this._dshWorkersSave = Promise.resolve()
     this._dshHeartbeatTimer = null
     this._dshHeartbeatBusy = false
-    this._loadDshWorkers()
+    this._dshWatchdogTimer = null
+    this._dshCloseQueue = new Map()
+    this._dshCloseFlushPromise = null
+    this._dshCloseRetryTimer = null
+    this._dshCloseTimerDueAt = 0
+    this.attachTimeoutMs = Math.max(5000, num(options.attachTimeoutMs, DSH_ATTACH_TIMEOUT_MS))
+    // 先完成全部内存状态初始化，再读盘/启动恢复任务，避免异步恢复访问未初始化字段。
     this._sessionBindings = new Map()
     this._bindingsLoaded = false
     this._inflightTargets = undefined
     this._inflightSnapshots = new Map()
+    this._loadDshWorkers()
+    // P0-2：启动时把上次崩溃/重启遗留的未收口派单（含未绑定 childId 的占位 run）
+    // 立即转 quarantined，并启动带退避的关闭重试队列，避免永久卡 running。
+    void this._reconcileStaleDshRuns()
   }
 
   async _loadBindings() {
@@ -830,22 +857,179 @@ export class ArmamentService {
     return { session_id: sid, target: target.name, target_info: pickTarget(target) }
   }
 
-  /** Track one DSH Worker subagent spawned by armament_worker_run while it is alive. */
-  registerDshWorker({ childId, name, label, target, targetPath, scopeHosts, intentId, agent, sessionId, handle } = {}) {
-    const id = text(childId, 120).trim()
-    if (!id) return null
+  /**
+   * 软删除目标项目：始终按目标名在最新目标列表中解析真实路径，再交给 dashboard
+   * `/api/project/trash` 移入回收站；同时清理指向它的会话绑定、自动派单与本插件缓存。
+   * 不接受浏览器直接传任意 path，且存在运行中的 DSH Worker 时拒绝删除。
+   */
+  async deleteTarget(rawTarget) {
+    if (!this.allowControl) {
+      throw new BridgeError('CONTROL_DISABLED', '当前插件配置 allowControl=false，项目删除已禁用', 403)
+    }
+    const wanted = text(rawTarget, 200).trim()
+    if (!wanted) throw new BridgeError('INVALID_PARAMS', '缺少 target', 400)
+    const list = await this.targets({ fresh: true })
+    const target = list.targets.find(t => t.name === wanted || t.base_name === wanted)
+    if (!target) {
+      throw new BridgeError('TARGET_UNKNOWN', `未知的 Armament 目标：${wanted}`, 404)
+    }
+    const targetPathKey = comparablePath(target.path)
+    const busy = [...this._dshWorkers.values()].filter((run) => {
+      if (!run || run.status !== 'running') return false
+      if (run.target === target.name || run.target === target.base_name) return true
+      return Boolean(targetPathKey) && comparablePath(run.targetPath) === targetPathKey
+    })
+    if (busy.length) {
+      throw new BridgeError('TARGET_BUSY', `项目「${target.name}」仍有 ${busy.length} 个 DSH Worker 在执行，请等待完成或停止后再删除。`, 409)
+    }
+
+    let result
+    try {
+      result = obj(await this._requestJson('/api/project/trash', {
+        method: 'POST',
+        body: { path: target.path },
+      }))
+    } catch (error) {
+      await this._audit({ kind: 'project_delete', ok: false, target: target.name, error: text(error?.message ?? error, 300) })
+      throw error
+    }
+    if (result.ok === false) {
+      throw new BridgeError('DASHBOARD_ERROR', `删除项目失败：${text(result.error || result.message || 'dashboard 未确认', 300)}`, 502)
+    }
+
+    this._targetsCache = { at: 0, value: undefined }
+    this._snapshotCache.delete(target.path)
+    await this._loadBindings()
+    const affectedSessions = []
+    for (const [sid, bound] of [...this._sessionBindings.entries()]) {
+      if (bound === target.name || bound === target.base_name) {
+        this._sessionBindings.delete(sid)
+        affectedSessions.push(sid)
+      }
+    }
+    if (affectedSessions.length) await this._saveBindings()
+    for (const sid of affectedSessions) {
+      if (!this.autoDispatch?.disable) continue
+      try {
+        await this.autoDispatch.disable(sid)
+      } catch {}
+    }
+
+    const trashedName = text(result.name, 160) || target.name
+    await this._audit({
+      kind: 'project_delete',
+      ok: true,
+      target: target.name,
+      trashed_name: trashedName,
+      trashed_at: text(result.trashed_at, 60),
+      affected_sessions: affectedSessions.length,
+    })
+    return {
+      ok: true,
+      target: target.name,
+      name: trashedName,
+      trashed: true,
+      trashed_at: text(result.trashed_at, 60),
+      affected_sessions: affectedSessions.length,
+    }
+  }
+
+  /** 清理历史 run：先删过期终态，再优先淘汰最早结束的 run，避免误删仍在运行的 Worker。 */
+  _pruneDshWorkers() {
     const now = Date.now()
     for (const [key, run] of this._dshWorkers) {
-      if (run.status !== 'running' && now - run.settledAt > DSH_WORKER_KEEP_MS) this._dshWorkers.delete(key)
+      if (run.status !== 'running' && now - run.settledAt > DSH_WORKER_KEEP_MS) {
+        this._dshWorkers.delete(key)
+        this._dshWorkerHandles.delete(key)
+      }
     }
     while (this._dshWorkers.size >= MAX_DSH_WORKER_RUNS) {
-      const oldest = [...this._dshWorkers.entries()].sort((a, b) => a[1].startedAt - b[1].startedAt)[0]
+      const entries = [...this._dshWorkers.entries()].sort((a, b) => {
+        const aRun = a[1].status === 'running' ? 1 : 0
+        const bRun = b[1].status === 'running' ? 1 : 0
+        return aRun - bRun || num(a[1].settledAt || a[1].startedAt) - num(b[1].settledAt || b[1].startedAt)
+      })
+      const oldest = entries[0]
       if (!oldest) break
       this._dshWorkers.delete(oldest[0])
       this._dshWorkerHandles.delete(oldest[0])
     }
+  }
+
+  /**
+   * P0-3：Planner assign 成功后、宿主 startActivation 返回前，立刻登记占位 run 并启动
+   * attach watchdog。占位 run 使用 pending:<assignment_id> 作为临时 childId，并持久化到
+   * dsh-workers.json，确保插件在 spawn 挂起/崩溃时重启也能收口该派单。
+   */
+  reserveDshAssignment({ assignmentId, intentId, name, label, target, targetPath, scopeHosts, sessionId } = {}) {
+    const aid = text(assignmentId, 120).trim()
+    if (!aid) return null
+    const id = `pending:${aid}`
+    const now = Date.now()
+    this._pruneDshWorkers()
+    const existing = this._dshWorkers.get(id)
+    if (existing && existing.status === 'running') return { id, pending_id: id, ...this._publicDshWorker(existing) }
     const run = {
       childId: id,
+      pendingId: id,
+      name: text(name || aid, 80),
+      label: text(label, 300),
+      target: text(target, 160),
+      targetPath: text(targetPath, 500),
+      scopeHosts: normalizeScopeHosts(scopeHosts),
+      intentId: text(intentId, 120),
+      attemptId: '',
+      assignmentId: aid,
+      assignmentState: 'dispatching',
+      spawnDeadline: now + this.attachTimeoutMs,
+      agent: '',
+      conversationId: text(sessionId, 200).trim(),
+      status: 'running',
+      claimed: false,
+      cancelRequested: false,
+      startedAt: now,
+      settledAt: 0,
+      stopReason: '',
+      assignmentClosed: false,
+    }
+    this._dshWorkers.set(id, run)
+    this._startDshWatchdogTimer()
+    void this._saveDshWorkers()
+    return { id, pending_id: id, ...this._publicDshWorker(run) }
+  }
+
+  /** P0-3：宿主返回 childId 后，把占位 run 迁移到真实 childId（保留已经发生的 attach 状态）。 */
+  bindDshWorkerChild(pendingId, { childId, name, handle } = {}) {
+    const pid = text(pendingId, 120).trim()
+    const cid = text(childId, 120).trim()
+    const run = this._dshWorkers.get(pid)
+    if (!run) return { ok: false, error: 'pending_not_found' }
+    if (!cid) return { ok: false, error: 'missing_child_id', status: run.status }
+    if (run.status !== 'running') {
+      return { ok: false, stale: true, status: run.status, stopReason: run.stopReason }
+    }
+    if (pid !== cid) {
+      this._dshWorkers.delete(pid)
+      this._dshWorkerHandles.delete(pid)
+      run.pendingId = pid
+      run.childId = cid
+      this._dshWorkers.set(cid, run)
+    }
+    if (name) run.name = text(name, 80)
+    if (handle && typeof handle === 'object') this._dshWorkerHandles.set(cid, handle)
+    void this._saveDshWorkers()
+    return { ok: true, worker: this._publicDshWorker(run) }
+  }
+
+  /** Track one DSH Worker subagent spawned by armament_worker_run while it is alive. */
+  registerDshWorker({ childId, pendingId, name, label, target, targetPath, scopeHosts, intentId, agent, sessionId, handle, assignmentId, assignmentState, spawnDeadline } = {}) {
+    const id = text(childId, 120).trim()
+    if (!id) return null
+    const now = Date.now()
+    this._pruneDshWorkers()
+    const run = {
+      childId: id,
+      pendingId: text(pendingId, 140),
       name: text(name, 80),
       label: text(label, 300),
       target: text(target, 160),
@@ -853,6 +1037,9 @@ export class ArmamentService {
       scopeHosts: normalizeScopeHosts(scopeHosts),
       intentId: text(intentId, 120),
       attemptId: '',
+      assignmentId: text(assignmentId, 120),
+      assignmentState: text(assignmentState || (assignmentId ? 'dispatching' : ''), 30),
+      spawnDeadline: num(spawnDeadline, assignmentId ? now + this.attachTimeoutMs : 0),
       agent: text(agent, 130),
       conversationId: text(sessionId, 200).trim(),
       status: 'running',
@@ -861,14 +1048,16 @@ export class ArmamentService {
       startedAt: now,
       settledAt: 0,
       stopReason: '',
+      assignmentClosed: false,
     }
     this._dshWorkers.set(id, run)
     if (handle && typeof handle === 'object') this._dshWorkerHandles.set(id, handle)
+    if (run.assignmentId) this._startDshWatchdogTimer()
     void this._saveDshWorkers()
     return this._publicDshWorker(run)
   }
 
-  settleDshWorker(childId, { status = 'done', stopReason = '', release = true } = {}) {
+  settleDshWorker(childId, { status = 'done', stopReason = '', release = true, closeMode = '' } = {}) {
     const id = text(childId, 120).trim()
     const run = this._dshWorkers.get(id)
     if (!run) return
@@ -882,12 +1071,16 @@ export class ArmamentService {
     // A1：Worker 结束/异常死亡后若意图仍停在 running，自动放回 open，避免 owner 锁死。
     if (release !== false && run.intentId) {
       const whyMap = {
-        failed: `DSH Worker 异常结束（${run.stopReason || 'error'}），自动释放 running 意图`,
-        cancelled: `DSH Worker 已取消（${run.stopReason || 'cancelled'}），自动释放 running 意图`,
-        lost: `DSH Worker 状态丢失（${run.stopReason || 'lost'}），自动释放 running 意图`,
-        done: `DSH Worker 已结束但未 finish（${run.stopReason || 'done'}），自动释放 running 意图`,
+        failed: `DSH Worker 异常结束（${run.stopReason || 'error'}），未 finish 的意图不再自动回到待领取池`,
+        cancelled: `DSH Worker 已取消（${run.stopReason || 'cancelled'}），释放派单占用`,
+        lost: `DSH Worker 状态丢失（${run.stopReason || 'lost'}），未 finish 的意图需确认后重派`,
+        done: `DSH Worker 已结束但未 finish（${run.stopReason || 'done'}），未 finish 的意图需确认`,
       }
-      void this._releaseDshRunIntent(run, whyMap[run.status] || whyMap.done)
+      // Planner 单写者派单：已 attach 的异常/失联进 quarantined（显式 requeue 才回 open）；
+      // 尚未 attach 的失败（如 spawn/preflight 失败）确认没有发包，可安全回 open。
+      // P1-2：调用方可显式传 closeMode（不明 spawn 结果强制 quarantined）。
+      const mode = closeMode || (run.assignmentId ? ((run.claimed || run.attachAmbiguous) ? 'quarantined' : 'open') : '')
+      void this._releaseDshRunIntent(run, whyMap[run.status] || whyMap.done, mode)
     }
   }
 
@@ -975,12 +1168,15 @@ export class ArmamentService {
       const raw = JSON.parse(readFileSync(this.workersFile, 'utf8'))
       const items = Array.isArray(raw?.workers) ? raw.workers : []
       for (const item of items.slice(-MAX_DSH_WORKER_RUNS)) {
-        const childId = text(item?.childId, 120).trim()
+        const pendingRaw = text(item?.pendingId, 140).trim()
+        const childRaw = text(item?.childId, 120).trim()
+        const childId = childRaw || pendingRaw || (item?.assignmentId ? `pending:${text(item.assignmentId, 120).trim()}` : '')
         if (!childId) continue
         const statusRaw = text(item.status, 20).trim()
         const stale = statusRaw === 'running' || !DSH_WORKER_STATUSES.has(statusRaw)
         this._dshWorkers.set(childId, {
           childId,
+          pendingId: pendingRaw || (childId.startsWith('pending:') ? childId : ''),
           name: text(item.name || childId, 80),
           label: text(item.label, 300),
           target: text(item.target, 160),
@@ -988,6 +1184,9 @@ export class ArmamentService {
           scopeHosts: normalizeScopeHosts(item.scopeHosts),
           intentId: text(item.intentId, 120),
           attemptId: text(item.attemptId, 160),
+          assignmentId: text(item.assignmentId, 120),
+          assignmentState: text(item.assignmentState, 30),
+          spawnDeadline: num(item.spawnDeadline, 0),
           agent: text(item.agent, 130),
           conversationId: text(item.conversationId, 200).trim(),
           status: stale ? 'lost' : statusRaw,
@@ -996,11 +1195,31 @@ export class ArmamentService {
           startedAt: num(item.startedAt, Date.now()),
           settledAt: stale ? Date.now() : num(item.settledAt, 0),
           stopReason: stale ? 'plugin_restart' : text(item.stopReason, 80),
+          assignmentClosed: item.assignmentClosed === true,
         })
       }
     } catch (error) {
       this.logger?.warn?.(`dsh-armament: 读取 DSH Worker 记录失败：${text(error?.message ?? error, 300)}`)
     }
+  }
+
+  /** P0-2：启动时收口上次进程遗留的未关闭派单（running 已标 lost，或终态但关闭未确认）。 */
+  _reconcileStaleDshRuns() {
+    if (!this.allowControl) return Promise.resolve()
+    const pending = []
+    for (const run of this._dshWorkers.values()) {
+      const aid = text(run?.assignmentId ?? '', 120).trim()
+      if (!aid || run.assignmentClosed === true) continue
+      const astate = text(run?.assignmentState ?? '', 30).trim().toLowerCase()
+      // 即使本地已记录 open/requeue/quarantined，只要服务端关闭未确认就补发一次；
+      // 关闭接口本身对同名 assignment 幂等，不会重复改变状态。
+      const closeMode = (astate === 'open' || astate === 'requeue') ? 'open' : 'quarantined'
+      const why = run.stopReason === 'plugin_restart'
+        ? '插件重启/宿主关闭：上次运行中的 DSH Worker 已丢失，派单转入隔离待确认'
+        : '上次关闭派单未获服务端确认，启动后补发隔离收口'
+      pending.push(this._enqueueDshClose(run, closeMode, why))
+    }
+    return pending.length ? Promise.allSettled(pending) : Promise.resolve()
   }
 
   _saveDshWorkers() {
@@ -1021,11 +1240,174 @@ export class ArmamentService {
     return next
   }
 
-  async _releaseDshRunIntent(run, reason = '') {
+  /** 把 Planner 派单关闭/隔离请求放入带退避的重试队列；返回首次投递的 Promise（不抛错）。 */
+  _enqueueDshClose(run, mode = 'quarantined', reason = '') {
+    const assignmentId = text(run?.assignmentId ?? '', 120).trim()
+    const iid = text(run?.intentId ?? '', 120).trim()
+    const target = text(run?.target ?? '', 160).trim()
+    const targetPath = text(run?.targetPath ?? '', 500).trim()
+    if (!assignmentId || !iid || (!target && !targetPath)) return Promise.resolve({ ok: false, skipped: 'missing_assignment_fields' })
+    const modeS = ['open', 'quarantined', 'requeue'].includes(String(mode || '').toLowerCase())
+      ? String(mode).toLowerCase()
+      : (run?.claimed ? 'quarantined' : 'open')
+    let task = this._dshCloseQueue.get(assignmentId)
+    if (!task) {
+      task = {
+        assignmentId,
+        intentId: iid,
+        target,
+        targetPath,
+        sessionId: text(run?.conversationId ?? '', 200).trim(),
+        mode: modeS,
+        reason: text(reason, 500),
+        attempts: 0,
+        nextAt: 0,
+        generation: 1,
+        createdAt: Date.now(),
+      }
+      this._dshCloseQueue.set(assignmentId, task)
+    } else {
+      // 同一派单的关闭指令被更新（如 open → quarantined）：递增 generation，
+      // 让仍在途的旧请求结果作废，避免旧请求 4xx 把新任务从队列里删掉。
+      task.mode = modeS
+      task.reason = text(reason, 500)
+      task.nextAt = 0
+      task.attempts = 0
+      task.generation = num(task.generation, 0) + 1
+    }
+    if (!this.allowControl) {
+      return Promise.resolve({ ok: false, skipped: 'control_disabled' })
+    }
+    return this._flushDshPendingCloses()
+  }
+
+  _nextDshCloseDelay(fallbackMs = 2000) {
+    const now = Date.now()
+    let earliest = Infinity
+    for (const task of this._dshCloseQueue.values()) {
+      const at = num(task.nextAt, 0)
+      if (at <= 0) return 200
+      earliest = Math.min(earliest, at)
+    }
+    return Number.isFinite(earliest) ? Math.max(200, earliest - now) : fallbackMs
+  }
+
+  _scheduleDshCloseFlush(delayMs = 2000) {
+    if (!this._dshCloseQueue.size) return
+    const delay = Math.max(200, num(delayMs, 2000))
+    const dueAt = Date.now() + delay
+    if (this._dshCloseRetryTimer) {
+      if (dueAt >= num(this._dshCloseTimerDueAt, 0)) return
+      clearTimeout(this._dshCloseRetryTimer)
+      this._dshCloseRetryTimer = null
+    }
+    this._dshCloseTimerDueAt = dueAt
+    this._dshCloseRetryTimer = setTimeout(() => {
+      this._dshCloseRetryTimer = null
+      this._dshCloseTimerDueAt = 0
+      if (this._dshCloseQueue.size) void this._flushDshPendingCloses()
+    }, delay)
+    if (typeof this._dshCloseRetryTimer.unref === 'function') this._dshCloseRetryTimer.unref()
+  }
+
+  _flushDshPendingCloses() {
+    if (this._dshCloseFlushPromise) {
+      return this._dshCloseFlushPromise.then(() => this._flushDshPendingCloses())
+    }
+    this._dshCloseFlushPromise = (async () => {
+      const now = Date.now()
+      for (const task of [...this._dshCloseQueue.values()]) {
+        if (task.nextAt && task.nextAt > now) continue
+        const gen = num(task.generation, 0)
+        const req = {
+          assignmentId: task.assignmentId,
+          intentId: task.intentId,
+          target: task.target,
+          targetPath: task.targetPath,
+          mode: task.mode,
+          reason: text(task.reason, 500),
+        }
+        const isCurrent = () => this._dshCloseQueue.get(req.assignmentId) === task && num(task.generation, 0) === gen
+        try {
+          let targetPath = req.targetPath
+          if (!targetPath) {
+            const resolved = await this.resolveTarget(req.target, { sessionId: task.sessionId })
+            targetPath = resolved.path
+            if (isCurrent()) task.targetPath = targetPath
+          }
+          await this._dshWrite(targetPath, '/api/dsh/assignment', {
+            target: targetPath,
+            intent_id: req.intentId,
+            assignment_id: req.assignmentId,
+            mode: req.mode,
+            reason: text(req.reason, 500),
+            actor: 'dsh-armament',
+          }, { target: req.target || '', action: 'dsh_assignment_close', intent_id: req.intentId,
+               assignment_id: req.assignmentId, mode: req.mode })
+          if (!isCurrent()) {
+            // 请求期间任务已被新指令覆盖：保留新任务，稍后立即补发。
+            task.nextAt = 0
+            continue
+          }
+          this._dshCloseQueue.delete(req.assignmentId)
+          const run = [...this._dshWorkers.values()].find(r => r.assignmentId === req.assignmentId)
+          if (run) {
+            run.assignmentState = req.mode
+            run.assignmentClosed = true
+            void this._saveDshWorkers()
+          }
+        } catch (error) {
+          if (!isCurrent()) {
+            task.nextAt = 0
+            continue
+          }
+          const status = num(error?.status, 0)
+          // P0-4：404（dashboard 尚未就绪/目标暂不可见）、408/425/429 属于可重试的 4xx；
+          // 只有明确的语义拒绝（如 400 不匹配/已是终态、403、410 等）才停止重试。
+          const retryable4xx = status === 404 || status === 408 || status === 425 || status === 429
+          if (status >= 400 && status < 500 && !retryable4xx) {
+            // 4xx 表示服务端已确认语义拒绝（如派单已被处理/不匹配），重试不会成功；停止并留审计。
+            this._dshCloseQueue.delete(req.assignmentId)
+            const droppedRun = [...this._dshWorkers.values()].find(r => r.assignmentId === req.assignmentId)
+            if (droppedRun) {
+              droppedRun.assignmentState = req.mode
+              droppedRun.assignmentClosed = true
+              void this._saveDshWorkers()
+            }
+            this.logger?.warn?.(`dsh-armament: 关闭派单 ${req.assignmentId} 被服务端拒绝（HTTP ${status}），停止重试：${text(error?.message ?? error, 300)}`)
+            try {
+              await this._audit({
+                kind: 'dsh_assignment_close_failed', ok: false,
+                target: req.target || '', intent_id: req.intentId,
+                assignment_id: req.assignmentId, mode: req.mode,
+                http_status: status, error: text(error?.message ?? error, 300),
+              })
+            } catch { /* ignore audit failure */ }
+            continue
+          }
+          task.attempts += 1
+          const delay = Math.min(60000, 2000 * Math.pow(2, Math.min(5, task.attempts - 1)))
+          task.nextAt = Date.now() + delay
+          task.lastError = text(error?.message ?? error, 300)
+          this.logger?.warn?.(`dsh-armament: 关闭派单 ${req.assignmentId} 失败（第 ${task.attempts} 次），${Math.round(delay / 1000)}s 后重试：${task.lastError}`)
+        }
+      }
+      if (this._dshCloseQueue.size) this._scheduleDshCloseFlush(this._nextDshCloseDelay())
+      return { ok: true, pending: this._dshCloseQueue.size }
+    })().finally(() => { this._dshCloseFlushPromise = null })
+    return this._dshCloseFlushPromise
+  }
+
+  async _releaseDshRunIntent(run, reason = '', mode = '') {
     const iid = text(run?.intentId ?? '', 120).trim()
     if (!iid) return
     let targetPath = text(run?.targetPath ?? '', 500).trim()
     if (!targetPath && !text(run?.target ?? '', 160).trim()) return
+    const assignmentId = text(run?.assignmentId ?? '', 120).trim()
+    if (assignmentId) {
+      const closeMode = mode || (run.claimed ? 'quarantined' : 'open')
+      return this._enqueueDshClose(run, closeMode, reason)
+    }
     try {
       if (!targetPath) {
         const resolved = await this.resolveTarget(run.target, { sessionId: run.conversationId })
@@ -1046,18 +1428,25 @@ export class ArmamentService {
   async dshPreflight({ target, agent, ok = true, detail = '', intentId = '', sessionId } = {}) {
     const worker = this.cleanDshAgent(agent)
     const run = this._findDshWorkerRun({ sessionId, agent: worker })
-    const iid = text(intentId ?? run?.intentId ?? '', 120).trim()
+    const claimedIid = text(intentId ?? '', 120).trim()
+    const runIid = text(run?.intentId ?? '', 120).trim()
+    // 审计加固：run.intentId 是本地派单归属的唯一权威，Worker 传入的 intent_id
+    // 只可用于空值回填，不能覆盖另一个意图（否则 preflight 失败会关错单、真单卡死）。
+    const intentMismatch = Boolean(run && runIid && claimedIid && claimedIid !== runIid)
+    const iid = run ? (runIid || claimedIid) : claimedIid
     const why = text(detail ?? '', 500)
     await this._audit({
       kind: 'worker_preflight', ok: Boolean(ok), actor: 'armament-worker',
       target: run?.target || text(target ?? '', 160),
       agent: worker, intent_id: iid,
       status: ok ? 'verified_full' : 'failed_preflight', detail: why,
+      ...(intentMismatch ? { intent_mismatch: true, claimed_intent_id: claimedIid } : {}),
     })
     if (!ok) {
       if (run) {
         if (!run.agent) run.agent = worker
-        if (iid) run.intentId = iid
+        if (!run.intentId && claimedIid) run.intentId = claimedIid
+        const publicIntentId = run.intentId || iid
         this.settleDshWorker(run.childId, { status: 'failed', stopReason: 'failed_preflight' })
         if (run.conversationId && typeof this.autoDispatch?.notifyWorkerFinished === 'function') {
           try {
@@ -1067,7 +1456,7 @@ export class ArmamentService {
               worker: {
                 name: run.name || run.childId,
                 child_id: run.childId,
-                intent_id: iid,
+                intent_id: publicIntentId,
                 state: 'failed_preflight',
                 verdict: '',
                 reason: why || 'Worker 启动自检失败（pwsh/临时文件不可用）',
@@ -1080,14 +1469,22 @@ export class ArmamentService {
           }
         }
       }
-      return { ok: false, status: 'failed_preflight', intent_id: iid, detail: why }
+      return { ok: false, status: 'failed_preflight', intent_id: run ? (run.intentId || iid) : iid, detail: why,
+               ...(intentMismatch ? { intent_mismatch: true } : {}) }
     }
-    return { ok: true, status: 'verified_full', intent_id: iid }
+    return { ok: true, status: 'verified_full', intent_id: iid,
+             ...(intentMismatch ? { intent_mismatch: true } : {}) }
   }
 
-  _findDshWorkerRun({ sessionId, agent } = {}) {
+  _findDshWorkerRun({ sessionId, agent, assignmentId } = {}) {
     const sid = text(sessionId, 120).trim()
     const key = text(agent, 120).trim()
+    const aid = text(assignmentId, 120).trim()
+    if (aid) {
+      for (const run of this._dshWorkers.values()) {
+        if (run.assignmentId === aid) return run
+      }
+    }
     if (sid && this._dshWorkers.has(sid)) return this._dshWorkers.get(sid)
     for (const run of this._dshWorkers.values()) {
       if (sid && run.childId === sid) return run
@@ -1150,7 +1547,17 @@ export class ArmamentService {
       done: '已完成',
       failed: '异常结束',
       cancelled: '已取消',
-      lost: '状态丢失（插件重启）',
+      lost: '状态丢失',
+    }
+    // P2-1：lost 不再统一显示“插件重启”，按真实 stopReason 区分展示，避免排查误导。
+    if (run.status === 'lost') {
+      const whyRaw = String(run.stopReason || '').trim()
+      const why = whyRaw.toLowerCase()
+      if (why === 'plugin_restart') statusCn.lost = '状态丢失（插件重启）'
+      else if (why === 'spawn_attach_timeout') statusCn.lost = '状态丢失（启动后超时未绑定）'
+      else if (why === 'spawn_no_child_id') statusCn.lost = '状态丢失（宿主未返回子代理 ID）'
+      else if (why.includes('timeout')) statusCn.lost = '状态丢失（启动超时）'
+      else if (whyRaw) statusCn.lost = `状态丢失（${whyRaw}）`
     }
     return {
       id: run.childId,
@@ -1158,6 +1565,8 @@ export class ArmamentService {
       label: run.label,
       target: run.target,
       intent_id: run.intentId,
+      assignment_id: run.assignmentId || '',
+      assignment_state: run.assignmentState || '',
       status: run.status,
       status_cn: statusCn[run.status] || run.status,
       cancel_requested: Boolean(run.cancelRequested),
@@ -1237,7 +1646,9 @@ export class ArmamentService {
     }
     if (!response.ok) {
       const message = text(obj(data).error ?? obj(data).message ?? raw, 300)
-      throw new BridgeError('DASHBOARD_ERROR', `Armament 仪表盘返回 HTTP ${response.status}：${message || '无错误说明'}`, response.status >= 400 && response.status < 500 ? 400 : 502)
+      // 保留真实 4xx 状态码（404/408/425/429 等重试判定需要；此前统一压成 400 会丢失语义）。
+      const mappedStatus = response.status >= 400 && response.status < 500 ? response.status : 502
+      throw new BridgeError('DASHBOARD_ERROR', `Armament 仪表盘返回 HTTP ${response.status}：${message || '无错误说明'}`, mappedStatus)
     }
     return data
   }
@@ -1335,6 +1746,14 @@ export class ArmamentService {
     if (this._dshHeartbeatTimer) {
       clearInterval(this._dshHeartbeatTimer)
       this._dshHeartbeatTimer = null
+    }
+    if (this._dshWatchdogTimer) {
+      clearInterval(this._dshWatchdogTimer)
+      this._dshWatchdogTimer = null
+    }
+    if (this._dshCloseRetryTimer) {
+      clearTimeout(this._dshCloseRetryTimer)
+      this._dshCloseRetryTimer = null
     }
     try {
       await this.dashboardHost?.dispose?.()
@@ -1533,7 +1952,16 @@ export class ArmamentService {
     const target = await this.resolveTarget(input.target || '', { sessionId: sid })
     const list = await this.targets()
     const { bodyPath, python } = await this._resolveTooling(list.workspace || '')
-    const budget = clampInt(input.budget, 100, 5000, 200)
+    // 未提供预算（undefined/null/空串）应使用默认 200；只有显式数值才做范围判定与提示。
+    const budgetProvided = input.budget !== undefined && input.budget !== null && String(input.budget).trim() !== ''
+    const budgetArg = budgetProvided ? input.budget : undefined
+    const requestedBudgetNum = Number(budgetArg)
+    const requestedBudget = budgetProvided && Number.isFinite(requestedBudgetNum) ? Math.floor(requestedBudgetNum) : null
+    const budget = clampInt(budgetArg, 100, 5000, 200)
+    const budgetClamped = requestedBudget !== null && requestedBudget !== budget
+    const budgetNote = budgetClamped
+      ? `请求预算 ${requestedBudget} 不在 100..5000 范围内，已调整为 ${budget} 次探测`
+      : (budgetProvided && requestedBudget === null ? `预算参数不是有效数字，已使用默认 ${budget} 次探测` : '')
     const priority = clampInt(input.priority, 0, 10, 5)
     const testClass = text(input.testClass ?? '', 80).replace(/[^a-z0-9._-]/gi, '').slice(0, 80)
     const acceptance = text(input.acceptance ?? '', 2000).trim()
@@ -1575,6 +2003,7 @@ export class ArmamentService {
         await this._audit({
           kind: 'intent_create', ok: true, actor: 'armament-router', target: target.name,
           session_id: sid, intent_id: parsed.node.id, test_class: testClass || '', budget,
+          budget_requested: requestedBudget, budget_clamped: budgetClamped,
         })
         return {
           ok: true,
@@ -1585,6 +2014,9 @@ export class ArmamentService {
           test_class: testClass,
           priority,
           budget,
+          budget_requested: requestedBudget,
+          budget_clamped: budgetClamped,
+          budget_note: budgetNote,
           acceptance,
           why,
           falsify,
@@ -1708,6 +2140,14 @@ export class ArmamentService {
     return agent
   }
 
+  /** P1-1：由宿主返回的 childId（Worker SessionId）推导唯一合法 Worker 身份键。 */
+  _dshWorkerKeyForChild(childId) {
+    const cid = text(childId, 120).trim()
+    if (!cid || cid.startsWith('pending:')) return ''
+    const clean = cid.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80)
+    return clean ? `dsh:${clean}`.slice(0, 118) : ''
+  }
+
   cleanDshIntent(raw) {
     const id = text(raw, 120).trim()
     if (!id || /\s/.test(id)) throw new BridgeError('INVALID_PARAMS', '缺少或非法的 intent_id', 400)
@@ -1721,6 +2161,169 @@ export class ArmamentService {
     this._targetsCache = { at: 0, value: undefined }
     await this._audit({ kind: 'dsh_worker', ok: result.ok !== false, ...auditEntry })
     return result
+  }
+
+  /** Planner 单写者派单：spawn Worker 前原子占用 intent（Worker 不再自行 claim）。 */
+  async dshAssign({ target, intentId, planner = 'dsh:planner', requestId = '', workerHint = '', sessionId } = {}) {
+    const id = this.cleanDshIntent(intentId)
+    const plannerKey = this.cleanDshAgent(planner || 'dsh:planner')
+    const resolved = await this.resolveTarget(target, { sessionId })
+    const result = await this._dshWrite(resolved.path, '/api/dsh/assign', {
+      target: resolved.path,
+      intent_id: id,
+      planner: plannerKey,
+      request_id: text(requestId, 160),
+      worker_hint: text(workerHint, 120),
+    }, { target: resolved.name, action: 'dsh_assign', intent_id: id, planner: plannerKey })
+    return {
+      ok: result.ok !== false,
+      target: resolved.name,
+      intent_id: text(result.intent_id ?? id, 120),
+      assignment_id: text(result.assignment_id ?? '', 120),
+      assignment_state: text(result.assignment_state ?? 'dispatching', 30),
+      attempt_id: text(result.attempt_id ?? '', 160),
+      owner: text(result.owner ?? '', 130),
+      state: text(result.state ?? 'running', 40),
+      attempts: num(result.attempts, 0),
+      quota: num(result.quota, 0),
+      used_actual: num(result.used_actual ?? result.used, 0),
+      used_reported: num(result.used_reported, 0),
+    }
+  }
+
+  /** Worker 启动后绑定 Planner 派单并取得 fencing 凭据（token 只在返回值里，不写盘）。 */
+  async dshAttach({ target, intentId, assignmentId, agent, sessionId } = {}) {
+    const id = this.cleanDshIntent(intentId)
+    const aid = String(assignmentId ?? '').trim()
+    if (!/^asg-[A-Za-z0-9-]{4,120}$/.test(aid)) {
+      throw new BridgeError('INVALID_PARAMS', '缺少或非法的 assignment_id（应来自 armament_worker_run 派单）', 400)
+    }
+    const worker = this.cleanDshAgent(agent)
+    const sid = text(sessionId, 120).trim()
+    // P1-1：只按 assignment_id 查当前插件登记的本地 run；找不到就拒绝，绝不继续调后端 attach。
+    let run = null
+    for (const candidate of this._dshWorkers.values()) {
+      if (candidate.assignmentId === aid) { run = candidate; break }
+    }
+    if (!run) {
+      throw new BridgeError('ASSIGNMENT_RUN_NOT_FOUND',
+        `本地找不到 assignment_id=${aid} 对应的派单记录（插件重启、非本插件派单或伪造 assignment_id）；已拒绝 attach，不会调用后端。`, 409)
+    }
+    if (run.status !== 'running' || run.assignmentClosed) {
+      throw new BridgeError('ASSIGNMENT_STALE',
+        `派单 ${aid} 的本地 Worker 记录已终止（state=${run.status}${run.stopReason ? `，reason=${run.stopReason}` : ''}），旧 assignment_id 不能再次 attach；请由 Planner 确认后显式 requeue 重派。`, 409)
+    }
+    if (!run.childId || String(run.childId).startsWith('pending:')) {
+      throw new BridgeError('ASSIGNMENT_NOT_BOUND_YET',
+        `派单 ${aid} 仍处于 spawn 占位阶段，尚未绑定子代理 SessionId；请稍后重试 attach。`, 409)
+    }
+    const childId = String(run.childId).trim()
+    const expectedWorker = this._dshWorkerKeyForChild(childId)
+    if (!expectedWorker) {
+      throw new BridgeError('WORKER_IDENTITY_MISMATCH', `派单 ${aid} 的子代理标识无效，拒绝 attach。`, 403)
+    }
+    if ((run.agent && run.agent !== worker) || worker !== expectedWorker) {
+      throw new BridgeError('WORKER_IDENTITY_MISMATCH',
+        `调用 Worker 身份 ${worker} 与派单 ${aid} 派出的子代理 ${expectedWorker} 不一致，拒绝 attach。`, 403)
+    }
+    if (sid && sid !== childId) {
+      throw new BridgeError('WORKER_IDENTITY_MISMATCH',
+        `调用 Worker 会话 ${sid} 与派单 ${aid} 的子代理会话 ${childId} 不一致，拒绝 attach。`, 403)
+    }
+    const resolved = await this.resolveTarget(target || run.target || '', { sessionId: sid || sessionId })
+    let result
+    try {
+      result = await this._dshWrite(resolved.path, '/api/dsh/attach', {
+        target: resolved.path,
+        intent_id: id,
+        assignment_id: aid,
+        agent: worker,
+      }, { target: resolved.name, action: 'dsh_attach', intent_id: id, agent: worker, assignment_id: aid })
+    } catch (error) {
+      const httpStatus = num(error?.status, 0)
+      // 4xx 是服务端确定性拒绝（未 attach）；5xx/网络错误结果未知，按可能已 attach 处理，
+      // 结算时强制走进隔离而非 open，避免服务端已绑定但本地误退回重派。
+      if (!(httpStatus >= 400 && httpStatus < 500)) run.attachAmbiguous = true
+      throw error
+    }
+    if (run.status !== 'running' || run.assignmentClosed) {
+      const staleWhy = `attach 返回时派单 ${aid} 已被关闭/超时隔离（state=${run.status}${run.stopReason ? `，reason=${run.stopReason}` : ''}）`
+      await this._enqueueDshClose({ ...run, target: resolved.name, targetPath: resolved.path },
+        'quarantined', staleWhy).catch(() => {})
+      throw new BridgeError('ASSIGNMENT_STALE', `${staleWhy}；本次不会下发 fencing 凭据，请由 Planner 确认后显式 requeue。`, 409)
+    }
+    run.agent = worker
+    run.claimed = true
+    run.attachAmbiguous = false
+    run.assignmentId = aid
+    run.assignmentState = 'attached'
+    run.targetPath = resolved.path
+    if (result?.intent_id || id) run.intentId = text(result?.intent_id ?? id, 120)
+    run.attemptId = text(result?.attempt_id ?? '', 160)
+    void this._saveDshWorkers()
+    this._startDshHeartbeatTimer()
+    return {
+      ok: result.ok !== false,
+      target: resolved.name,
+      intent_id: text(result.intent_id ?? id, 120),
+      assignment_id: aid,
+      assignment_state: text(result.assignment_state ?? 'attached', 30),
+      owner: text(result.owner ?? worker, 130),
+      state: text(result.state ?? 'running', 40),
+      attempt_id: text(result.attempt_id ?? '', 160),
+      fencing_token: text(result.fencing_token ?? '', 200),
+      fencing_epoch: num(result.fencing_epoch, 0),
+      quota: num(result.quota, 0),
+      used_actual: num(result.used_actual ?? result.used, 0),
+      used_reported: num(result.used_reported, 0),
+      reconcile_warning: text(result.reconcile_warning ?? '', 500),
+      message: text(result.message ?? '', 300),
+    }
+  }
+
+  /** 关闭/隔离/requeue Planner 派单；不会自动回到可抢池。 */
+  async dshCloseAssignment({ target, intentId, assignmentId = '', mode = 'quarantined',
+                              reason = '', actor = 'dsh-armament', sessionId } = {}) {
+    const id = this.cleanDshIntent(intentId)
+    const modeS = text(mode || 'quarantined', 20).trim().toLowerCase()
+    if (!['open', 'quarantined', 'requeue'].includes(modeS)) {
+      throw new BridgeError('INVALID_PARAMS', 'mode 只允许 open/quarantined/requeue', 400)
+    }
+    const aid = text(assignmentId, 120)
+    const run = this._findDshWorkerRun({ sessionId, assignmentId: aid })
+    const resolved = await this.resolveTarget(target || run?.target || '', { sessionId })
+    const result = await this._dshWrite(resolved.path, '/api/dsh/assignment', {
+      target: resolved.path,
+      intent_id: id,
+      assignment_id: aid,
+      mode: modeS,
+      reason: text(reason, 500),
+      actor: text(actor, 120) || 'dsh-armament',
+    }, { target: resolved.name, action: 'dsh_assignment_close', intent_id: id,
+         assignment_id: aid, mode: modeS })
+    if (result.ok !== false) {
+      // 关闭/隔离/requeue 成功后，该 assignment 已结束：记录终态并标记 closed，
+      // 避免插件重启时把已 requeue（或已退回 open）的旧派单误判为遗留 running 再隔离。
+      // requeue 常由 Router 以空 assignment_id 调用，需按 intent_id 同步旧 run。
+      const matched = [...this._dshWorkers.values()].filter(candidate => (
+        candidate.assignmentId && (aid ? candidate.assignmentId === aid : id && candidate.intentId === id)
+      ))
+      if (run && run.assignmentId && !matched.includes(run)) matched.push(run)
+      for (const candidate of matched) {
+        candidate.assignmentState = modeS === 'quarantined' ? 'quarantined' : 'open'
+        candidate.assignmentClosed = true
+      }
+      if (matched.length) void this._saveDshWorkers()
+    }
+    return {
+      ok: result.ok !== false,
+      target: resolved.name,
+      intent_id: text(result.intent_id ?? id, 120),
+      assignment_id: text(result.assignment_id ?? aid ?? '', 120),
+      mode: modeS,
+      state: text(result.state ?? '', 40),
+      assignment_state: text(result.assignment_state ?? '', 30),
+    }
   }
 
   /** Claim an Armament intent for a DSH Worker and bind its owner identity. */
@@ -1808,7 +2411,58 @@ export class ArmamentService {
     }
   }
 
-  /** Auto-account HTTP requests made by a DSH Worker through native DSH tools. */
+  /** Planner 派单 watchdog：attach 超时不再自动回 open，而是隔离并等待显式 requeue。 */
+  _startDshWatchdogTimer() {
+    if (this._dshWatchdogTimer) return
+    this._dshWatchdogTimer = setInterval(() => {
+      void this._checkDshSpawnDeadlines().catch((error) => {
+        this.logger?.warn?.(`dsh-armament: 派单 watchdog 失败：${text(error?.message ?? error, 300)}`)
+      })
+    }, DSH_WATCHDOG_INTERVAL_MS)
+    if (typeof this._dshWatchdogTimer.unref === 'function') this._dshWatchdogTimer.unref()
+  }
+
+  async _checkDshSpawnDeadlines() {
+    if (!this.allowControl) return
+    const now = Date.now()
+    for (const run of this._dshWorkers.values()) {
+      if (run.status !== 'running' || !run.assignmentId || run.claimed) continue
+      if (!run.spawnDeadline || now < run.spawnDeadline) continue
+      run.status = 'lost'
+      run.stopReason = 'spawn_attach_timeout'
+      run.settledAt = now
+      const handle = this._dshWorkerHandles.get(run.childId)
+      this._dshWorkerHandles.delete(run.childId)
+      // 不确定 Worker 是否已启动：尽力中断/回收宿主句柄，随后把意图隔离。
+      for (const fn of [handle?.dispose, handle?.interrupt]) {
+        if (typeof fn !== 'function') continue
+        try { await Promise.resolve(fn.call(handle)) } catch { /* best effort */ }
+      }
+      void this._saveDshWorkers()
+      await this._releaseDshRunIntent(
+        run, 'Worker 在 attach 截止时间内未绑定派单，转入隔离待确认', 'quarantined')
+      try {
+        if (run.conversationId && typeof this.autoDispatch?.notifyWorkerFinished === 'function') {
+          await this.autoDispatch.notifyWorkerFinished({
+            sessionId: run.conversationId,
+            target: run.target,
+            worker: {
+              name: run.name || run.childId,
+              child_id: run.childId,
+              intent_id: run.intentId,
+              state: 'spawn_timeout',
+              verdict: '',
+              reason: 'Worker 未在截止时间内 attach，意图已隔离；确认后由 Planner 显式 requeue 重派',
+              summary: '',
+              evidence_count: 0,
+            },
+          })
+        }
+      } catch (error) {
+        this.logger?.warn?.(`dsh-armament: 上报 spawn_timeout 失败：${text(error?.message ?? error, 300)}`)
+      }
+    }
+  }
   async noteDshUsage({ agent, sessionId, tool, count = 1, method = 'GET', url = '', status, note = '' } = {}) {
     const worker = this.cleanDshAgent(agent)
     const run = this._findDshWorkerRun({ sessionId, agent: worker })
@@ -2106,7 +2760,11 @@ export class ArmamentService {
     // B4 快速修复：Worker 调 armament_finish 即结算其 DSH Worker 槽位，避免 slots 长期占满。
     try {
       const run = this._findDshWorkerRun({ sessionId, agent: worker })
-      if (run) this.settleDshWorker(run.childId, { status: 'done', stopReason: st, release: false })
+      if (run) {
+        // finish 已成功收口意图，标记派单已关闭，重启时不再把该 run 误当遗留派单补隔离。
+        if (out.ok) run.assignmentClosed = true
+        this.settleDshWorker(run.childId, { status: 'done', stopReason: st, release: false })
+      }
     } catch (error) {
       this.logger?.warn?.(`dsh-armament: 结算 DSH Worker 失败：${text(error?.message ?? error, 300)}`)
     }

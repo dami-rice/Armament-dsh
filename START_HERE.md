@@ -25,5 +25,5 @@ Verifier 等 `CREATE_VERIFIER` 再拉；`WAIT` 就是等；遇到 `BLOCKED_REQUE
 
 ## 不用先做的事
 
-`preflight.py`、`selftest_gate.py`、`prompt_lint.py`、`check_roles.py`、`apf.py setup`、`host list/current`、Dashboard 都**不是启动前提**，
+`preflight.py`、`check_roles.py`、`apf.py setup`、`host list/current`、Dashboard 都**不是启动前提**，
 有问题或要进阶再用。项目库（`--project`）、多宿主适配、旁路/证据细节分别见 `references/` 与 `SKILL.md`。

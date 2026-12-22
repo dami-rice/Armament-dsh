@@ -280,7 +280,8 @@ POST_ROUTES = ("/api/project/trash", "/api/project/restore",
                "/api/project/purge", "/api/trash/empty", "/api/project/rename",
                "/api/intent/budget", "/api/intent/pause", "/api/worker/add",
                "/api/role/rotate", "/api/planner/remind", "/api/mission/update",
-               "/api/dsh/claim", "/api/dsh/heartbeat", "/api/dsh/usage",
+               "/api/dsh/claim", "/api/dsh/assign", "/api/dsh/attach", "/api/dsh/assignment",
+               "/api/dsh/heartbeat", "/api/dsh/usage",
                "/api/dsh/record", "/api/dsh/finish", "/api/dsh/release",
                "/api/dsh/standard")
 
@@ -457,6 +458,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 out = actions.dsh_claim(
                     target, body.get("intent_id"), body.get("agent"),
                     ttl=body.get("ttl"))
+            elif path == "/api/dsh/assign":
+                out = actions.dsh_assign(
+                    target, body.get("intent_id"), planner=body.get("planner") or "",
+                    request_id=body.get("request_id") or "",
+                    worker_hint=body.get("worker_hint") or "")
+            elif path == "/api/dsh/attach":
+                out = actions.dsh_attach(
+                    target, body.get("intent_id"), body.get("assignment_id"),
+                    body.get("agent"))
+            elif path == "/api/dsh/assignment":
+                out = actions.dsh_assignment_close(
+                    target, body.get("intent_id"),
+                    assignment_id=body.get("assignment_id") or "",
+                    mode=body.get("mode") or "quarantined",
+                    reason=body.get("reason") or "",
+                    actor=body.get("actor") or "")
             elif path == "/api/dsh/heartbeat":
                 out = actions.dsh_heartbeat(
                     target, body.get("intent_id"), body.get("agent"),

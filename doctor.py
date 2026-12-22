@@ -57,7 +57,7 @@ def _runtime():
                 "drifted": drifted,
                 "fix": [] if ok else
                        ["同步框架副本（robocopy 仓库根到各副本 framework /MIR，保留 _user_meta.json），"
-                        "再跑 selftest_gate 与 doctor"]}
+                        "再跑 preflight 与 doctor"]}
     except Exception as exc:
         return {"layer": "runtime", "ok": False, "drifted": [],
                 "reason": str(exc),

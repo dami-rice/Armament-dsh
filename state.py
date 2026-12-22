@@ -752,7 +752,7 @@ INTENT_STATUSES = tuple(INTENT_FLOW)
 _GRAPH_INTENT_STATUS_TO_DB = {
     "open": "proposed", "running": "running", "paused": "paused",
     "done": "done", "blocked": "blocked", "exhausted": "exhausted",
-    "stopped": "blocked", "deleted": "exhausted",
+    "stopped": "blocked", "deleted": "exhausted", "quarantined": "blocked",
 }
 _DB_INTENT_STATUS_TO_GRAPH = {
     "proposed": "open", "approved": "open", "running": "running",

@@ -63,7 +63,7 @@ export function buildAutoDispatchPrompt() {
     '   - event="worker_finished"：有 Worker 已收尾。立刻复核它的发现与证据并入账（需要时调用 armament_finding_record / armament_finding_verify），检查意图状态；不要等待其他正在运行的 Worker。',
     '   - event="pending_intents" 或没有 event 字段的待领取队列观测：只处理状态为“待领取”（status=proposed）且负责人为空的意图。',
     '2. 每次唤醒都要检查是否还有空闲 Worker 槽位（max_workers - 运行中数量）；只要有槽位且还有未测面，就继续创建/派发下一批意图，不要因为仍有 Worker 在运行就停下来等它。',
-    '3. 派发 Worker 时调用 armament_worker_run，必须传 intent_id 与 target；提示词写明目标、意图、授权边界、证据要求和回写要求；不要重复派发已在运行或已收尾的意图。',
+    '3. 派发 Worker 时调用 armament_worker_run，必须传 intent_id 与 target（工具在 spawn 前原子占用意图，只允许派“待领取”意图）；提示词写明目标、意图、授权边界、证据要求和回写要求；不要重复派发已在运行、已隔离（quarantined）或已收尾的意图。',
     '4. 没有可处理事项或并发已满时，只回复一句简短中文说明，不要派发 Worker。',
     '5. 自动派单由宿主插件和 armament_autodispatch 工具管理；处理本消息时不要创建、修改或删除定时任务。',
     '6. 完成后用中文简短汇报：处理了哪个 Worker 的收尾或派发了哪些 intent_id、Worker 名称/childId、剩余槽位。',

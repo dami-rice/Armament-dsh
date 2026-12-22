@@ -15,6 +15,31 @@ window.__ModuleLoader__.load({
 .ds-ha-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; width: 100%; }
 .ds-ha-select, .ds-ha-btn { height: 32px; box-sizing: border-box; border-radius: 9px; border: 0.5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 12px; padding: 0 12px; }
 .ds-ha-select { max-width: 390px; }
+.ds-ha-target-picker { position: relative; max-width: 430px; }
+.ds-ha-target-trigger { display: inline-flex; align-items: center; justify-content: space-between; gap: 10px; max-width: 430px; min-width: 150px; cursor: pointer; text-align: left; font-family: inherit; }
+.ds-ha-target-trigger:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.ds-ha-target-trigger:disabled { opacity: .55; cursor: default; }
+.ds-ha-target-trigger-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-ha-target-trigger-caret { flex: none; color: var(--dsw-alias-label-tertiary); font-size: 10px; line-height: 1; }
+.ds-ha-target-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; min-width: min(390px, calc(100vw - 32px)); max-width: min(520px, calc(100vw - 32px)); max-height: 320px; overflow: auto; box-sizing: border-box; padding: 6px; display: flex; flex-direction: column; gap: 2px; border-radius: 12px; border: 0.5px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.18); }
+.ds-ha-target-row { display: flex; align-items: center; gap: 4px; min-width: 0; border-radius: 8px; }
+.ds-ha-target-row:hover, .ds-ha-target-row.is-active { background: var(--dsw-alias-interactive-bg-hover); }
+.ds-ha-target-choice { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; line-height: 1.45; text-align: left; padding: 8px 6px 8px 10px; border-radius: 8px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-ha-target-row.is-active .ds-ha-target-choice { font-weight: 600; }
+.ds-ha-target-choice:focus-visible, .ds-ha-target-delete:focus-visible, .ds-ha-target-trigger:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.ds-ha-target-delete { flex: none; width: 28px; height: 28px; margin-right: 2px; border: 0; border-radius: 7px; background: transparent; color: var(--dsw-alias-state-error-primary, #d64545); font: inherit; font-size: 17px; font-weight: 700; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.ds-ha-target-delete:hover { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d64545) 14%, transparent); }
+.ds-ha-target-delete:disabled { opacity: 0.45; cursor: default; }
+.ds-ha-modal.is-delete-target { width: min(440px, 100%); }
+.ds-ha-delete-text { margin: 0; font-size: 13px; line-height: 1.65; color: var(--dsw-alias-label-secondary); word-break: break-word; }
+.ds-ha-delete-name { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.ds-ha-delete-note { margin-top: 8px; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-tertiary); }
+.ds-ha-delete-error { margin-top: 12px; padding: 9px 11px; border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.ds-ha-delete-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
+.ds-ha-delete-cancel { height: 32px; padding: 0 14px; }
+.ds-ha-btn-danger { height: 32px; box-sizing: border-box; border: 0; border-radius: 8px; background: var(--dsw-alias-state-error-primary, #d64545); color: #fff; font: inherit; font-size: 12.5px; font-weight: 600; padding: 0 14px; white-space: nowrap; cursor: pointer; }
+.ds-ha-btn-danger:hover { opacity: 0.9; }
+.ds-ha-btn-danger:disabled { opacity: 0.55; cursor: default; }
 .ds-ha-btn { cursor: pointer; padding: 0 14px; font-weight: 500; }
 .ds-ha-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
 .ds-ha-btn:disabled { opacity: 0.5; cursor: default; }
@@ -429,6 +454,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
     function intentTone(status, statusCn) {
       const s = String(status || '') + ' ' + String(statusCn || '')
       if (/running|claimed|leased|执行|运行/.test(s)) return 'ok'
+      if (/quarantined|隔离/.test(s)) return 'warn'
       if (/paused|blocked|暂停|阻塞/.test(s)) return 'warn'
       if (/failed|error|失败/.test(s)) return 'danger'
       if (/done|completed|已完成|完成/.test(s)) return 'info'
@@ -460,12 +486,18 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [updateNotice, setUpdateNotice] = useState('')
       const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
       const [updateAction, setUpdateAction] = useState('')
+      const [targetMenuOpen, setTargetMenuOpen] = useState(false)
+      const [targetToDelete, setTargetToDelete] = useState('')
+      const [deleteBusy, setDeleteBusy] = useState(false)
+      const [deleteError, setDeleteError] = useState('')
       const targetRef = useRef('')
+      const targetPickerRef = useRef(null)
       targetRef.current = target
 
       useEffect(() => {
         let stopped = false
         setBooted(false)
+        setTargetMenuOpen(false)
         setFindingSeverity('all')
         setFindingExpanded(false)
         const boot = async () => {
@@ -634,16 +666,32 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       }, [target, refreshNonce, sessionId])
 
       useEffect(() => {
-        if (!selectedFindingId && !selectedEventKey && !updateDialogOpen) return undefined
+        if (!selectedFindingId && !selectedEventKey && !updateDialogOpen && !targetMenuOpen && !targetToDelete) return undefined
         const onKeyDown = (event) => {
           if (event.key !== 'Escape') return
           if (selectedFindingId) setSelectedFindingId('')
           if (selectedEventKey) setSelectedEventKey('')
           if (updateDialogOpen && !(updateInfo && updateInfo.updating)) setUpdateDialogOpen(false)
+          if (targetMenuOpen) setTargetMenuOpen(false)
+          if (targetToDelete && !deleteBusy) {
+            setTargetToDelete('')
+            setDeleteError('')
+          }
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-      }, [selectedFindingId, selectedEventKey, updateDialogOpen, updateInfo])
+      }, [selectedFindingId, selectedEventKey, updateDialogOpen, updateInfo, targetMenuOpen, targetToDelete, deleteBusy])
+
+      useEffect(() => {
+        if (!targetMenuOpen) return undefined
+        const onDocMouseDown = (event) => {
+          if (targetPickerRef.current && !targetPickerRef.current.contains(event.target)) {
+            setTargetMenuOpen(false)
+          }
+        }
+        document.addEventListener('mousedown', onDocMouseDown)
+        return () => document.removeEventListener('mousedown', onDocMouseDown)
+      }, [targetMenuOpen])
 
       const manualRefresh = useCallback(() => {
         setError('')
@@ -713,18 +761,20 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         }
       }, [])
 
-      const onTargetChange = useCallback(async (event) => {
-        const next = event.target.value
-        if (!next) return
+      const selectTarget = useCallback(async (next) => {
+        const name = String(next || '').trim()
+        if (!name) return
+        setTargetMenuOpen(false)
+        if (name === targetRef.current) return
         if (sessionId) {
           try {
-            await postJson('/api/armament/session', { session: sessionId, target: next })
+            await postJson('/api/armament/session', { session: sessionId, target: name })
           } catch (err) {
             setError(err.message || String(err))
             return
           }
         }
-        setTarget(next)
+        setTarget(name)
         setLoading(true)
         setSnap(null)
         setError('')
@@ -733,6 +783,65 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         setFindingSeverity('all')
         setFindingExpanded(false)
       }, [sessionId])
+
+      const openDeleteTargetDialog = useCallback((name) => {
+        const value = String(name || '').trim()
+        if (!value) return
+        setTargetMenuOpen(false)
+        setDeleteError('')
+        setTargetToDelete(value)
+      }, [])
+
+      const closeDeleteTargetDialog = useCallback(() => {
+        if (deleteBusy) return
+        setTargetToDelete('')
+        setDeleteError('')
+      }, [deleteBusy])
+
+      const confirmDeleteTarget = useCallback(async () => {
+        const name = String(targetToDelete || '').trim()
+        if (!name || deleteBusy) return
+        setDeleteBusy(true)
+        setDeleteError('')
+        try {
+          const resp = await postJson('/api/armament/target/delete', { target: name })
+          const deletedName = (resp && (resp.target || resp.name)) || name
+          let nextList = []
+          try {
+            const list = await getJson('/api/armament/targets?fresh=1')
+            nextList = Array.isArray(list.targets) ? list.targets : []
+          } catch {
+            nextList = targets.filter(t => t.name !== name && t.name !== deletedName)
+          }
+          setTargets(nextList)
+          if (targetRef.current === name || targetRef.current === deletedName) {
+            setTarget('')
+            setSnap(null)
+            setFetchedAt('')
+            setSelectedFindingId('')
+            setSelectedEventKey('')
+            setFindingSeverity('all')
+            setFindingExpanded(false)
+            if (!sessionId) {
+              const fallback = nextList.find(t => t.current) || nextList[0]
+              if (fallback) {
+                setTarget(fallback.name)
+                setLoading(true)
+              } else {
+                setLoading(false)
+              }
+            } else {
+              setLoading(false)
+            }
+          }
+          setTargetToDelete('')
+          setError('')
+        } catch (err) {
+          setDeleteError(err.message || String(err))
+        } finally {
+          setDeleteBusy(false)
+        }
+      }, [targetToDelete, deleteBusy, targets, sessionId])
 
             const dshWorkers = snap && Array.isArray(snap.dsh_workers) ? snap.dsh_workers : []
       const dshActive = dshWorkers.filter(w => w.status === 'running')
@@ -757,7 +866,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         : null
       const intents = snap && Array.isArray(snap.intents) ? snap.intents : []
       const sortedIntents = intents.slice().sort((a, b) => {
-        const rank = (x) => /running|claimed|leased|执行|运行/.test((x.status || '') + (x.status_cn || '')) ? 0 : (/paused|blocked|暂停|阻塞/.test((x.status || '') + (x.status_cn || '')) ? 1 : 2)
+        const rank = (x) => /running|claimed|leased|执行|运行/.test((x.status || '') + (x.status_cn || '')) ? 0 : (/quarantined|隔离|paused|blocked|暂停|阻塞/.test((x.status || '') + (x.status_cn || '')) ? 1 : 2)
         return rank(a) - rank(b) || (b.priority || 0) - (a.priority || 0)
       })
       const targetMeta = targets.find(t => t.name === target) || null
@@ -861,7 +970,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                     ),
                     h('div', { className: 'ds-ha-feed-text' }, cleanEventText(e) || '（无描述）'),
                   )))
-                  : h('div', { className: 'ds-ha-empty' }, '今天暂无 DSH 回写。让 DSH Worker 调用 armament_claim / armament_record / armament_finish 后，这里会显示今日测试记录。'),
+                  : h('div', { className: 'ds-ha-empty' }, '今天暂无 DSH 回写。让 DSH Worker 在 Planner 派单后调用 armament_attach 绑定、armament_record / armament_finish 后，这里会显示今日测试记录。'),
                 dshDoneToday.length ? h('div', { className: 'ds-ha-pill-row' },
                   dshDoneToday.slice(0, 3).map(i => h('span', { className: 'ds-ha-pill ok', key: i.id }, '已完成 ' + i.id + ' · ' + (i.verdict || '已收尾')))
                 ) : null,
@@ -886,6 +995,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                       h('div', { className: 'ds-ha-row-sub' }, i.summary || '（无摘要）'),
                       i.used > 0 ? h('div', { className: 'ds-ha-progress' }, h('div', { className: 'ds-ha-progress-bar ' + barTone, style: { width: pct + '%' } })) : null,
                       i.paused_reason ? h('div', { className: 'ds-ha-row-sub dim' }, '暂停原因：' + i.paused_reason) : null,
+                      i.quarantine_reason ? h('div', { className: 'ds-ha-row-sub dim' }, '隔离原因：' + i.quarantine_reason) : null,
                     )
                   }))
                   : h('div', { className: 'ds-ha-empty' }, '当前没有意图'),
@@ -1314,6 +1424,48 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         )
       }
 
+      const renderDeleteTargetModal = () => {
+        if (!targetToDelete) return null
+        const deleting = deleteBusy
+        const close = () => {
+          if (deleting) return
+          setTargetToDelete('')
+          setDeleteError('')
+        }
+        return h('div', { className: 'ds-ha-modal-mask', onClick: close },
+          h('div', {
+            className: 'ds-ha-modal is-delete-target',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '确认删除项目',
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'ds-ha-modal-head' },
+              h('div', { className: 'ds-ha-modal-heading' },
+                h('div', { className: 'ds-ha-modal-tags' },
+                  h(Tag, { tone: 'danger' }, '删除项目'),
+                ),
+                h('h3', { className: 'ds-ha-modal-title' }, '确认删除这个项目？'),
+              ),
+              deleting ? null : h('button', { type: 'button', className: 'ds-ha-modal-close', onClick: close, 'aria-label': '关闭删除确认' }, '×'),
+            ),
+            h('div', { className: 'ds-ha-modal-body' },
+              h('p', { className: 'ds-ha-delete-text' },
+                '确定要删除项目「',
+                h('span', { className: 'ds-ha-delete-name' }, targetToDelete),
+                '」吗？',
+              ),
+              h('div', { className: 'ds-ha-delete-note' }, '项目会先移到 Armament 回收站（可从仪表盘回收站恢复），对应的会话绑定与自动派单会一并解除。'),
+              deleteError ? h('div', { className: 'ds-ha-delete-error' }, deleteError) : null,
+            ),
+            h('div', { className: 'ds-ha-delete-actions' },
+              h('button', { type: 'button', className: 'ds-ha-btn-ghost ds-ha-delete-cancel', onClick: close, disabled: deleting }, '取消'),
+              h('button', { type: 'button', className: 'ds-ha-btn-danger', onClick: confirmDeleteTarget, disabled: deleting }, deleting ? '删除中…' : '确定'),
+            ),
+          ),
+        )
+      }
+
       const updateCurrent = String((updateInfo && updateInfo.current_version) || (health && health.version) || '')
       const updateLatest = updateInfo && updateInfo.latest_version ? String(updateInfo.latest_version) : ''
       const updateChecking = Boolean(updateInfo && updateInfo.checking)
@@ -1356,6 +1508,11 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         )
       }
 
+      const targetOptionLabel = (t) => t.name + (t.current ? '（当前）' : '') + (t.last_active ? ' · ' + fmtShortDateTime(t.last_active) + ' 更新' : '')
+      const selectorVisible = targets.length > 0
+      const currentTargetLabel = target ? (targetMeta ? targetOptionLabel(targetMeta) : target) : (sessionId ? '选择已有项目…' : '选择项目…')
+      const canDeleteTargets = Boolean(health && health.allow_control)
+
       return h('div', { className: 'ds-ha-root', 'data-conversation-overscroll': 'none' },
         h('style', null, CSS),
         h('div', { className: 'ds-ha-inner' },
@@ -1386,9 +1543,45 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                 '自动派单 ' + (autoDispatch.enabled ? '开' : '关'),
               ) : null,
               h('span', { className: 'ds-ha-panel-meta' }, health && health.allow_control ? '控制需对话审批' : '只读视图'),
-              (targets.length > 1 || (sessionId && !target && targets.length > 0)) ? h('select', { className: 'ds-ha-select', value: target, onChange: onTargetChange, 'aria-label': '选择 Armament 目标' },
-                sessionId && !target ? h('option', { key: '__unbound', value: '' }, '选择已有项目…') : null,
-                targets.map(t => h('option', { key: t.name, value: t.name }, t.name + (t.current ? '（当前）' : '') + (t.last_active ? ' · ' + fmtShortDateTime(t.last_active) + ' 更新' : ''))),
+              selectorVisible ? h('div', { className: 'ds-ha-target-picker', ref: targetPickerRef },
+                h('button', {
+                  type: 'button',
+                  className: 'ds-ha-select ds-ha-target-trigger',
+                  onClick: () => setTargetMenuOpen(open => !open),
+                  'aria-haspopup': 'listbox',
+                  'aria-expanded': targetMenuOpen ? 'true' : 'false',
+                  'aria-label': '选择 Armament 目标',
+                  disabled: deleteBusy,
+                },
+                  h('span', { className: 'ds-ha-target-trigger-label' }, currentTargetLabel),
+                  h('span', { className: 'ds-ha-target-trigger-caret' }, targetMenuOpen ? '▴' : '▾'),
+                ),
+                targetMenuOpen ? h('div', { className: 'ds-ha-target-menu', role: 'listbox', 'aria-label': 'Armament 目标项目' },
+                  targets.map(t => {
+                    const optionLabel = targetOptionLabel(t)
+                    const active = t.name === target
+                    return h('div', { className: 'ds-ha-target-row' + (active ? ' is-active' : ''), key: t.name },
+                      h('button', {
+                        type: 'button',
+                        className: 'ds-ha-target-choice',
+                        role: 'option',
+                        'aria-selected': active ? 'true' : 'false',
+                        title: optionLabel,
+                        onClick: () => selectTarget(t.name),
+                      }, optionLabel),
+                      canDeleteTargets ? h('button', {
+                        type: 'button',
+                        className: 'ds-ha-target-delete',
+                        title: '删除项目 ' + t.name,
+                        'aria-label': '删除项目 ' + t.name,
+                        onClick: (event) => {
+                          event.stopPropagation()
+                          openDeleteTargetDialog(t.name)
+                        },
+                      }, '×') : null,
+                    )
+                  }),
+                ) : null,
               ) : null,
               h('button', { type: 'button', className: 'ds-ha-btn', onClick: manualRefresh, disabled: loading }, loading ? '刷新中…' : '立即刷新'),
               fetchedAt ? h('span', { className: 'ds-ha-refreshed' }, fetchedAt) : null,
@@ -1420,6 +1613,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         renderFindingModal(),
         renderEventModal(),
         renderUpdateModal(),
+        renderDeleteTargetModal(),
       )
     }
 

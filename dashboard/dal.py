@@ -376,7 +376,15 @@ def _collect_intents(target: Path, graph_nodes, warnings):
         proj["goal_id"] = str(pl.get("goal_id") or "")
         proj["created_at"] = str(node.get("created_at") or "")
         proj["completed_at"] = str(node.get("completed_at") or "")
-        proj["node_state"] = str(node.get("state") or "")
+        node_state = str(node.get("state") or "")
+        proj["node_state"] = node_state
+        if node_state == "quarantined":
+            proj["status"] = "quarantined"
+        proj["assignment_id"] = str(pl.get("assignment_id") or pl.get("quarantined_assignment_id") or "")
+        proj["assignment_state"] = str(pl.get("assignment_state") or "")
+        proj["assignment_request_id"] = str(pl.get("request_id") or "")
+        proj["planner_assignment"] = bool(pl.get("planner_assignment"))
+        proj["quarantine_reason"] = str(pl.get("quarantine_reason") or "")
         rows[iid] = proj
 
     out = []
@@ -405,6 +413,11 @@ def _collect_intents(target: Path, graph_nodes, warnings):
             "updated_at": str(d.get("updated_at") or ""),
             "evidence": _parse_list(d.get("evidence_json") or d.get("evidence")),
             "trace": _parse_list(d.get("trace_json") or d.get("trace")),
+            "assignment_id": str(d.get("assignment_id") or ""),
+            "assignment_state": str(d.get("assignment_state") or ""),
+            "assignment_request_id": str(d.get("assignment_request_id") or ""),
+            "planner_assignment": bool(d.get("planner_assignment")),
+            "quarantine_reason": str(d.get("quarantine_reason") or ""),
         })
 
     def _sort_key(it):
@@ -415,7 +428,7 @@ def _collect_intents(target: Path, graph_nodes, warnings):
 
     out.sort(key=_sort_key)
     counts = {"open": 0, "running": 0, "done": 0, "blocked": 0,
-              "exhausted": 0, "paused": 0, "stopped": 0}
+              "exhausted": 0, "paused": 0, "stopped": 0, "quarantined": 0}
     for it in out:
         st = it["status"].lower()
         if st in ("open", "proposed", "approved"):
@@ -432,6 +445,8 @@ def _collect_intents(target: Path, graph_nodes, warnings):
             counts["paused"] += 1
         elif st in ("stopped", "abandoned", "cancelled", "canceled"):
             counts["stopped"] += 1
+        elif st == "quarantined":
+            counts["quarantined"] += 1
         else:
             counts["open"] += 1
     return out, counts

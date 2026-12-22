@@ -40,3 +40,10 @@ venv/
 .vscode/
 *.pem
 *.key
+
+# 纯净仓库：测试与本地评测文件不进入版本库
+tests/
+tests_archive/
+tests_v*/
+eval/
+archive/legacy/eval/

@@ -32,6 +32,10 @@ SCHEMA = "body-events/v1"
 # 事件类型（给 Planner/Worker 常驻循环过滤用；新增类型只需追加常量）
 EVENT_TYPES = (
     "intent_dispatched",
+    "intent_assigned",
+    "intent_attached",
+    "intent_quarantined",
+    "intent_requeued",
     "intent_claimed",
     "intent_finished",
     "intent_released",

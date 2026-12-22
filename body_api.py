@@ -3641,6 +3641,85 @@ def intent_claim(target, intent_id, agent, ttl=None):
     return {"schema": "body-intent-claim/v1", "ok": True, "node": node}
 
 
+def intent_assign(target, intent_id, planner, request_id="", worker_hint=""):
+    """Planner 单写者派单：原子占用 open intent 并生成 assignment_id/派单凭证。"""
+    planner_s = str(planner or "").strip()
+    if not planner_s:
+        raise ValueError("intent assign 需要 planner")
+    import intent_dag
+    dag = intent_dag.status(target, intent_id)
+    if dag.get("ok") and not dag.get("satisfied"):
+        raise ValueError("DEPENDENCY_NOT_MET: %s 依赖未满足（%s）"
+                         % (intent_id, ",".join(dag.get("missing") or [])))
+    node = graph.assign_intent(target, intent_id, planner_s,
+                               request_id=request_id, worker_hint=worker_hint)
+    _sync_intent_projection(target)
+    payload = (node or {}).get("payload") or {}
+    _msg(target, "intent", planner_s, "Planner", "%s 派发 %s（等待 Worker attach）"
+         % (planner_s, intent_id), ref=intent_id,
+         data={"planner": planner_s, "assignment_id": payload.get("assignment_id") or ""})
+    try:
+        import events
+        events.append(target, "intent_assigned",
+                      {"id": intent_id, "planner": planner_s,
+                       "assignment_id": payload.get("assignment_id") or "",
+                       "attempt_id": payload.get("attempt_id") or "",
+                       "request_id": payload.get("request_id") or "",
+                       "summary": payload.get("summary") or ""},
+                      actor=planner_s, ref=intent_id)
+    except Exception:
+        pass
+    return {"schema": "body-intent-assign/v1", "ok": True, "node": node}
+
+
+def intent_attach(target, intent_id, assignment_id, agent):
+    """Worker 启动后绑定 Planner 派单，替换占位 owner 并下发 fencing 凭据。"""
+    agent_s = str(agent or "").strip()
+    if not agent_s:
+        raise ValueError("intent attach 需要 --agent")
+    node = graph.attach_intent(target, intent_id, assignment_id, agent_s)
+    _sync_intent_projection(target)
+    payload = (node or {}).get("payload") or {}
+    _msg(target, "intent", agent_s, "Planner", "%s 绑定派单 %s" % (agent_s, intent_id),
+         ref=intent_id, data={"agent": agent_s, "assignment_id": assignment_id})
+    try:
+        import events
+        events.append(target, "intent_attached",
+                      {"id": intent_id, "agent": agent_s,
+                       "assignment_id": assignment_id,
+                       "attempt_id": payload.get("attempt_id") or "",
+                       "fencing_epoch": payload.get("fencing_epoch") or 0},
+                      actor=agent_s, ref=intent_id)
+    except Exception:
+        pass
+    return {"schema": "body-intent-attach/v1", "ok": True, "node": node}
+
+
+def intent_assignment_close(target, intent_id, mode="quarantined", assignment_id="",
+                            reason="", actor=""):
+    """显式关闭/隔离/requeue Planner 派单；不自动把失联单放回 open。"""
+    mode_s = str(mode or "quarantined").strip().lower()
+    actor_s = str(actor or "").strip() or "dsh-armament"
+    node = graph.close_assignment(target, intent_id, mode=mode_s,
+                                  assignment_id=assignment_id, reason=reason, actor=actor_s)
+    _sync_intent_projection(target)
+    payload = (node or {}).get("payload") or {}
+    event_type = {"requeue": "intent_requeued", "open": "intent_released"}.get(mode_s, "intent_quarantined")
+    try:
+        import events
+        events.append(target, event_type,
+                      {"id": intent_id, "mode": mode_s,
+                       "assignment_id": assignment_id,
+                       "state": (node or {}).get("state") or "",
+                       "reason": str(reason or "")[:300],
+                       "actor": actor_s},
+                      actor=actor_s, ref=intent_id)
+    except Exception:
+        pass
+    return {"schema": "body-intent-assignment-close/v1", "ok": True, "node": node,
+            "mode": mode_s, "assignment_id": assignment_id}
+
+
 def intent_claim_next(target, agent, ttl=None, test_class="", timeout=0, poll=0.5,
                       on_poll=None):
     """v7.9.7：自动领取下一条 open intent。
@@ -3672,7 +3751,8 @@ def intent_claim_next(target, agent, ttl=None, test_class="", timeout=0, poll=0.
             except Exception:
                 pass
         rows = [n for n in graph.load(target).values()
-                if n.get("kind") == "intent" and n.get("state") == "open"]
+                if n.get("kind") == "intent" and n.get("state") == "open"
+                and not (n.get("payload") or {}).get("planner_assignment")]
         if want:
             rows = [n for n in rows
                     if str((n.get("payload") or {}).get("test_class") or "") == want]
@@ -3734,7 +3814,8 @@ def intent_wait(target, timeout=60, poll=1.0, test_class="", on_poll=None):
             except Exception:
                 pass
         rows = [n for n in graph.load(target).values()
-                if n.get("kind") == "intent" and n.get("state") == "open"]
+                if n.get("kind") == "intent" and n.get("state") == "open"
+                and not (n.get("payload") or {}).get("planner_assignment")]
         if want:
             rows = [n for n in rows
                     if str((n.get("payload") or {}).get("test_class") or "") == want]
@@ -4049,6 +4130,7 @@ def intent_finish(target, intent_id, state, reason="", agent="", verdict="",
             node.get("owner") or "-", agent or "-"))
     evidence = [str(x) for x in (evidence or []) if str(x).strip()]
     tried = [str(x) for x in (tried or []) if str(x).strip()]
+    assignment_cleanup = graph.finish_assignment_cleanup(node)
     verdict_s = str(verdict or "").strip()
     ro_stats = None
     if verdict_s == "ruled_out":
@@ -4108,7 +4190,8 @@ def intent_finish(target, intent_id, state, reason="", agent="", verdict="",
             stats = ro_stats or ruled_out_strength(target, intent_id)
             node = graph.update_node(
                 target, intent_id, state=state,
-                payload_merge={"finish_reason": reason or "",
+                payload_merge={**assignment_cleanup,
+                               "finish_reason": reason or "",
                                "verdict": verdict or "",
                                "tried": tried,
                                "remaining": str(remaining or ""),
@@ -4154,7 +4237,7 @@ def intent_finish(target, intent_id, state, reason="", agent="", verdict="",
         if not str(reason or "").strip() or not str(blocked_by or "").strip():
             raise ValueError("blocked 必须给 --reason 和 --blocked-by")
     node = graph.update_node(target, intent_id, state=state,
-                             payload_merge=dict({
+                             payload_merge=dict({**assignment_cleanup,
                                  "finish_reason": reason or "",
                                  "verdict": verdict or "",
                                  "tried": tried,

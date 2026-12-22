@@ -14,9 +14,6 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "scripts": {
-    "test": "node --test tests/bridge.test.mjs tests/outbound_policy.test.mjs"
-  },
   "files": [
     "index.js",
     "service.js",

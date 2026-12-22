@@ -4,7 +4,7 @@
 
 为什么需要这个脚本：这套框架在 Windows 默认控制台（cp936/GBK）下，
 多个模块的 read_text()/subprocess 文本模式会因为输出里含中文而崩。
-实测不加 PYTHONUTF8=1 直接跑 selftest 就是 traceback。
+实测不加 PYTHONUTF8=1 直接跑框架命令可能出现 UnicodeDecodeError traceback。
 agent 第一次调用前必须先过这里，否则满屏 UnicodeDecodeError，
 会被误判成“框架坏了”。
 

@@ -37,6 +37,63 @@ def fencing_mode():
     return raw if raw in FENCING_MODES else "dsh"
 
 
+def _has_planner_assignment_history(nodes):
+    """nodes 中是否存在 Planner 派单历史（含已隔离/已 requeue 的旧派单字段）。"""
+    for node in (nodes or {}).values():
+        if not isinstance(node, dict) or node.get("kind") != "intent":
+            continue
+        payload = node.get("payload") or {}
+        if payload.get("planner_assignment") or payload.get("assignment_mode") == "planner":
+            return True
+        if str(payload.get("quarantined_assignment_id") or "").strip():
+            return True
+        if str(payload.get("last_assignment_id") or "").strip():
+            return True
+    return False
+
+
+def _missing_intent_fencing_required(target_dir, nodes=None):
+    """目标是否存在 Planner 派单/DSH 管理的意图（含已隔离/已 requeue 的历史派单）。
+
+    返回 (required, detail)。读取 intent 图失败时按 required=True 处理（fail-closed），
+    避免状态文件异常时无 header 请求绕过 fencing。
+    """
+    if nodes is None:
+        try:
+            import graph as _graph
+            nodes = _graph.load(target_dir) or {}
+        except Exception as exc:
+            return True, "读取 intent 图失败：%s" % exc
+    if _has_planner_assignment_history(nodes):
+        return True, ""
+    for node in (nodes or {}).values():
+        if not isinstance(node, dict) or node.get("kind") != "intent":
+            continue
+        payload = node.get("payload") or {}
+        if str(node.get("owner") or "").startswith("dsh:"):
+            return True, ""
+        if str(payload.get("worker_owner") or "").startswith("dsh:"):
+            return True, ""
+        if str(payload.get("last_owner") or "").startswith("dsh:"):
+            return True, ""
+    return False, ""
+
+
+def _target_has_planner_assignment(target_dir, nodes=None):
+    """目标中是否已有任何 Planner 派单过的意图（planner_assignment 永久保留或历史派单字段）。
+
+    读取失败时按 True 处理（fail-closed）：无法确认目标是否已进入 Planner 模式时，
+    不允许 legacy_no_token 放行。纯旧 target 不受影响。
+    """
+    if nodes is None:
+        try:
+            import graph as _graph
+            nodes = _graph.load(target_dir) or {}
+        except Exception:
+            return True
+    return _has_planner_assignment_history(nodes)
+
+
 def _fencing_alert(target_dir, intent_id, code, detail, event="fencing_header_missing",
                    throttle=30.0):
     """每 intent 节流写一条 fencing 告警事件，避免每个重试都刷 events。"""
@@ -82,13 +139,26 @@ def _check_fencing(target_dir, intent_id, intent_owner, attempt_id, fencing_toke
         return {"allowed": True, "fencing": "off"}
     try:
         import graph as _graph
-        node = _graph.get(target_dir, intent_id) or {}
+        nodes = _graph.load(target_dir) or {}
+        node = nodes.get(str(intent_id or ""))
     except Exception as exc:
         if mode == "audit":
             return {"allowed": True, "fencing": "audit_state_error"}
         return _deny("FENCING_STATE", "读取 intent 租约状态失败：%s" % exc,
                      "检查 target/graph.jsonl 与 graph 锁", status=409,
                      intent_id=intent_id)
+    if not isinstance(node, dict) or node.get("kind") != "intent":
+        # 显式 X-APF-Intent 指向不存在/非 intent 节点时绝不能落入 legacy_no_token 放行，
+        # 否则随便写一个假 intent id 就能绕过 fencing（P0-1 绕过变体）。
+        reason = ("请求头 X-APF-Intent=%s 在目标中不存在或不是 intent 节点；"
+                  "不能作为 fencing/配额归因依据" % (intent_id or "(空)"))
+        if mode == "audit":
+            _fencing_alert(target_dir, intent_id, "FENCING_REQUIRED", reason)
+            return {"allowed": True, "fencing": "audit_fencing_required"}
+        return _deny("FENCING_REQUIRED", reason,
+                     "使用 Planner 派单的 assignment_id 完成 armament_attach，并携带正确的 "
+                     "X-APF-Intent、X-APF-Attempt、X-APF-Fencing；不要伪造/猜测意图 id。",
+                     status=409, intent_id=intent_id, fencing_mode=mode)
     payload = node.get("payload") or {}
     expected_token = str(payload.get("fencing_token") or "").strip()
     expected_attempt = str(payload.get("attempt_id") or "").strip()
@@ -98,14 +168,26 @@ def _check_fencing(target_dir, intent_id, intent_owner, attempt_id, fencing_toke
     state = str(node.get("state") or "")
     # 旧 intent（上线 fencing 前创建的 running 节点）：无 token 且请求也没带凭据 → 跳过校验。
     # 若请求带了旧凭据但节点已不在 running（或 token 已清空），仍按 STALE_LEASE 处理。
-    if not expected_token and not (provided_attempt or provided_token):
-        return {"allowed": True, "fencing": "legacy_no_token"}
-    if not expected_token and state == "running":
-        return {"allowed": True, "fencing": "legacy_no_token"}
+    # Planner 单写者派单过的 intent 不享受 legacy 放行：即使 quarantined/requeued 已清空
+    # token，未带凭据或旧凭据的请求一律拒绝，避免旧 Worker 绕过 fencing。
+    planner_assigned = bool(payload.get("planner_assignment"))
+    target_planner_managed = planner_assigned
+    if not (provided_attempt or provided_token):
+        if not planner_assigned:
+            # P0-1：legacy_no_token 只适用于纯旧 target。目标一旦存在 Planner 派单，任何
+            # 无凭据的 legacy intent 头也不能放行，否则旧 Worker 可借 legacy 意图 id 绕过。
+            target_planner_managed = _target_has_planner_assignment(target_dir, nodes=nodes)
+            if not expected_token and state == "running" and not target_planner_managed:
+                return {"allowed": True, "fencing": "legacy_no_token"}
     violation = None
     lease_ts = float(payload.get("lease_ts") or 0)
     now = time.time()
-    if provided_attempt or provided_token:
+    if not (provided_attempt or provided_token) and (planner_assigned or target_planner_managed) \
+            and state != "running":
+        violation = ("STALE_LEASE", "意图 %s 当前状态为 %s，不是 running；"
+                     "该派单已关闭/隔离或该意图不在活动状态，旧 Worker 请求被拒绝"
+                     % (intent_id, state or "unknown"))
+    elif provided_attempt or provided_token:
         if state != "running":
             violation = ("STALE_LEASE", "意图 %s 当前状态为 %s，不是 running；旧租约发包被拒绝"
                          % (intent_id, state or "unknown"))
@@ -117,17 +199,17 @@ def _check_fencing(target_dir, intent_id, intent_owner, attempt_id, fencing_toke
         elif lease_ts and lease_ts <= now:
             violation = ("LEASE_EXPIRED", "意图 %s 租约已于 %s 过期；需重新 claim/续租"
                          % (intent_id, payload.get("lease_until") or "-"))
-    elif owner.startswith("dsh:"):
+    elif owner.startswith("dsh:") or target_planner_managed:
         if mode in ("dsh", "enforce"):
             violation = ("FENCING_REQUIRED",
-                         "DSH Worker 请求缺少 X-APF-Attempt / X-APF-Fencing 请求头；"
-                         "发往目标前必须使用 armament_claim 返回的租约凭据")
+                         "请求缺少 X-APF-Attempt / X-APF-Fencing 请求头；"
+                         "发往 Planner 管理的目标前必须使用当前派单租约凭据")
         else:
             _fencing_alert(target_dir, intent_id, "FENCING_REQUIRED",
-                           "DSH Worker 请求缺少 X-APF-Attempt / X-APF-Fencing（audit 放行）")
+                           "请求缺少 X-APF-Attempt / X-APF-Fencing（audit 放行）")
             return {"allowed": True, "fencing": "missing_alert"}
     else:
-        # 非 DSH 旧脚本/人工请求缺头：默认只告警放行，enforce 模式才拦截。
+        # 非 DSH 旧脚本/人工请求缺头（纯 legacy target）：默认只告警放行，enforce 模式才拦截。
         if mode == "enforce":
             violation = ("FENCING_REQUIRED",
                          "请求缺少 X-APF-Attempt / X-APF-Fencing 请求头（enforce 模式）")
@@ -143,9 +225,9 @@ def _check_fencing(target_dir, intent_id, intent_owner, attempt_id, fencing_toke
                        event="fencing_violation_audit")
         return {"allowed": True, "fencing": "audit_%s" % code.lower()}
     return _deny(code, reason,
-                 "重新调用 armament_claim 获取最新 attempt_id/fencing_token，并把 "
-                 "X-APF-Intent、X-APF-Attempt、X-APF-Fencing 三个请求头带到每条发往目标的请求；"
-                 "旧租约请求不要重试。",
+                 "DSH Worker 请用 Planner 派发的 armament_attach 取得最新 attempt_id/fencing_token"
+                 "（旧模式重新 claim），并把 X-APF-Intent、X-APF-Attempt、X-APF-Fencing "
+                 "三个请求头带到每条发往目标的请求；旧派单/旧租约请求不要重试。",
                  status=409, intent_id=intent_id, fencing_mode=mode)
 
 
@@ -202,6 +284,28 @@ def evaluate(target_dir, method="GET", url="", intent_id="", intent_owner="",
             if not fres.get("allowed"):
                 return fres
             fencing = str(fres.get("fencing") or "ok")
+    elif not static and not intent_id:
+        # P0-1：不能因为请求省略 X-APF-Intent 就让归因失败变成 fencing 绕过。
+        # dsh 模式下目标存在 Planner/DSH 意图（含已隔离、已 requeue、历史派单）时，
+        # 无 intent 请求一律 409；enforce 模式对所有目标生效；audit 只告警放行。
+        fmode = fencing_mode()
+        required, detail = _missing_intent_fencing_required(target_dir)
+        if fmode == "enforce":
+            required = True
+        if fmode in ("dsh", "enforce") and required:
+            reason = ("请求缺少 X-APF-Intent 请求头，无法绑定当前派单/无法校验 fencing；"
+                      "DSH 模式下禁止未归因请求发往存在 Planner/DSH 意图的目标")
+            if detail:
+                reason += "（%s）" % detail
+            return _deny("FENCING_REQUIRED", reason,
+                         "每条发往目标的请求都必须带 X-APF-Intent、X-APF-Attempt、"
+                         "X-APF-Fencing；未 attach 先完成 armament_attach，被隔离/旧派单"
+                         "则停止并报告 Planner 等待显式 requeue，不要省略请求头或重试旧请求。",
+                         status=409, fencing_mode=fmode, intent_id="")
+        if fmode == "audit" and required:
+            _fencing_alert(target_dir, "_missing_intent", "FENCING_REQUIRED",
+                           "请求缺少 X-APF-Intent 请求头（audit 放行）")
+            fencing = "missing_alert"
 
     # 1) campaign 状态：STOP / PAUSED_TIME / STALE / PAUSED_CHANNEL 等一律拒绝。
     try:

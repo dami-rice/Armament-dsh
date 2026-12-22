@@ -516,7 +516,8 @@ def build_v2(target, snap=None):
         status_cn = {"running": "执行中", "claimed": "执行中", "in_progress": "执行中",
                      "open": "待领取", "proposed": "待领取", "approved": "待领取",
                      "paused": "已暂停", "blocked": "已阻塞", "exhausted": "已耗尽",
-                     "done": "已完成", "stopped": "已停止"}.get(st, st or "未知")
+                     "done": "已完成", "stopped": "已停止",
+                     "quarantined": "已隔离 · 待确认"}.get(st, st or "未知")
         row = dict(it)
         row.update({
             "id": iid,
@@ -539,6 +540,10 @@ def build_v2(target, snap=None):
             "used_reported": dal._as_int(it.get("used_reported")),
             "used_evidence": dal._as_int(it.get("used_evidence")),
             "reconcile_warning": str(it.get("reconcile_warning") or ""),
+            "assignment_id": str(it.get("assignment_id") or pl.get("assignment_id") or ""),
+            "assignment_state": str(it.get("assignment_state") or pl.get("assignment_state") or ""),
+            "assignment_request_id": str(it.get("assignment_request_id") or pl.get("request_id") or ""),
+            "quarantine_reason": str(it.get("quarantine_reason") or pl.get("quarantine_reason") or ""),
         })
         intent_rows.append(row)
 
@@ -780,6 +785,7 @@ def build_v2(target, snap=None):
         "running": dal._as_int(counts.get("running")),
         "paused": dal._as_int(counts.get("paused")),
         "blocked": dal._as_int(counts.get("blocked")),
+        "quarantined": dal._as_int(counts.get("quarantined")),
         "claimable": dal._as_int(counts.get("open")),
     }
 
@@ -1043,6 +1049,17 @@ def build_v2(target, snap=None):
                 "severity": "warning",
                 "title": "仅 DSH 估算，不构成实测闭环",
                 "detail": str(capture.get("detail") or "未检测到匹配当前目标的 mproxy；估算不扣配额")[:300],
+                "actions": [],
+            })
+    except Exception:
+        pass
+    try:
+        qn = dal._as_int(counts.get("quarantined"))
+        if qn > 0:
+            blockers.append({
+                "id": "intent-quarantined", "kind": "intent_quarantined", "severity": "warning",
+                "title": "%d 个意图已隔离待确认" % qn,
+                "detail": "Planner 派单失联/异常后不会自动回到待领取池；确认旧 Worker 已停止后显式 requeue 再重派",
                 "actions": [],
             })
     except Exception:

@@ -473,7 +473,14 @@ def _intent_facts(target):
             dsh_owned = owner.lower().startswith("dsh:")
             entry["lease_until"] = str(payload.get("lease_until") or "")
             entry["lease_left"] = int(lease_ts - now) if lease_ts else None
-            if dsh_owned:
+            if payload.get("assignment_mode") == "planner":
+                # Planner 单写者派单：不按租约过期判孤儿，也不自动回收；
+                # 由插件 attach 超时/Worker 结束路径写入 quarantined 后显式处理。
+                entry["lease_managed_by"] = "planner-assignment"
+                entry["assignment_id"] = str(payload.get("assignment_id") or "")
+                entry["assignment_state"] = str(payload.get("assignment_state") or "")
+                running.append(entry)
+            elif dsh_owned:
                 # DSH Worker 默认 ttl=0，由 dsh-armament 插件生命周期管理（finish 或
                 # Worker 结束自动 release）。历史数据可能残留旧版 lease_until，
                 # 但绝不能把 dsh: owner 当孤儿反复 REPAIR_ORPHAN——graph.reclaim_orphans

@@ -306,7 +306,7 @@ def framework_drift(paths=None):
         "in_sync": bool(in_sync_all),
         "advice": ("" if in_sync_all else
                    "发现框架副本漂移：把当前仓库根镜像同步到各副本的 framework/（robocopy /MIR），"
-                   "同步 references/scripts/SKILL.md，然后重跑 selftest_gate 与 doctor。"),
+                   "同步 references/scripts/SKILL.md，然后重跑 preflight 与 doctor。"),
     }
 
 

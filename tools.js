@@ -113,14 +113,23 @@ export function sessionIdOf(exec) {
   return String(agent.session?.id ?? agent.sessionId ?? exec?.sessionId ?? '').trim()
 }
 
-/** Derive a stable, non-secret owner string for the calling DSH Worker. */
+/** Derive a stable, non-secret owner string for the calling DSH Worker.
+ *
+ * P1-1：真实 DSH 的 `exec.agent.id` 与 `exec.agent.session.id` 都是子代理的
+ * SessionId（即 `startActivation()` 返回的 `childId`），且 Agent 本身没有
+ * `name` 字段。这里优先直接用 `agent.id`，使 Worker 身份键固定为
+ * `dsh:<childId>`，才能与派单 run 中记录的子代理身份做强绑定校验；
+ * 仅在缺少 `id` 的旧测试/兼容上下文里才退回 name+session 形式。
+ */
 export function workerAgentKey(exec) {
   const agent = exec?.agent ?? {}
   const clean = (v, max) => String(v ?? '').trim().replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, max)
+  const id = clean(agent.id ?? agent.agentId, 80)
   const name = clean(agent.name, 44)
-  const id = clean(agent.id ?? agent.agentId ?? agent.sessionId, 80)
-  if (!name && !id) throw new BridgeError('NO_AGENT_CONTEXT', '缺少调用代理上下文（exec.agent 为空），无法回写 Armament', 400)
-  const base = name && id ? `${name}-${id.slice(0, 8)}` : (name || id)
+  const sid = clean(agent.sessionId ?? agent.session?.id, 80)
+  if (!id && !name && !sid) throw new BridgeError('NO_AGENT_CONTEXT', '缺少调用代理上下文（exec.agent 为空），无法回写 Armament', 400)
+  if (id) return `dsh:${id}`.slice(0, 118)
+  const base = name && sid ? `${name}-${sid.slice(0, 8)}` : (name || sid)
   return `dsh:${base}`.slice(0, 118)
 }
 
@@ -131,6 +140,17 @@ function splitList(raw) {
 const HTTP_CLIENT_RE = /\b(?:curl(?:\.exe)?|wget(?:\.exe)?|Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b|requests\.(?:get|post|put|patch|delete|head|options|request)\s*\(|httpx\.(?:get|post|put|patch|delete|head|options|request)\s*\(|urllib\.request\.urlopen\s*\(|urlopen\s*\(|aiohttp\.|axios\.(?:get|post|put|patch|delete|request)\s*\(|\bfetch\s*\(|https?\.request\s*\(/gi
 const HTTP_URL_RE = /https?:\/\/[^\s"'`<>)\]]+/gi
 const SCRIPT_RUN_RE = /(?:^|[\s;|&])(?:python\d?|py|node|pwsh|powershell|bash|sh)\b[^\n]*\.(?:py|js|mjs|cjs|ps1|sh)\b/i
+// P2 估算去噪：代理地址本身不是目标请求，不能和真实目标 URL 一起计入请求条数。
+const PROXY_URL_PATTERNS = [
+  /(?:^|[\s"'`])(?:--proxy(?:-server)?|--preproxy|--socks5(?:-hostname)?|-Proxy|-x)\s*(?:=\s*)?["']?(?:(?:https?|socks5h?):\/\/)?[^\s"'`<>),;]+["']?/gi,
+  /(?:^|[\s;({,\[])(?:\$env:)?["']?(?:https?_proxy|all_proxy|socks_proxy|no_proxy|proxy|proxy_url|proxyUrl|proxy_server|proxyServer)["']?\s*\]?\s*[:=]\s*["']?(?:(?:https?|socks5h?):\/\/)?[^\s"'`;,)}\]>]+["']?/gi,
+  /\bproxies\s*[:=]\s*\{[^}]*\}/gi,
+]
+function stripProxyUrls(text) {
+  let out = String(text || '')
+  for (const re of PROXY_URL_PATTERNS) out = out.replace(re, ' ')
+  return out
+}
 
 function countRegex(text, re) {
   const hits = String(text || '').match(re)
@@ -168,34 +188,37 @@ export function inferDshHttpUsage(toolName, args, result) {
   if (name === 'pwsh' || name === 'bash' || name === 'shell' || name === 'terminal') {
     const command = String(a.command ?? a.cmd ?? a.script ?? '')
     if (!command) return null
+    const targetCommand = stripProxyUrls(command)
     const clientHits = countRegex(command, HTTP_CLIENT_RE)
-    const urlHits = countRegex(command, HTTP_URL_RE)
+    const urlHits = countRegex(targetCommand, HTTP_URL_RE)
     const scriptHits = SCRIPT_RUN_RE.test(command) ? 1 : 0
     const count = Math.min(50, Math.max(clientHits, urlHits, scriptHits))
     if (count <= 0) return null
-    const urlMatch = String(command).match(HTTP_URL_RE)
+    const urlMatch = targetCommand.match(HTTP_URL_RE)
     return {
       count,
       method: inferMethod(command),
       url: urlMatch ? urlMatch[0] : '',
       status: null,
-      note: `DSH ${name} 发包估算（客户端调用 ${clientHits}，URL ${urlHits}${scriptHits ? '，脚本执行 1' : ''}）`,
+      note: `DSH ${name} 发包估算（客户端调用 ${clientHits}，URL ${urlHits}${scriptHits ? '，脚本执行 1' : ''}；已排除代理地址）`,
     }
   }
   if (name === 'cua_run_code') {
     const code = String(a.code ?? a.program ?? a.script ?? a.input ?? '')
+    if (!code) return null
+    const targetCode = stripProxyUrls(code)
     const clientHits = countRegex(code, HTTP_CLIENT_RE)
-    const urlHits = countRegex(code, HTTP_URL_RE)
+    const urlHits = countRegex(targetCode, HTTP_URL_RE)
     const browserHits = countRegex(code, /(?:page\.)?(?:goto|navigate|click|fill|press)\s*\(/gi)
     const count = Math.min(50, Math.max(clientHits, urlHits, browserHits))
     if (count <= 0) return null
-    const urlMatch = code.match(HTTP_URL_RE)
+    const urlMatch = targetCode.match(HTTP_URL_RE)
     return {
       count,
       method: inferMethod(code),
       url: urlMatch ? urlMatch[0] : '',
       status: null,
-      note: `DSH cua_run_code 发包/浏览器动作估算（网络客户端 ${clientHits}，URL ${urlHits}，页面动作 ${browserHits}）`,
+      note: `DSH cua_run_code 发包/浏览器动作估算（网络客户端 ${clientHits}，URL ${urlHits}，页面动作 ${browserHits}；已排除代理地址）`,
     }
   }
   if (/^(?:browser|playwright|chromium)[_-]/i.test(name)) {
@@ -291,7 +314,7 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_preflight',
       host: 'independent',
-      description: 'Worker 启动自检上报（必须在 armament_claim 之前调用）：先用你自己的命令执行工具验证 pwsh 可运行并能读写临时文件；成功传 ok=true，失败/命令工具不可用传 ok=false 与 detail 报错摘要，随后不要 claim 意图并结束。',
+      description: 'Worker 启动自检上报（必须在 armament_attach 之前调用）：先用你自己的命令执行工具验证 pwsh 可运行并能读写临时文件；成功传 ok=true，失败/命令工具不可用传 ok=false 与 detail 报错摘要，随后不要 attach（也不要尝试 claim，claim 已禁用），直接结束并由插件把未 attach 的派单退回待领取。',
       parameters: {
         ok: { type: 'boolean', required: true, description: '自检是否通过：pwsh 可运行且临时文件读写成功为 true；否则 false。' },
         detail: { type: 'string', description: '自检说明或失败报错摘要（ok=false 时必填）。' },
@@ -312,9 +335,10 @@ export function apply(ctx, config = {}) {
             sessionId: sessionIdOf(exec),
           })
           if (!out.ok) {
-            return `Worker 启动自检失败已上报（status=${out.status}）：${out.detail || '环境不可用'}。不要 claim 意图，立即结束并说明失败原因。`
+            return `Worker 启动自检失败已上报（status=${out.status}）：${out.detail || '环境不可用'}。不要 attach，立即结束并说明失败原因。`
           }
-          return `Worker 启动自检已通过并登记（status=${out.status}）。可以继续读取意图简报并按流程 claim。`
+          const mismatchNote = out.intent_mismatch ? '（提示：传入的 intent_id 与本地派单归属不一致，已忽略并以派单意图为准）' : ''
+          return `Worker 启动自检已通过并登记（status=${out.status}，intent_id=${out.intent_id || '未记录'}）${mismatchNote}。请使用派单返回的 assignment_id 调用 armament_attach 绑定后开始工作。`
         } catch (error) {
           throw new Error(errorText(error))
         }
@@ -324,21 +348,42 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_claim',
       host: 'independent',
-      description: '由 DSH 宿主代你在 Armament 中原子领取指定意图（intent），使仪表盘的意图状态、负责人与时间线显示你正在执行，并返回本次租约的 attempt_id 与 fencing_token（发往目标的请求必须带 X-APF-Intent/X-APF-Attempt/X-APF-Fencing 请求头）。任务带有 intent_id 时必须先完成 armament_preflight 自检，再调用本工具；默认获得 600 秒租约，由插件每 60 秒自动心跳续租，Worker 正常收尾或崩溃后意图不会永久锁死。',
+      description: '已禁用：DSH Worker 不允许自行 claim/抢单。意图由 Planner 通过 armament_worker_run 原子派发，Worker 启动后只能调用 armament_attach 使用派单返回的 assignment_id 绑定。此工具仅为旧模式兼容入口，调用会返回错误提示。',
       parameters: {
-        intent_id: { type: 'string', required: true, description: '要领取的 Armament 意图 id（如 intent-d52748193a）。' },
-        target: { type: 'string', description: '目标名称（如 demo-app-20261219）；省略则使用当前目标。' },
-        ttl: { type: 'integer', description: '可选租约秒数（60-7200，默认 600）；省略或 <=0 使用默认 600 秒，由插件自动心跳续租。' },
+        intent_id: { type: 'string', description: '要领取的 Armament 意图 id（已禁用，请改用 armament_attach）。' },
+        target: { type: 'string', description: '目标名称（已禁用）。' },
+        ttl: { type: 'integer', description: '已禁用。' },
+      },
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+      async execute() {
+        throw new Error('DSH Worker 禁止自行 claim 抢单：Planner 已通过 armament_worker_run 原子派单，请改为调用 armament_attach(intent_id, assignment_id, target) 绑定本次派单；assignment_id 在任务说明里。若没有 assignment_id，立即结束并报告 Planner 未派单。')
+      },
+    })
+
+    add({
+      name: 'armament_attach',
+      host: 'independent',
+      description: '绑定 Planner 的派单（替代旧 armament_claim）：必须用任务说明里的 intent_id 与 assignment_id 调用。成功后会返回本次派单的 attempt_id 与 fencing_token，并开始自动心跳。Worker 不得自行 claim/抢单，也不能用别的 assignment_id。',
+      parameters: {
+        intent_id: { type: 'string', required: true, description: 'Planner 派发的 Armament 意图 id。' },
+        assignment_id: { type: 'string', required: true, description: 'armament_worker_run 派单产生的 assignment_id（在任务说明中）。' },
+        target: { type: 'string', description: '目标名称；省略则使用当前绑定目标或派单记录目标。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args, exec) {
         try {
           const agent = workerAgentKey(exec)
-          const out = await svc.dshClaim({ target: args.target, intentId: args.intent_id, agent, ttl: args.ttl, sessionId: sessionIdOf(exec) })
+          const out = await svc.dshAttach({
+            target: args.target || '',
+            intentId: args.intent_id,
+            assignmentId: args.assignment_id,
+            agent,
+            sessionId: sessionIdOf(exec),
+          })
           const fenceText = out.fencing_token
-            ? `网关租约凭据：attempt_id=${out.attempt_id}，fencing_token=${out.fencing_token}。之后每条发往目标的 HTTP 请求都必须带请求头 X-APF-Intent: ${out.intent_id}、X-APF-Attempt: ${out.attempt_id}、X-APF-Fencing: ${out.fencing_token}（curl 用 -H "..."；Python requests 用 headers 字典）；缺头或使用旧租约 token 会被 mproxy 以 409 FENCING_REQUIRED / STALE_LEASE 拒绝。`
+            ? `网关派单凭据：attempt_id=${out.attempt_id}，fencing_token=${out.fencing_token}。之后每条发往目标的 HTTP 请求都必须带请求头 X-APF-Intent: ${out.intent_id}、X-APF-Attempt: ${out.attempt_id}、X-APF-Fencing: ${out.fencing_token}（curl 用 -H "..."；Python requests 用 headers 字典）；缺头或旧派单 token 会被 mproxy 以 409 FENCING_REQUIRED / STALE_LEASE 拒绝。fencing_token 不得写进证据或外传。`
             : ''
-          return `已在 Armament 领取意图 ${out.intent_id}（目标 ${out.target}，负责人 ${out.owner}，状态 ${out.state}，租约 ${out.ttl || 600} 秒${out.lease_until ? `，至 ${out.lease_until}` : ''}；实际已用 ${out.used_actual ?? out.used ?? 0}/${out.quota ?? '-'}，估算对照 ${out.used_reported ?? 0} 条不扣配额）。插件会自动心跳续租；仪表盘现在会显示你在执行该意图。${fenceText ? `\n${fenceText}` : ''}`
+          return `已绑定 Planner 派单：意图 ${out.intent_id}（目标 ${out.target}，负责人 ${out.owner}，状态 ${out.state}，assignment_id=${out.assignment_id}；实际已用 ${out.used_actual ?? 0}/${out.quota ?? '-'}，估算对照 ${out.used_reported ?? 0} 条不扣配额）。本派单不使用可过期重领的租约；失联/异常会转隔离待确认，需 Planner 显式重派。${fenceText ? `\n${fenceText}` : ''}`
         } catch (error) {
           throw new Error(errorText(error))
         }
@@ -348,18 +393,18 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_heartbeat',
       host: 'independent',
-      description: '为已领取的意图立即续租。DSH 插件默认每 60 秒自动心跳，通常无需手动调用；仅在特殊情况下需要立即确认/刷新租约时使用。',
+      description: '为已绑定的意图刷新心跳时间。Planner 派单没有租约 TTL，心跳只记录最后一次存活（不会续租或阻止隔离）；DSH 插件默认每 60 秒自动心跳，通常无需手动调用。',
       parameters: {
-        intent_id: { type: 'string', required: true, description: '已由你领取的意图 id。' },
+        intent_id: { type: 'string', required: true, description: '已由你 attach 绑定的意图 id。' },
         target: { type: 'string', description: '目标名称；省略则使用当前目标。' },
-        ttl: { type: 'integer', description: '可选租约秒数（60-7200，默认 600）。' },
+        ttl: { type: 'integer', description: '旧模式兼容字段；Planner 派单会忽略 TTL，不会延长租约。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args, exec) {
         try {
           const agent = workerAgentKey(exec)
           const out = await svc.dshHeartbeat({ target: args.target, intentId: args.intent_id, agent, ttl: args.ttl, sessionId: sessionIdOf(exec) })
-          return `已为意图 ${out.intent_id} 续租（负责人 ${out.owner}，租约 ${out.ttl || 600} 秒${out.lease_until ? `，至 ${out.lease_until}` : ''}）。`
+          return `已刷新意图 ${out.intent_id} 心跳（负责人 ${out.owner}；Planner 派单无 TTL，${out.lease_until ? `当前租约至 ${out.lease_until}` : '不依赖租约续期'}）。`
         } catch (error) {
           throw new Error(errorText(error))
         }
@@ -372,7 +417,7 @@ export function apply(ctx, config = {}) {
       description: '补记 DSH 估算对照数（不扣配额）：仅用于把插件没看到的脚本/浏览器批量请求估算补进 used_reported，供仪表盘异常提示与对账；配额唯一扣减来源是 mproxy 实际流量（used_actual），不要用本工具替代旁路代理。',
       parameters: {
         count: { type: 'integer', required: true, description: '本次补记的估算请求条数（1-50，只进 used_reported，不扣配额）。' },
-        intent_id: { type: 'string', description: '意图 id；省略则使用你当前已领取的意图。' },
+        intent_id: { type: 'string', description: '意图 id；省略则使用你当前已绑定的意图。' },
         method: { type: 'string', description: '主要请求方法（GET/POST/PUT/PATCH/DELETE 等，默认 GET）。' },
         url: { type: 'string', description: '主要 URL（可选）。' },
         note: { type: 'string', description: '补记说明（可选）。' },
@@ -390,7 +435,7 @@ export function apply(ctx, config = {}) {
             url: args.url || '',
             note: args.note || 'Worker 手动补记估算对照',
           })
-          if (out && out.skipped) return `未补记估算对照：${out.skipped}（请确认已先 armament_claim 领取意图）。`
+          if (out && out.skipped) return `未补记估算对照：${out.skipped}（请确认已先 armament_attach 绑定 Planner 派单）。`
           const b = out?.budget || {}
           return `已补记 ${out?.recorded ?? 0} 条估算对照（不扣配额；实际扣配额仍以 mproxy 流量为准）：${b.intent_id || args.intent_id || '当前意图'} 实际已用 ${b.used_actual ?? b.used ?? '-'} / 配额 ${b.quota ?? '-'}，估算累计 ${b.used_reported ?? '-'} 条。`
         } catch (error) {
@@ -402,9 +447,9 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_record',
       host: 'independent',
-      description: '把你在测试中得到的观察/证据正式写入 Armament 证据库（kind=evidence）、事实记录（kind=fact）或漏洞候选（kind=finding，进入待复核，由 Verifier 独立复核后转为已确认）。必须由已领取该意图的 DSH Worker 调用；只写真实做过的测试与结果，不写推测或未执行内容。按 DSH 漏洞标准，finding 候选需在 segments 中给出 entry（入口与可控输入）/controllability（可控性与复现差分）/sink（影响汇聚与后果证明）三段，否则只能停在待补证、不计入可报告漏洞。',
+      description: '把你在测试中得到的观察/证据正式写入 Armament 证据库（kind=evidence）、事实记录（kind=fact）或漏洞候选（kind=finding，进入待复核，由 Verifier 独立复核后转为已确认）。必须由已通过 armament_attach 绑定该意图的 DSH Worker 调用；只写真实做过的测试与结果，不写推测或未执行内容。按 DSH 漏洞标准，finding 候选需在 segments 中给出 entry（入口与可控输入）/controllability（可控性与复现差分）/sink（影响汇聚与后果证明）三段，否则只能停在待补证、不计入可报告漏洞。',
       parameters: {
-        intent_id: { type: 'string', required: true, description: '你已领取的意图 id。' },
+        intent_id: { type: 'string', required: true, description: '你已 attach 绑定的意图 id。' },
         title: { type: 'string', required: true, description: '标题（简短中文，如「支付签名可伪造」或「I22 时间盲注确认首字符」）。' },
         summary: { type: 'string', required: true, description: '摘要：测试请求、参数、判定阈值、观察结果与结论，尽量附可复核数据。' },
         kind: { type: 'string', description: 'evidence（默认，落证据文件）、fact（仅事实观察，不进结论账本）或 finding（漏洞候选，status 固定为 open_proof_gap，待 Verifier 复核确认）。' },
@@ -441,9 +486,9 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_finish',
       host: 'independent',
-      description: '结束你已领取的 Armament 意图并上报结论：state=done 时必须给 verdict 和至少一条 evidence_refs（由 armament_record 返回）；state=blocked 时必须给 reason 与 blocked_by；state=exhausted 时给 tried 或 remaining。调用后仪表盘意图状态与时间线会立即更新。',
+      description: '结束你已绑定（attach）的 Armament 意图并上报结论：state=done 时必须给 verdict 和至少一条 evidence_refs（由 armament_record 返回）；state=blocked 时必须给 reason 与 blocked_by；state=exhausted 时给 tried 或 remaining。调用后仪表盘意图状态与时间线会立即更新。',
       parameters: {
-        intent_id: { type: 'string', required: true, description: '你已领取的意图 id。' },
+        intent_id: { type: 'string', required: true, description: '你已 attach 绑定的意图 id。' },
         state: { type: 'string', required: true, description: 'done | exhausted | blocked | stopped。' },
         verdict: { type: 'string', description: 'state=done 时必填：confirmed | ruled_out | open_proof_gap。' },
         reason: { type: 'string', description: '结论或原因摘要（中文，建议包含关键证据数据）。' },
@@ -559,13 +604,13 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_worker_run',
       host: 'independent',
-      description: '派生一个 Armament Worker 子代理（preset=armament-worker）执行指定的侦察/分析任务。子代理在独立上下文中运行，完成后其最终结果会自动回送到当前会话。并发容量不足时会返回 ACTIVATION_LIMIT_REACHED 说明。',
+      description: '派生一个 Armament Worker 子代理（preset=armament-worker）执行指定意图。Planner 必须先在参数里给出 intent_id：本工具会在 spawn 前通过 /api/dsh/assign 原子占用该意图（只成功一次、随即移出待领取池），再派生 Worker；Worker 启动后凭任务里的 assignment_id 调用 armament_attach 绑定，不允许自行 claim/抢单。子代理在独立上下文中运行，完成后结果自动回送当前会话。',
       parameters: {
         description: { type: 'string', required: true, description: '3-8 个中文字的任务短标题，用于界面展示。' },
-        prompt: { type: 'string', required: true, description: '完整自足的任务说明：目标、意图 id（如有）、允许的动作边界、证据要求与交付格式。子代理看不到当前对话，必须写清楚。' },
+        prompt: { type: 'string', required: true, description: '完整自足的任务说明：目标、允许的动作边界、证据要求与交付格式。子代理看不到当前对话，必须写清楚。' },
         name: { type: 'string', description: '可选子代理名：1-32 位小写字母、数字、连字符，字母开头，不能是 lead。' },
         target: { type: 'string', description: '可选 Armament 目标名称，会写入任务提示。' },
-        intent_id: { type: 'string', description: '可选意图 id，会写入任务提示。' },
+        intent_id: { type: 'string', required: true, description: '要派发的意图 id（必须是待领取意图）；工具会原子占用它再 spawn Worker。' },
         budget_override: { type: 'boolean', description: '仅当用户明确确认“已超全局预算软顶仍继续派单”时传 true；省略时超软顶会拒绝派发。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
@@ -596,6 +641,13 @@ export function apply(ctx, config = {}) {
         }
         const targetName = resolvedTarget?.name || args.target || ''
         let intentId = String(args.intent_id || '').trim()
+        if (!intentId) {
+          return '未派发：Planner 必须显式传入待领取意图的 intent_id。本模式不允许 Worker 自行 claim 抢单，也不能派生没有意图的 Worker；请先用 armament_status 查看待领取意图后再调用。'
+        }
+        let assignmentId = ''
+        let assignmentState = ''
+        let assignmentAttemptId = ''
+        let pendingRunId = ''
         if (intentId) {
           const running = (svc.listDshWorkers?.(targetName, sessionId) || []).filter(w => w.status === 'running')
           const duplicate = running.find(w => w.intent_id && (
@@ -620,29 +672,128 @@ export function apply(ctx, config = {}) {
           }
           const found = (snapshot.intents || []).find(i => i.id === intentId || i.id.startsWith(intentId) || intentId.startsWith(i.id))
           if (!found) return `未派发：目标 ${snapshot.target_name || targetName || '当前目标'} 中找不到意图 ${intentId}。`
+          if (String(found.status || '').toLowerCase() === 'quarantined') {
+            return `未派发：意图 ${found.id} 已隔离待确认（quarantine），不会自动回到待领取池；请确认旧 Worker 已停止后调用 armament_assignment_requeue(intent_id="${found.id}", confirm=true, reason="...") 显式重派。`
+          }
           const claimable = ['proposed', 'open', 'pending', 'claimable'].includes(String(found.status || '').toLowerCase()) || found.status_cn === '待领取'
           if (!claimable) {
-            return `未派发：意图 ${found.id} 当前状态为「${found.status_cn || found.status || '未知'}」，只有“待领取”意图可以派发；如确需重跑，请先在 Armament 侧恢复或新建意图。`
+            return `未派发：意图 ${found.id} 当前状态为「${found.status_cn || found.status || '未知'}」，只有“待领取”意图可以派发（已派出的意图已移出待领取池，不会也不能被重复派发）。`
           }
           intentId = found.id
+          // P0-3：稳定 request_id：同一工具调用内网络错误重试幂等复用，避免响应丢失后重复派单。
+          const requestId = `dsh-${String(sessionId || 'session').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 32) || 'session'}-${intentId}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+          let assigned = null
+          let assignErr = null
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              assigned = await svc.dshAssign({
+                target: targetName || args.target,
+                intentId,
+                planner: `dsh:planner-${String(sessionId || 'session').replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 40) || 'session'}`,
+                requestId,
+                workerHint: args.name || args.description || '',
+                sessionId,
+              })
+              assignErr = null
+              break
+            } catch (error) {
+              assignErr = error
+              const status = Number(error?.status || 0)
+              if (status >= 400 && status < 500) break
+              if (attempt === 0) await new Promise(resolve => setTimeout(resolve, 250))
+            }
+          }
+          if (assignErr) {
+            const assignStatus = Number(assignErr?.status || 0)
+            // 4xx 是服务端明确拒绝（意图已被其他 Planner 占用、状态不符等）：本次请求未占用成功，
+            // 绝不能刷新后把别人刚成功建立的 running 派单当“响应丢失”去隔离。
+            if (assignStatus >= 400 && assignStatus < 500) {
+              return `未派发：意图 ${intentId} 被服务端明确拒绝（${errorText(assignErr)}）。该意图可能已被其他 Planner/进程占用或状态已变化；本次未改动任何现有派单，请刷新态势后处理。`
+            }
+            // 仅网络错误/5xx 才可能是“请求已提交但响应丢失”。刷新态势后还必须用本次
+            // request_id 与 assignment_request_id 对上，才允许隔离对应 assignment，
+            // 防止两个 Planner 并发争抢时误隔离成功者的活跃派单。
+            try {
+              const after = await svc.snapshot?.(targetName || args.target || '', { fresh: true, sessionId })
+              const rowAfter = (after?.intents || []).find(i => i.id === intentId || i.id.startsWith(intentId) || intentId.startsWith(i.id))
+              if (rowAfter && String(rowAfter.status || '').toLowerCase() === 'running') {
+                const rowAid = String(rowAfter.assignment_id || '').trim()
+                const rowReqId = String(rowAfter.assignment_request_id || '').trim()
+                if (rowReqId && rowReqId === requestId && rowAid) {
+                  try {
+                    await svc.dshCloseAssignment?.({
+                      target: targetName || args.target,
+                      intentId,
+                      assignmentId: rowAid,
+                      mode: 'quarantined',
+                      reason: `assign 响应丢失（${errorText(assignErr)}），刷新态势确认本次 request_id 已提交但本地无 run 可接管，转隔离待确认`,
+                      actor: 'dsh-armament',
+                      sessionId,
+                    })
+                  } catch (closeError) {
+                    return `未派发：意图 ${intentId} 的 assign 请求响应丢失（${errorText(assignErr)}）；刷新态势确认本次派单 ${rowAid} 已提交（request_id 匹配），但转隔离失败（${errorText(closeError)}）。请立即人工确认并收口该意图，不要重复派同一意图。`
+                  }
+                  return `未派发：意图 ${intentId} 的 assign 请求响应丢失（${errorText(assignErr)}；同 request_id 已重试一次）；刷新态势确认本次派单 ${rowAid} 已提交（request_id 匹配），因本地无法登记占位 run 已转隔离待确认（不会自动重派）；请确认后由 Planner 调用 armament_assignment_requeue 显式重派。`
+                }
+                return `未派发：意图 ${intentId} 原子占用请求失败（${errorText(assignErr)}；同 request_id 已重试一次）。刷新态势发现其当前为运行中（assignment_id=${rowAid || '未知'}），但 request_id 与本次派发不匹配，无法确认是本请求产生；为防误伤其他 Planner 的活跃派单，未执行隔离。请刷新态势确认后人工处理。`
+              }
+            } catch { /* 态势刷新失败时回退到普通失败提示 */ }
+            return `未派发：意图 ${intentId} 原子占用失败（${errorText(assignErr)}；同 request_id 已重试一次）。请刷新态势确认；如果该意图已显示运行中派发，请等待其进入隔离后用 armament_assignment_requeue 显式重派，不要重复派同一意图。`
+          }
+          if (assigned?.ok === false || !assigned?.assignment_id) {
+            return `未派发：意图 ${intentId} 原子占用失败（可能已被其他 Planner/进程抢先派发）。请刷新态势后再决定下一条意图，不要重复派同一意图。`
+          }
+          assignmentId = assigned.assignment_id
+          assignmentState = assigned.assignment_state || 'dispatching'
+          assignmentAttemptId = assigned.attempt_id || ''
+          // P0-3：assign 成功立刻登记占位 run 并启动 attach watchdog，覆盖 spawn 挂起窗口。
+          try {
+            const reserved = svc.reserveDshAssignment?.({
+              assignmentId,
+              intentId,
+              name: args.name || args.description || intentId,
+              label: args.description,
+              target: targetName || args.target || '',
+              targetPath: resolvedTarget?.path || '',
+              scopeHosts: Array.isArray(resolvedTarget?.hosts) ? resolvedTarget.hosts : [],
+              sessionId,
+            })
+            if (!reserved?.id) throw new Error('服务未返回占位 run id')
+            pendingRunId = reserved.id
+            // 先把占位 run 落盘，确保 spawn 期间插件崩溃后重启仍能收口该派单。
+            await svc._saveDshWorkers?.()
+          } catch (error) {
+            try {
+              await svc.dshCloseAssignment?.({
+                target: targetName || args.target, intentId, assignmentId,
+                mode: 'quarantined', reason: `派单占位登记失败：${errorText(error)}`,
+                actor: 'dsh-armament', sessionId,
+              })
+            } catch { /* 由服务端隔离态兜底 */ }
+            return `未派发：意图 ${intentId} 已被占用（assignment_id=${assignmentId}），但本地派单登记失败（${errorText(error)}），派单已转隔离待确认；请确认后由 Planner 显式 requeue。`
+          }
         }
         const contextLines = []
         if (targetName) contextLines.push(`Armament 目标：${targetName}`)
         if (intentId) contextLines.push(`意图 id：${intentId}`)
+        if (assignmentId) contextLines.push(`派单 assignment_id：${assignmentId}（已由 Planner 原子占用，移出待领取池；fencing_token 不在提示词里，由 armament_attach 返回）`)
+        if (assignmentAttemptId) contextLines.push(`派单 attempt_id（对照用）：${assignmentAttemptId}`)
         contextLines.push(permissionNote)
         const prompt = [
-          '你是 DSH Armament Worker 子代理。开始前先用 armament_intent_brief 读取指定意图简报（如未指定意图，先用 armament_status 了解态势），然后完成下面的任务。',
-          `第一步强制自检：先用你的命令执行工具运行一条 pwsh 临时文件读写检查，例如：pwsh -NoProfile -Command "Set-Content -Path (Join-Path $env:TEMP 'arm-preflight.txt') -Value ok; Get-Content (Join-Path $env:TEMP 'arm-preflight.txt'); Remove-Item (Join-Path $env:TEMP 'arm-preflight.txt') -Force"。成功则调用 armament_preflight(ok=true${intentId ? `, intent_id="${intentId}"` : ''})；若命令执行工具不可用/报错，调用 armament_preflight(ok=false, detail="报错摘要"${intentId ? `, intent_id="${intentId}"` : ''}) 并立即结束，不要 claim 意图。`,
-          '回写纪律：自检通过且任务给了 intent_id 时，第一步必须调用 armament_claim 领取该意图（默认获得 600 秒租约，插件每 60 秒自动 heartbeat 续租；无需手动 heartbeat，正常收尾调用 armament_finish）。测试时先用 armament_intent_brief / 已加载技能确认本任务要求的代理与发包规则；配额唯一扣减来源是 mproxy 旁路记录的实际流量（used_actual），必须确保发包请求走 mproxy 并带 X-APF-Intent；插件按可见工具调用自动估算的请求数只记入 used_reported（不扣配额，仅作对照和漏记提示），可用 armament_note_usage 补记脚本估算但不要用它替代旁路。测试过程中的真实观察与证据用 armament_record（kind=evidence）写入 Armament；发现真实漏洞时再调用 armament_record（kind=finding），data 中给 category、severity、endpoint 与 evidence（前面拿到的 evidence_ref），并用 segments 字段给三段证据 {"entry":"入口/参数/认证上下文","controllability":"可控输入与复现差分","sink":"实际影响/响应证据"}，把发现写成待复核候选并进入控制台漏洞列表（服务端会按 METHOD+path+category 自动去重合并，merged=true 表示已并入已有候选）。DSH 默认漏洞标准要求三段证据齐全、证据文件真实存在且等级不低于 low 才标记可报告；缺段就会停在待补证，不能只写推测。全部完成后必须调用 armament_finish 上报 state/verdict/evidence_refs 与 summary（证据路径直接用 armament_record 返回的 evidence_ref）。这样 Armament 仪表盘才能看到本次 DSH 测试。',
-          '出站硬规则（WP-1）：所有发往目标的 HTTP 必须经 mproxy，且每条请求带 X-APF-Intent、X-APF-Attempt、X-APF-Fencing 三个请求头（armament_claim 返回 attempt_id 与 fencing_token）。每条 pwsh 命令内先加载目标目录 inventory/proxy-logs/proxy-env.ps1（`. .\\proxy-env.ps1`）或统一用 `python capture.py --target <T> run -- <命令>`；禁止 --noproxy '* / -NoProxy / 清空代理变量。DSH 原生 web_fetch 无法走 mproxy，访问目标范围 URL 会被插件出站闸门直接拒绝；目标请求请用 pwsh + proxy-env / capture.py run 发送。被 mproxy 返回 409 FENCING_REQUIRED/STALE_LEASE 时不要重试旧请求，先检查是否仍持有当前租约/headers。',
-          targetName ? `目标绑定：调用 armament_intent_brief / armament_claim / armament_record / armament_finish 时请显式传入 target="${targetName}"，不要依赖默认目标。` : '',
-          '边界：只执行任务说明允许的操作；除 armament_claim / armament_record / armament_finish 外，不要直接修改 Armament 目录；不要读取目标目录中的 .worker_token、.worker-token、.tokens 或其他凭据文件。',
+          '你是 DSH Armament Worker 子代理。开始前先用 armament_intent_brief 读取分配给你的意图简报，然后完成下面的任务。',
+          `第一步强制自检：先用你的命令执行工具运行一条 pwsh 临时文件读写检查，例如：pwsh -NoProfile -Command "Set-Content -Path (Join-Path $env:TEMP 'arm-preflight.txt') -Value ok; Get-Content (Join-Path $env:TEMP 'arm-preflight.txt'); Remove-Item (Join-Path $env:TEMP 'arm-preflight.txt') -Force"。成功则调用 armament_preflight(ok=true${intentId ? `, intent_id="${intentId}"` : ''})；若命令执行工具不可用/报错，调用 armament_preflight(ok=false, detail="报错摘要"${intentId ? `, intent_id="${intentId}"` : ''}) 并立即结束；不要调用 armament_claim。`,
+          `回写纪律：自检通过后，第二步必须调用 armament_attach(intent_id="${intentId}", assignment_id="${assignmentId}"${targetName ? `, target="${targetName}"` : ''}) 绑定 Planner 的派单（禁止调用 armament_claim，DSH Worker 不允许自行 claim/抢单；不要用别的 assignment_id）。attach 会返回本次派单的 attempt_id 与 fencing_token 并启动自动心跳（每 60 秒，无需手动 heartbeat；正常收尾调用 armament_finish）；未 attach 前不允许发任何目标请求。测试时先用 armament_intent_brief / 已加载技能确认本任务要求的代理与发包规则；配额唯一扣减来源是 mproxy 旁路记录的实际流量（used_actual），必须确保发包请求走 mproxy 并带 X-APF-Intent/X-APF-Attempt/X-APF-Fencing；插件按可见工具调用自动估算的请求数只记入 used_reported（不扣配额，仅作对照和漏记提示），可用 armament_note_usage 补记脚本估算但不要用它替代旁路。测试过程中的真实观察与证据用 armament_record（kind=evidence）写入 Armament；发现真实漏洞时再调用 armament_record（kind=finding），data 中给 category、severity、endpoint 与 evidence（前面拿到的 evidence_ref），并用 segments 字段给三段证据 {"entry":"入口/参数/认证上下文","controllability":"可控输入与复现差分","sink":"实际影响/响应证据"}，把发现写成待复核候选并进入控制台漏洞列表（服务端会按 METHOD+path+category 自动去重合并，merged=true 表示已并入已有候选）。DSH 默认漏洞标准要求三段证据齐全、证据文件真实存在且等级不低于 low 才标记可报告；缺段就会停在待补证，不能只写推测。全部完成后必须调用 armament_finish 上报 state/verdict/evidence_refs 与 summary（证据路径直接用 armament_record 返回的 evidence_ref）。这样 Armament 仪表盘才能看到本次 DSH 测试。`,
+          '出站硬规则（WP-1）：所有发往目标的 HTTP 必须经 mproxy，且每条请求带 X-APF-Intent、X-APF-Attempt、X-APF-Fencing 三个请求头（armament_attach 返回 attempt_id 与 fencing_token）。每条 pwsh 命令内先加载目标目录 inventory/proxy-logs/proxy-env.ps1（`. .\\proxy-env.ps1`）或统一用 `python capture.py --target <T> run -- <命令>`；禁止 --noproxy \'* / -NoProxy / 清空代理变量。DSH 原生 web_fetch 无法走 mproxy，访问目标范围 URL 会被插件出站闸门直接拒绝；目标请求请用 pwsh + proxy-env / capture.py run 发送。被 mproxy 返回 409 FENCING_REQUIRED/STALE_LEASE 时不要重试旧请求：未 attach 先完成 attach；已是旧派单 token 则停止并报告 Planner 等待显式 requeue，绝不能自行 claim 重领。',
+          targetName ? `目标绑定：调用 armament_intent_brief / armament_attach / armament_record / armament_finish 时请显式传入 target="${targetName}"，不要依赖默认目标。` : '',
+          '边界：只执行任务说明允许的操作；除 armament_attach / armament_record / armament_finish 外，不要直接修改 Armament 目录；不要读取目标目录中的 .worker_token、.worker-token、.tokens 或其他凭据文件。',
           contextLines.length ? `任务上下文：\n${contextLines.join('\n')}` : '',
           `任务说明：\n${args.prompt}`,
           '完成后用中文返回：结论、已做检查/证据要点（含 armament_record 返回的 evidence_ref）、意图收尾状态与未解决缺口。',
         ].filter(Boolean).join('\n\n')
+        const spawnTimeoutMs = Math.max(200, Number(svc.attachTimeoutMs) || 180000)
+        let spawnTimer = null
         try {
-          const started = await subagents.startActivation({
+          const activationPromise = subagents.startActivation({
             provider: 'spawn',
             label: args.description,
             ...(args.name ? { name: args.name } : {}),
@@ -653,52 +804,167 @@ export function apply(ctx, config = {}) {
             signal: exec.signal,
             delivery: 'parent',
           })
-          const runId = String(started.childId || started.name || '')
-          if (runId) {
-            const subs = ctx.get('subagents') ?? ctx.subagents
-            const handle = {
-              result: started.result,
-              ...(typeof started.dispose === 'function' ? { dispose: () => started.dispose() } : {}),
-              ...(subs && typeof subs.interrupt === 'function' && started.childId ? {
-                interrupt: () => subs.interrupt(started.childId, { kind: 'ancestor', agent: parent }),
-              } : {}),
+          const timeoutPromise = new Promise((_, reject) => {
+            spawnTimer = setTimeout(() => {
+              const err = new Error(`等待宿主创建子代理超过 ${Math.round(spawnTimeoutMs / 1000)} 秒`)
+              err.code = 'SPAWN_TIMEOUT'
+              reject(err)
+            }, spawnTimeoutMs)
+          })
+          let started
+          try {
+            started = await Promise.race([activationPromise, timeoutPromise])
+          } catch (error) {
+            if (error?.code === 'SPAWN_TIMEOUT' && activationPromise && typeof activationPromise.then === 'function') {
+              // 超时后宿主若迟到创建了子代理，尽力回收，避免孤儿 Worker 继续运行
+              activationPromise.then((late) => {
+                try { if (late && typeof late.dispose === 'function') void Promise.resolve(late.dispose()).catch(() => {}) } catch { /* ignore */ }
+                try {
+                  const subsLate = ctx.get('subagents') ?? ctx.subagents
+                  if (late?.childId && subsLate && typeof subsLate.interrupt === 'function') {
+                    void Promise.resolve(subsLate.interrupt(late.childId, { kind: 'ancestor', agent: parent })).catch(() => {})
+                  }
+                } catch { /* ignore */ }
+              }, () => {})
             }
-            svc.registerDshWorker?.({
+            throw error
+          } finally {
+            if (spawnTimer) {
+              clearTimeout(spawnTimer)
+              spawnTimer = null
+            }
+          }
+          const runId = String(started.childId || started.name || '')
+          if (!runId) {
+            // 宿主没有返回 childId：无法确认 Worker 是否已启动，按隔离处理，等待显式重派。
+            if (pendingRunId) {
+              svc.settleDshWorker?.(pendingRunId, {
+                status: 'lost', stopReason: 'spawn_no_child_id',
+                closeMode: assignmentId ? 'quarantined' : '',
+              })
+            } else if (assignmentId) {
+              void svc.dshCloseAssignment?.({
+                target: targetName || args.target,
+                intentId,
+                assignmentId,
+                mode: 'quarantined',
+                reason: 'spawn 未返回 childId，无法确认 Worker 是否启动',
+                actor: 'dsh-armament',
+                sessionId,
+              })
+            }
+            return `启动未完成：宿主 startActivation 未返回 childId/name，无法确认 Worker 是否启动；意图 ${intentId} 的派单已转隔离待确认（assignment_id=${assignmentId}），不会自动重派，请确认后由 Planner 调用 armament_assignment_requeue 显式重派。`
+          }
+          const subs = ctx.get('subagents') ?? ctx.subagents
+          const handle = {
+            result: started.result,
+            ...(typeof started.dispose === 'function' ? { dispose: () => started.dispose() } : {}),
+            ...(subs && typeof subs.interrupt === 'function' && started.childId ? {
+              interrupt: () => subs.interrupt(started.childId, { kind: 'ancestor', agent: parent }),
+            } : {}),
+          }
+          let bound = null
+          if (pendingRunId && typeof svc.bindDshWorkerChild === 'function') {
+            bound = svc.bindDshWorkerChild(pendingRunId, {
               childId: runId,
+              name: started.name || args.name || runId,
+              handle,
+            })
+          } else {
+            const registered = svc.registerDshWorker?.({
+              childId: runId,
+              pendingId: pendingRunId,
               name: started.name || args.name || runId,
               label: args.description,
               target: targetName,
               targetPath: resolvedTarget?.path || '',
               scopeHosts: Array.isArray(resolvedTarget?.hosts) ? resolvedTarget.hosts : [],
               intentId,
+              assignmentId,
+              assignmentState: assignmentState || 'dispatching',
               sessionId,
               handle,
             })
-            if (started.result && typeof started.result.then === 'function') {
-              started.result.then(
-                (result) => {
-                  const stopReason = String(result?.stopReason || '')
-                  const cancelled = /abort|cancel|interrupt/i.test(stopReason)
-                  svc.settleDshWorker?.(runId, {
-                    status: cancelled ? 'cancelled' : 'done',
-                    stopReason: stopReason || (cancelled ? 'cancelled' : 'done'),
-                  })
-                },
-                (error) => svc.settleDshWorker?.(runId, {
-                  status: 'failed',
-                  stopReason: String(error?.code || error?.name || 'error').slice(0, 60),
-                }),
-              )
-            }
+            bound = registered ? { ok: true } : { ok: false, error: 'register_failed' }
           }
-          return `已启动 Armament Worker 子代理：${started.name}（childId=${started.childId}）。它完成时结果会自动回送到当前会话；如需中止，可调用 armament_worker_cancel（child_id 或 intent_id）。`
+          if (bound && bound.ok === false) {
+            // 占位 run 已因 attach 超时被 watchdog 转隔离：回收迟到的宿主子代理，不把它登记为运行中。
+            try { if (typeof started.dispose === 'function') await Promise.resolve(started.dispose()) } catch { /* best effort */ }
+            try {
+              if (started.childId && subs && typeof subs.interrupt === 'function') {
+                await Promise.resolve(subs.interrupt(started.childId, { kind: 'ancestor', agent: parent }))
+              }
+            } catch { /* best effort */ }
+            return `启动未完成：派单占位 run 在 spawn 返回前已进入终态（${bound.status || bound.stopReason || bound.error || 'lost'}，assignment_id=${assignmentId}）；已尽力回收迟到的子代理，意图不会自动重派，请确认后用 armament_assignment_requeue 显式重派。`
+          }
+          if (started.result && typeof started.result.then === 'function') {
+            started.result.then(
+              (result) => {
+                const stopReason = String(result?.stopReason || '')
+                const cancelled = /abort|cancel|interrupt/i.test(stopReason)
+                svc.settleDshWorker?.(runId, {
+                  status: cancelled ? 'cancelled' : 'done',
+                  stopReason: stopReason || (cancelled ? 'cancelled' : 'done'),
+                })
+              },
+              (error) => svc.settleDshWorker?.(runId, {
+                status: 'failed',
+                stopReason: String(error?.code || error?.name || 'error').slice(0, 60),
+              }),
+            )
+          }
+          return `已由 Planner 原子派发并启动 Armament Worker 子代理：${started.name}（childId=${started.childId}，intent=${intentId}，assignment_id=${assignmentId}）。该意图已移出待领取池，Worker 启动后会调用 armament_attach 绑定；完成时结果自动回送当前会话。如需中止，可调用 armament_worker_cancel（child_id 或 intent_id）。`
         } catch (error) {
           const code = error?.code ?? error?.name ?? ''
           const message = error?.message ?? String(error)
-          if (code === 'ACTIVATION_LIMIT_REACHED' || /ACTIVATION_LIMIT_REACHED|capacity|容量|上限/i.test(message)) {
-            return `启动失败：子代理并发容量已满（ACTIVATION_LIMIT_REACHED）。请等待现有子代理完成或减少并行 Worker 后重试。详情：${message}`
+          const limit = code === 'ACTIVATION_LIMIT_REACHED' || /ACTIVATION_LIMIT_REACHED|capacity|容量|上限/i.test(message)
+          // P1-2：只有明确“未启动”（并发容量满）才安全回 open；超时/未知异常无法确认是否
+          // 已创建子代理，一律转 quarantined，等待确认后显式 requeue，避免二次派发双 Worker。
+          const ambiguous = Boolean(assignmentId) && !limit
+          const closeMode = ambiguous ? 'quarantined' : 'open'
+          const why = `spawn 失败（${code || 'ERROR'}）：${String(message).slice(0, 200)}`
+          if (assignmentId) {
+            if (pendingRunId) {
+              svc.settleDshWorker?.(pendingRunId, {
+                status: code === 'SPAWN_TIMEOUT' ? 'lost' : 'failed',
+                stopReason: String(code || 'spawn_failed').slice(0, 60),
+                closeMode,
+              })
+            } else if (typeof svc._releaseDshRunIntent === 'function') {
+              void svc._releaseDshRunIntent({
+                targetPath: resolvedTarget?.path || '',
+                target: targetName || args.target || '',
+                scopeHosts: Array.isArray(resolvedTarget?.hosts) ? resolvedTarget.hosts : [],
+                intentId,
+                assignmentId,
+                assignmentState,
+                agent: '',
+                conversationId: sessionId,
+              }, why, closeMode)
+            } else {
+              try {
+                await svc.dshCloseAssignment?.({
+                  target: targetName || args.target,
+                  intentId,
+                  assignmentId,
+                  mode: closeMode,
+                  reason: why,
+                  actor: 'dsh-armament',
+                  sessionId,
+                })
+              } catch { /* 由重试/隔离态兜底 */ }
+            }
           }
-          return `启动失败（${code || 'ERROR'}）：${message}`
+          if (limit) {
+            return `启动失败：子代理并发容量已满（ACTIVATION_LIMIT_REACHED），意图 ${intentId} 的派单已退回待领取（未 spawn Worker）。请等待现有子代理完成或减少并行 Worker 后重试。详情：${message}`
+          }
+          if (code === 'SPAWN_TIMEOUT') {
+            return `启动超时（SPAWN_TIMEOUT）：${message}。无法确认宿主是否已创建 Worker，意图 ${intentId} 的派单已转入隔离待确认（不会自动重派）；请确认 Worker 状态后由 Planner 调用 armament_assignment_requeue 显式重派。`
+          }
+          if (ambiguous) {
+            return `启动失败（${code || 'ERROR'}）：${message}。由于无法确认 Worker 是否已启动，意图 ${intentId} 的派单已转入隔离待确认（不会自动重派）；请确认 Worker 已停止后由 Planner 调用 armament_assignment_requeue 显式重派。`
+          }
+          return `启动失败（${code || 'ERROR'}）：${message}。意图 ${intentId} 的派单已尝试退回待领取（未 spawn Worker）；如状态异常请刷新 armament_status 确认。`
         }
       },
     })
@@ -706,7 +972,7 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_worker_cancel',
       host: 'independent',
-      description: '取消当前会话里一个运行中的 Armament Worker 子代理（按 child_id 或 intent_id），调用宿主 dispose()/interrupt() 并释放其 running 意图。仅在需要中止跑偏、重复或超时的 Worker 时使用；无法获得宿主确认时会如实返回未确认，不会伪装已取消。',
+      description: '取消当前会话里一个运行中的 Armament Worker 子代理（按 child_id 或 intent_id），调用宿主 dispose()/interrupt() 并收口其意图：尚未 attach 的派单确认没发包，退回待领取；已 attach 的派单转入隔离（quarantined），不会自动回到待领取池，确认旧 Worker 已停后需用 armament_assignment_requeue 显式重派。仅在需要中止跑偏、重复或超时的 Worker 时使用；无法获得宿主确认时会如实返回未确认，不会伪装已取消。',
       parameters: {
         child_id: { type: 'string', description: 'armament_worker_run 返回的 childId；与 intent_id 至少给一个。' },
         intent_id: { type: 'string', description: 'Worker 正在执行的意图 id；与 child_id 至少给一个。' },
@@ -731,6 +997,41 @@ export function apply(ctx, config = {}) {
             : `未确认取消 Armament Worker：${out.message}`
         } catch (error) {
           return `取消失败：${errorText(error)}`
+        }
+      },
+    })
+
+    add({
+      name: 'armament_assignment_requeue',
+      host: 'independent',
+      description: '显式重派：把 Planner 派单后失败/超时/取消而隔离（quarantined）的意图放回待领取池，保留此前 attempts 历史并记录原因。隔离不会自动回 open，防止不确定旧 Worker 是否还在跑时重复派发；调用前请确认旧 Worker 已停止/已取消。必须显式传 confirm=true，否则不执行。仅 Planner/Router 可调用。',
+      parameters: {
+        intent_id: { type: 'string', required: true, description: '已隔离、需要重派的意图 id。' },
+        reason: { type: 'string', required: true, description: '重派原因：说明已确认旧 Worker 停止/为何可安全重派，会写入隔离与重派审计。' },
+        confirm: { type: 'boolean', description: '必须为 true 才执行重派；表示已确认旧 Worker 停止且接受旧派单凭据彻底作废。' },
+        target: { type: 'string', description: '可选目标名称；省略使用当前目标或隔离记录所属目标。' },
+      },
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+      async execute(args, exec) {
+        const intentId = String(args.intent_id || '').trim()
+        if (!intentId) return '重派失败：缺少 intent_id。'
+        if (args.confirm !== true) {
+          return `未重派：显式重派必须传 confirm=true（表示已确认旧 Worker 已停止、旧派单凭据作废），意图 ${intentId} 保持隔离待确认。`
+        }
+        const reason = String(args.reason || '').trim()
+        if (!reason) return `未重派：缺少 reason，请说明已确认旧 Worker 停止的依据；意图 ${intentId} 保持隔离。`
+        try {
+          const out = await svc.dshCloseAssignment({
+            target: args.target || '',
+            intentId,
+            mode: 'requeue',
+            reason,
+            actor: workerAgentKey(exec),
+            sessionId: sessionIdOf(exec),
+          })
+          return `已显式重派：意图 ${out.intent_id}（目标 ${out.target}）现状态=${out.state || 'open'}，assignment_state=${out.assignment_state || '-'}。请刷新态势后重新用 armament_worker_run(intent_id="${out.intent_id}") 派发新 Worker；旧 assignment_id/token 已作废，不能复用。`
+        } catch (error) {
+          return `重派失败：${errorText(error)}`
         }
       },
     })
@@ -810,9 +1111,13 @@ export function apply(ctx, config = {}) {
             budget: args.budget,
             target: args.target,
           })
+          const clampNote = out.budget_clamped
+            ? `预算说明：请求值 ${out.budget_requested} 不在合法范围 100..5000，已调整为 ${out.budget} 次探测（低于 100 按 100 计，高于 5000 按 5000 计）。`
+            : ''
           return [
             `已创建意图 ${out.id}（项目 ${out.target}，状态 ${out.state === 'open' ? '待领取/open' : out.state}，预算 ${out.budget} 次探测，优先级 ${out.priority}${out.test_class ? `，分类 ${out.test_class}` : ''}）。`,
             `摘要：${out.summary}`,
+            ...(clampNote ? [clampNote] : []),
             `下一步：调用 armament_worker_run(intent_id="${out.id}", description="...", prompt="...") 派发 Worker；或开启 armament_autodispatch 自动派单。`,
           ].join('\n')
         } catch (error) {

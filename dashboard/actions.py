@@ -522,6 +522,84 @@ def _dsh_lease_ttl(ttl):
     return max(DSH_MIN_LEASE_TTL, min(DSH_MAX_LEASE_TTL, ttl_i))
 
 
+def _dsh_assignment_view(target, node, include_token=False):
+    node = node or {}
+    payload = node.get("payload") or {}
+    iid = node.get("id") or ""
+    ib = ledger.intent_budget(target, iid) if iid else {}
+    return {
+        "intent_id": iid,
+        "owner": node.get("owner") or "",
+        "state": node.get("state") or "",
+        "assignment_id": str(payload.get("assignment_id") or ""),
+        "assignment_state": str(payload.get("assignment_state") or ""),
+        "attempt_id": str(payload.get("attempt_id") or ""),
+        "fencing_token": str(payload.get("fencing_token") or "") if include_token else "",
+        "fencing_epoch": int(payload.get("fencing_epoch") or 0),
+        "attempts": int(payload.get("attempts") or 0),
+        "quota": int(ib.get("quota") or 0),
+        "used": int(ib.get("used_actual") or 0),
+        "used_actual": int(ib.get("used_actual") or 0),
+        "used_reported": int(ib.get("used_reported") or 0),
+        "remaining": ib.get("remaining"),
+        "reconcile_warning": str(ib.get("reconcile_warning") or ""),
+    }
+
+
+def dsh_assign(target, intent_id, planner="", request_id="", worker_hint=""):
+    """Planner 单写者派单：在 spawn Worker 前原子占用 intent（不再由 Worker 抢单）。"""
+    target = str(target)
+    iid = _dsh_intent_id(intent_id)
+    planner_s = _dsh_agent(planner or "dsh:planner")
+    out = body_api.intent_assign(target, iid, planner_s,
+                                 request_id=request_id, worker_hint=worker_hint)
+    node = out.get("node") or {}
+    view = _dsh_assignment_view(target, node)
+    _audit(target, "dsh_assign", {"intent_id": iid, "planner": planner_s,
+                                  "assignment_id": view["assignment_id"],
+                                  "request_id": str(request_id or "")[:160]})
+    return {"schema": "dashboard-dsh-assign/v1", "ok": True, "action": "dsh_assign", **view}
+
+
+def dsh_attach(target, intent_id, assignment_id, agent):
+    """Worker 启动后绑定 Planner 派单并取得 fencing 凭据。"""
+    target = str(target)
+    iid = _dsh_intent_id(intent_id)
+    aid = str(assignment_id or "").strip()
+    if not aid:
+        raise ValueError("dsh_attach 需要 assignment_id")
+    agent_s = _dsh_agent(agent)
+    out = body_api.intent_attach(target, iid, aid, agent_s)
+    node = out.get("node") or {}
+    view = _dsh_assignment_view(target, node, include_token=True)
+    _audit(target, "dsh_attach", {"intent_id": iid, "agent": agent_s,
+                                  "assignment_id": aid,
+                                  "attempt_id": view["attempt_id"]})
+    return {"schema": "dashboard-dsh-attach/v1", "ok": True, "action": "dsh_attach", **view}
+
+
+def dsh_assignment_close(target, intent_id, assignment_id="", mode="quarantined",
+                         reason="", actor=""):
+    """显式关闭/隔离/requeue Planner 派单；不再自动回 open 抢单池。"""
+    target = str(target)
+    iid = _dsh_intent_id(intent_id)
+    mode_s = str(mode or "quarantined").strip().lower()
+    if mode_s not in ("open", "quarantined", "requeue"):
+        raise ValueError("mode 只允许 open/quarantined/requeue")
+    actor_s = str(actor or "").strip() or "dsh-armament"
+    out = body_api.intent_assignment_close(target, iid, mode=mode_s,
+                                           assignment_id=str(assignment_id or ""),
+                                           reason=str(reason or ""), actor=actor_s)
+    node = out.get("node") or {}
+    view = _dsh_assignment_view(target, node)
+    _audit(target, "dsh_assignment_close", {"intent_id": iid, "mode": mode_s,
+                                            "assignment_id": str(assignment_id or ""),
+                                            "reason": str(reason or "")[:300],
+                                            "actor": actor_s})
+    return {"schema": "dashboard-dsh-assignment-close/v1", "ok": True,
+            "action": "dsh_assignment_close", "mode": mode_s, **view}
+
+
 def dsh_claim(target, intent_id, agent, ttl=0):
     target = str(target)
     iid = _dsh_intent_id(intent_id)
@@ -764,6 +842,15 @@ def dsh_release(target, intent_id, agent="", reason=""):
     node = graph_mod.get(target, iid)
     if node is None or node.get("kind") != "intent":
         raise ValueError("intent 不存在: %s" % iid)
+    payload = node.get("payload") or {}
+    if payload.get("planner_assignment") or payload.get("assignment_mode") == "planner":
+        # P2-2 方案 A：旧 /api/dsh/release 人工兜底只保留给 legacy 意图；新 Planner 派单
+        # 必须走 /api/dsh/assignment 的 close/quarantine/requeue，禁止绕过确认与审计。
+        raise ValueError(
+            "Planner 派单禁止使用旧 release 人工兜底：intent %s（state=%s，assignment_id=%s）"
+            "必须通过 /api/dsh/assignment 执行 close/quarantine，或显式 requeue 重派"
+            % (iid, node.get("state") or "-",
+               payload.get("assignment_id") or payload.get("last_assignment_id") or "-"))
     st = str(node.get("state") or "")
     if st != "running":
         return {"schema": "dashboard-dsh-release/v1", "ok": True, "action": "dsh_release",
