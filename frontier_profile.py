@@ -4,7 +4,6 @@
 
 profile 只描述"节点 -> 下一跳"的映射，不能变成任意命令执行面：
 - type 白名单；
-- probe-verify 的 command 必须以 probe.py 为首个可执行 token；
 - 不允许 ; | & > < ` $() 等 shell 连接符；
 - http 动作的 URL 必须落在 scope.hosts；
 - plan_file 必须在 target 目录内。
@@ -21,9 +20,8 @@ sys.path.insert(0, str(ROOT))
 
 import target_paths  # noqa: E402
 
-TYPES = ("http", "http_session", "probe-verify", "source-review", "gate", "local")
+TYPES = ("http", "http_session", "source-review", "gate", "local")
 SHELL_META = set(";|&><`$(){}[]\n\r")
-PROBE_ENTRY = "probe.py"
 
 
 class ProfileError(Exception):
@@ -61,16 +59,6 @@ def _parse_command(raw):
     return tokens
 
 
-def _command_tokens(raw, target):
-    tokens = _parse_command(raw)
-    if not tokens:
-        raise ProfileError("command 为空")
-    if tokens[0] in ("python3", "python", "py"):
-        tokens = tokens[1:]
-    if not tokens or Path(tokens[0]).name != PROBE_ENTRY:
-        raise ProfileError("probe-verify 只允许 probe.py 作为入口: %r" % tokens[:1])
-    # 不允许 --target 之外的绝对脚本；target 由渲染时统一注入
-    return tokens
 
 
 def load(target):
@@ -125,20 +113,6 @@ def load(target):
             if budget <= 0:
                 warnings.append("%s: http 动作没有预算，会被 frontier 视为不可执行" % aid)
 
-        if atype == "probe-verify":
-            if not a.get("command"):
-                raise ProfileError("%s 是 probe-verify 但没有 command" % aid)
-            tokens = _command_tokens(a["command"], target)
-            plan = params.get("plan_file")
-            if plan:
-                p = _inside(target, plan)
-                if not p.exists():
-                    raise ProfileError("%s 的 plan_file 不存在: %s" % (aid, plan))
-            if budget <= 0:
-                warnings.append("%s: probe-verify 没有正预算，frontier 会 blocked" % aid)
-            if "--allow-probe" not in tokens and "--allow-write" not in tokens:
-                warnings.append("%s: probe 动作未写授权旗标，执行时仍需宿主显式放行" % aid)
-
         out.append({
             "id": aid,
             "node": node,
@@ -168,47 +142,15 @@ def _fmt(template, target, scope):
                                 url="%s://%s/" % (scheme, host))
 
 
-def command_for(action, target, scope=None):
-    """渲染成可读命令；只用于展示与审计，执行仍走 subprocess 参数数组。"""
-    scope = scope or _scope(target)
-    raw = action.get("command")
-    tokens = _parse_command(raw)
-    tokens = [_fmt(t, target, scope) for t in tokens]
-    if tokens and Path(tokens[0]).name in ("python3", "python", "py"):
-        tokens = tokens[1:]
-    return " ".join(shlex.quote(t) for t in
-                    [PYTHON, str(ROOT / "probe.py"),
-                     "--target", str(Path(target).resolve())] +
-                    [t for t in tokens if t not in ("probe.py",)])
 
 
 def action_for(action, target, scope=None):
     """把 profile 动作展开成 Action JSON。
 
-    - http/http_session：params 直接透传；
-    - probe-verify：command 只能以 probe.py 为入口，去掉 python/probe.py/--target
-      后作为 argv，交给 ProbeLegacyAdapter；仍是 probe.py 唯一出口。
+    http/http_session：params 直接透传（实际发包必须经 mproxy）；
+    其它类型不产生 Action。
     """
     atype = action.get("type")
-    if atype == "probe-verify":
-        tokens = _parse_command(action.get("command") or [])
-        if tokens and Path(tokens[0]).name in ("python3", "python", "py"):
-            tokens = tokens[1:]
-        if tokens and Path(tokens[0]).name == PROBE_ENTRY:
-            tokens = tokens[1:]
-        while "--target" in tokens:
-            i = tokens.index("--target")
-            del tokens[i:i + 2]
-        if not tokens:
-            raise ProfileError("%s 的 command 没有 probe.py 子命令" % action.get("id"))
-        return {
-            "id": action["id"],
-            "kind": "probe",
-            "params": {"argv": tokens},
-            "budget": int(action.get("budget") or 1),
-            "description": action.get("hypothesis") or "",
-            "judge": "probe",
-        }
     if atype not in ("http", "http_session"):
         return None
     params = dict(action.get("params") or {})
@@ -223,12 +165,6 @@ def action_for(action, target, scope=None):
     }
 
 
-def plan_for(action, target):
-    plan = (action.get("params") or {}).get("plan_file")
-    if not plan:
-        return None
-    p = _inside(target, plan)
-    return p if p.exists() else None
 
 
 def main():

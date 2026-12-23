@@ -8,7 +8,7 @@ v7.5.0 移除了 `loop.py` / `campaign.py` / `auto_loop.py` 三个自动闭环�
 | 谁做 | 做什么 |
 |---|---|
 | 宿主 agent（豆包 / Claude Code / 自研） | 读状态、选下一步、决定打哪个参数、判断目标是否达成 |
-| 框架（`body.py` / `probe.py` / `frontier.py`） | 锁 scope、算预算、记账本、存证据、卡闸门、出报告 |
+| 框架（`body.py` / `capture.py` / `frontier.py`） | 锁 scope、算预算、记账本、存证据、卡闸门、出报告 |
 
 框架**不做**：自己选候选、自己循环、自己判定"打完收工"、自己决定换目标。
 
@@ -21,7 +21,7 @@ python3 body.py --target T candidates        # 未测面 / 缺口
 python3 frontier.py --target T list          # 候选（只建议）
 
 # 2) agent 自己决定打哪个，然后只走这一个出口
-python3 probe.py --target T send --url http://host:port/path --method GET
+curl -q -K <target>/inventory/proxy-logs/curlrc http://host:port/path
 
 # 3) 落 finding（要证据）
 python3 body.py --target T record --endpoint ep:... --param p:... --class sqli.error \
@@ -55,4 +55,4 @@ precision/recall，没有产品入口，也不被任何产品路径 import。
 - 写动作在 scope 内放行，越界一律拒绝；
 - AI 不签 `close-goal`；
 - 报告只从 state.db 的 canonical findings 生成；
-- watchdog 触发时 `probe.py` 直接拒绝发包。
+- watchdog 触发时 mproxy guard 直接拒绝发包（返回 409/403 guard 码）。

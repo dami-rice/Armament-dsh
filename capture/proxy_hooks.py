@@ -7,8 +7,10 @@
 - 环境变量文件：inventory/proxy-logs/proxy.env / proxy-env.ps1 / proxy-env.cmd
   （给需要手动 source 或 capture.py run 兜底的工具）
 - Python：在 site-packages 写入受管 sitecustomize 块，导入 ~/.apf/proxy_hook.py；
-  只要 ~/.apf/active-proxy.json 存在且端口存活，自动设置 HTTP(S)_PROXY 与 CA。
-- curl：~/_curlrc（Windows）/ ~/.curlrc（POSIX）写受管块，stop 时还原。
+  按当前工作目录匹配 ~/.apf/active-proxies/ 项目注册（多项目并行不串线），
+  找不到才回退 ~/.apf/active-proxy.json，自动设置 HTTP(S)_PROXY 与 CA。
+- curl：不再写全局 ~/_curlrc（多项目会串线）；每个目标在
+  inventory/proxy-logs/curlrc 写项目级配置，老全局受管块在激活时清理。
 - Windows 浏览器/系统工具：写 PAC 并设置 HKCU AutoConfigURL；把 mproxy CA
   导入当前用户 Root 存储（stop 时还原/删除）。
 - 其他语言/工具：capture.py run -- <cmd> 注入环境变量；或先 source proxy.env。
@@ -17,6 +19,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -29,6 +32,7 @@ from pathlib import Path
 
 HOME_APF = Path.home() / ".apf"
 ACTIVE_PATH = HOME_APF / "active-proxy.json"
+PROXY_REGISTRY_DIR = HOME_APF / "active-proxies"
 BACKUP_PATH = HOME_APF / "proxy-backup.json"
 HOOK_PY = HOME_APF / "proxy_hook.py"
 def _pac_path():
@@ -49,20 +53,49 @@ SITE_BEGIN = "# >>> APF capture proxy hook (managed) >>>"
 SITE_END = "# <<< APF capture proxy hook (managed) <<<"
 
 HOOK_SOURCE = r'''# APF capture proxy hook (auto-generated; do not edit)
+import hashlib as _apf_hashlib
 import json as _apf_json
 import os as _apf_os
 import socket as _apf_socket
 from pathlib import Path as _apf_Path
 
 
+def _apf_pick_state():
+    """多项目并行：按当前工作目录匹配项目自己的代理注册，找不到才回退旧单槽。"""
+    home = _apf_Path.home() / ".apf"
+    reg_dir = home / "active-proxies"
+    try:
+        cwd = _apf_Path.cwd().resolve()
+        chain = [cwd] + list(cwd.parents)
+        for base in chain:
+            key = _apf_hashlib.sha1(_apf_os.path.normcase(str(base)).encode("utf-8", errors="replace")).hexdigest()[:16]
+            p = reg_dir / (key + ".json")
+            if p.exists():
+                state = _apf_json.loads(p.read_text(encoding="utf-8"))
+                if int(state.get("port") or 0) > 0:
+                    return state
+    except Exception:
+        pass
+    p = home / "active-proxy.json"
+    try:
+        if p.exists():
+            return _apf_json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return None
+
+
 def _apf_apply():
     try:
         if str(_apf_os.environ.get("APF_NO_PROXY_HOOK") or "").lower() in ("1", "true", "yes"):
             return
-        p = _apf_Path.home() / ".apf" / "active-proxy.json"
-        if not p.exists():
+        # 项目级 proxy-env / capture.py run 已显式注入本项目代理时，绝不让全局
+        # active-proxy 单槽覆盖它（多项目并行时否则会串到别的 mproxy）。
+        if str(_apf_os.environ.get("APF_CAPTURE_PROXY_FIXED") or "").lower() in ("1", "true", "yes"):
             return
-        state = _apf_json.loads(p.read_text(encoding="utf-8"))
+        state = _apf_pick_state()
+        if not state:
+            return
         host = state.get("host") or "127.0.0.1"
         port = int(state.get("port") or 0)
         if port <= 0:
@@ -180,6 +213,7 @@ def proxy_env_map(state):
     proxy = state.get("proxy_url") or ("http://%s:%d" % (host, port))
     ca = _posix(state.get("ca_cert") or "")
     env = {
+        "APF_CAPTURE_PROXY_FIXED": "1",
         "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "ALL_PROXY": proxy,
         "http_proxy": proxy, "https_proxy": proxy, "all_proxy": proxy,
         "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
@@ -333,61 +367,41 @@ def _find_curl_shim_dir():
     return {"dir": "", "created_dir": False, "created_dirs": []}
 
 
-def install_curl(state):
-    out = {"ok": False}
-    p = _curlrc_path()
-    try:
-        old = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
-        new = _replace_block(old, CURL_BEGIN, CURL_END, _curl_block(state))
-        p.write_text(new, encoding="utf-8")
-        out.update({"ok": True, "path": str(p)})
-    except Exception as exc:
-        out["error"] = str(exc)
-    # 非 ASCII 用户名：额外放 PATH 前部 shim（exe 同目录 _curlrc）
-    try:
-        if sys.platform == "win32" and not str(Path.home()).isascii():
-            real = _system_curl_exe()
-            found = _find_curl_shim_dir()
-            shim_dir = (found or {}).get("dir") or ""
-            if real and shim_dir:
-                info = _read_json(CURL_SHIM_BACKUP, None) or {}
-                same_dir = bool(info.get("dir") and str(Path(info["dir"]).resolve()) == str(Path(shim_dir).resolve()))
-                if info.get("dir") and not same_dir:
-                    _remove_curl_shim(info)
-                    info = {}
-                exe = Path(shim_dir) / "curl.exe"
-                rc = Path(shim_dir) / "_curlrc"
-                existed_exe = exe.exists()
-                existed_rc = rc.exists()
-                old_rc = rc.read_text(encoding="utf-8", errors="replace") if existed_rc else ""
-                if same_dir and info:
-                    created_exe = bool(info.get("created_exe", not existed_exe))
-                    created_rc = bool(info.get("created_rc", not existed_rc))
-                    created_dir = bool(info.get("created_dir") or (found or {}).get("created_dir"))
-                    created_dirs = list(info.get("created_dirs") or (found or {}).get("created_dirs") or [])
-                    orig_rc = info.get("original_rc") if not created_rc else None
-                else:
-                    created_exe = not existed_exe
-                    created_rc = not existed_rc
-                    created_dir = bool((found or {}).get("created_dir"))
-                    created_dirs = list((found or {}).get("created_dirs") or [])
-                    orig_rc = old_rc if existed_rc else None
-                if not existed_exe:
-                    shutil.copy2(real, exe)
-                # 若已有本工具写入的块则只更新；否则保留用户原内容
-                rc.write_text(_replace_block(old_rc, CURL_BEGIN, CURL_END, _curl_block(state)), encoding="utf-8")
-                _write_json(CURL_SHIM_BACKUP, {
-                    "dir": shim_dir, "exe": str(exe), "rc": str(rc),
-                    "created_exe": created_exe, "created_rc": created_rc,
-                    "created_dir": created_dir, "created_dirs": created_dirs,
-                    "original_rc": orig_rc,
-                })
-                out["shim_dir"] = shim_dir
-                out["shim_exe"] = str(exe)
-            elif real and not shim_dir:
-                out["shim_note"] = "未找到可写的 PATH shim 目录；curl 可用 capture.py run -- curl ... 兜底"
-    except Exception as exc:
-        out.setdefault("shim_error", str(exc))
+def _curl_rc_project_text(state):
+    """项目级 curl 配置文件（放在目标目录内，不写全局 ~/_curlrc）。"""
+    host = state.get("host") or "127.0.0.1"
+    port = int(state.get("port") or 0)
+    ca = _posix(state.get("ca_cert") or "")
+    lines = ["# APF capture proxy for this target (managed by capture.py)",
+             'proxy = "http://%s:%d"' % (host, port),
+             'noproxy = "localhost,127.0.0.1,::1"',
+             'ssl-no-revoke']
+    if ca:
+        lines.append('cacert = "%s"' % ca)
+    return "\n".join(lines) + "\n"
+
+
+def install_curl(state, root=None):
+    """不再写全局 ~/_curlrc / curl shim（多项目并行会互相串线）。
+
+    改为：清理遗留的全局受管块 + 在目标目录写项目专属
+    inventory/proxy-logs/curlrc；Worker 用 `curl -q -K <项目curlrc>` 或
+    `curl -q` + 先加载 proxy-env.ps1（curl -q 必须在首参数以禁用全局配置）。
+    """
+    out = {"ok": True, "global_managed": False,
+           "note": "已禁用全局 _curlrc 写入，避免多项目代理串线"}
+    cleaned = uninstall_curl()
+    out["global_cleaned"] = bool(cleaned.get("removed") or cleaned.get("shim_removed"))
+    root = root or state.get("target") or ""
+    if str(root).strip():
+        try:
+            log_dir = Path(root) / "inventory" / "proxy-logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            rc = log_dir / "curlrc"
+            rc.write_text(_curl_rc_project_text(state), encoding="utf-8")
+            out.update({"path": str(rc), "ok": True})
+        except Exception as exc:
+            out.update({"ok": False, "error": str(exc)})
     return out
 
 
@@ -571,25 +585,35 @@ def uninstall_sitecustomize():
 
 # ---------------- Windows PAC / registry / CA ----------------
 
-def _pac_text(hosts, host="127.0.0.1", port=18080):
+def _pac_text(hosts, host="127.0.0.1", port=18080, states=None):
     rules = []
-    for h in hosts or []:
-        h = str(h or "").strip().lower()
-        if not h:
+    entries = list(states) if states is not None else [{
+        "host": host, "port": port, "hosts": list(hosts or [])}]
+    for st in entries:
+        sh = str((st or {}).get("host") or "127.0.0.1")
+        try:
+            sp = int((st or {}).get("port") or 0)
+        except Exception:
+            sp = 0
+        if sp <= 0:
             continue
-        if h == "*":
-            rules.append("  return \"PROXY %s:%d; DIRECT\";" % (host, port))
-            break
-        if "*" in h:
-            import re as _re
-            suffix = h.replace("*.", "")
-            rx = r"^(.+\\.)?" + _re.escape(suffix).replace(r"\*", "[^.]+") + r"$"
-            rules.append("  if (/%s/i.test(host)) return \"PROXY %s:%d; DIRECT\";" % (
-                rx.replace("/", r"\/"), host, port))
-        else:
-            esc = h.replace('"', '\\"')
-            rules.append('  if (host === "%s" || dnsDomainIs(host, ".%s")) return "PROXY %s:%d; DIRECT";'
-                         % (esc, esc, host, port))
+        for h in (st or {}).get("hosts") or []:
+            h = str(h or "").strip().lower()
+            if not h:
+                continue
+            if h == "*":
+                rules.append("  return \"PROXY %s:%d; DIRECT\";" % (sh, sp))
+                continue
+            if "*" in h:
+                import re as _re
+                suffix = h.replace("*.", "")
+                rx = r"^(.+\\.)?" + _re.escape(suffix).replace(r"\*", "[^.]+") + r"$"
+                rules.append("  if (/%s/i.test(host)) return \"PROXY %s:%d; DIRECT\";" % (
+                    rx.replace("/", r"\/"), sh, sp))
+            else:
+                esc = h.replace('"', '\\"')
+                rules.append('  if (host === "%s" || dnsDomainIs(host, ".%s")) return "PROXY %s:%d; DIRECT";'
+                             % (esc, esc, sh, sp))
     if not rules:
         rules = ['  return "PROXY %s:%d; DIRECT";' % (host, port)]
     return ("// APF capture proxy PAC (managed; capture.py stop removes registry setting)\n"
@@ -678,7 +702,8 @@ def install_windows_proxy(state, hosts):
         HOME_APF.mkdir(parents=True, exist_ok=True)
         PAC_PATH.parent.mkdir(parents=True, exist_ok=True)
         PAC_PATH.write_text(_pac_text(hosts, state.get("host") or "127.0.0.1",
-                                      int(state.get("port") or 18080)), encoding="utf-8")
+                                      int(state.get("port") or 18080),
+                                      states=registry_states() or None), encoding="utf-8")
         pac_uri = str(state.get("pac_url") or "").strip() or PAC_PATH.resolve().as_uri()
         out["pac"] = _win_backup_and_set_pac(pac_uri)
         out["pac_uri"] = pac_uri
@@ -734,8 +759,91 @@ def uninstall_windows_proxy():
 
 # ---------------- activate / deactivate ----------------
 
+def _norm_target(root):
+    try:
+        return os.path.normcase(str(Path(root).resolve()))
+    except Exception:
+        return os.path.normcase(str(root or ""))
+
+
+def _same_target(a, b):
+    return bool(a) and bool(b) and _norm_target(a) == _norm_target(b)
+
+
+def _registry_path(root):
+    key = hashlib.sha1(_norm_target(root).encode("utf-8", errors="replace")).hexdigest()[:16]
+    return PROXY_REGISTRY_DIR / ("%s.json" % key)
+
+
+def registry_states():
+    """返回所有仍登记在册的项目级 active 代理（按 updated_at 排序）。"""
+    out = []
+    try:
+        if PROXY_REGISTRY_DIR.is_dir():
+            for p in sorted(PROXY_REGISTRY_DIR.glob("*.json")):
+                data = _read_json(p, {}) or {}
+                if isinstance(data, dict) and data.get("target") and int(data.get("port") or 0) > 0:
+                    out.append(data)
+    except Exception:
+        pass
+    out.sort(key=lambda x: str(x.get("updated_at") or ""))
+    return out
+
+
+def active_state_for(root):
+    """按项目读取 active 代理状态（多项目并行不再受全局单槽影响）。
+
+    顺序：项目注册表 → 旧版 active-proxy.json（若目标匹配）→
+    目标自己的 recorder.json（若 running 且有端口）。
+    """
+    if not root:
+        return {}
+    p = _registry_path(root)
+    data = _read_json(p, {}) or {}
+    if isinstance(data, dict) and _same_target(data.get("target"), root):
+        return data
+    legacy = active_state()
+    if isinstance(legacy, dict) and _same_target(legacy.get("target"), root):
+        return legacy
+    try:
+        root_p = Path(root).resolve()
+        rec = _read_json(root_p / "inventory" / "proxy-logs" / "recorder.json", {}) or {}
+        if (isinstance(rec, dict) and str(rec.get("status") or "") == "running"
+                and int(rec.get("port") or 0) > 0):
+            host = rec.get("host") or "127.0.0.1"
+            port = int(rec.get("port") or 0)
+            return {
+                "schema": "apf-active-proxy/v1", "target": str(root_p),
+                "host": host, "port": port,
+                "proxy_url": "http://%s:%d" % (host, port),
+                "hosts": list(rec.get("hosts") or []),
+                "ca_cert": _posix(rec.get("ca_cert") or ""),
+                "pid": rec.get("pid"), "pac_port": rec.get("pac_port"),
+                "pac_url": rec.get("pac_url") or "",
+                "updated_at": rec.get("started_at") or "",
+            }
+    except Exception:
+        pass
+    return {}
+
+
 def active_state():
     return _read_json(ACTIVE_PATH, {}) or {}
+
+
+def _refresh_pac_registry():
+    """按注册表重写多项目 PAC（Windows），不覆盖备份。"""
+    if sys.platform != "win32":
+        return
+    try:
+        states = registry_states()
+        if not states:
+            return
+        PAC_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PAC_PATH.write_text(_pac_text([], states=states), encoding="utf-8")
+        _win_refresh()
+    except Exception:
+        pass
 
 
 def activate(root, state, hosts=None, install_system=True):
@@ -751,12 +859,15 @@ def activate(root, state, hosts=None, install_system=True):
         "pac_port": state.get("pac_port"), "pac_url": state.get("pac_url") or "",
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    PROXY_REGISTRY_DIR.mkdir(parents=True, exist_ok=True)
+    _write_json(_registry_path(root), active)
+    # 仍写一份“最近激活”兼容外部旧读取方；内部状态查询一律走 active_state_for(root)
     _write_json(ACTIVE_PATH, active)
+    sys_hooks = install_windows_proxy(active, hosts) if (install_system and sys.platform == "win32") else {"ok": True, "skipped": "non-windows"}
     out = {"env_files": write_env_files(root, active), "python": install_sitecustomize(active),
-           "curl": install_curl(active)}
-    if install_system:
-        out["system"] = install_windows_proxy(active, hosts) if sys.platform == "win32" else {"ok": True, "skipped": "non-windows"}
+           "curl": install_curl(active, root=root), "system": sys_hooks}
     out["active"] = str(ACTIVE_PATH)
+    out["registry"] = str(_registry_path(root))
     out["ok"] = bool((out.get("python") or {}).get("ok") or (out.get("curl") or {}).get("ok"))
     return out
 
@@ -771,20 +882,55 @@ def deactivate_all():
                 p.unlink()
         except Exception:
             pass
+    try:
+        if PROXY_REGISTRY_DIR.is_dir():
+            for p in PROXY_REGISTRY_DIR.glob("*.json"):
+                try:
+                    p.unlink()
+                except Exception:
+                    pass
+            try:
+                PROXY_REGISTRY_DIR.rmdir()
+            except OSError:
+                pass
+    except Exception:
+        pass
     return out
 
 
+def deactivate_target(root):
+    """只注销指定项目；其它项目的代理注册保持不动。"""
+    active = active_state()
+    removed = False
+    try:
+        p = _registry_path(root)
+        if p.exists():
+            p.unlink()
+            removed = True
+    except Exception:
+        pass
+    remaining = registry_states()
+    if active and _same_target(active.get("target"), root):
+        if remaining:
+            # 把兼容槽切到另一个仍在册的项目
+            _write_json(ACTIVE_PATH, remaining[-1])
+            _refresh_pac_registry()
+            return {"ok": True, "removed": removed, "kept_active_for": remaining[-1].get("target"),
+                    "remaining": len(remaining)}
+        return deactivate_all()
+    # 停止的不是兼容槽：若还有其它项目则刷新 PAC 规则，否则保留现状
+    if remaining:
+        _refresh_pac_registry()
+        return {"ok": True, "removed": removed, "remaining": len(remaining)}
+    return {"ok": True, "removed": removed, "remaining": 0}
+
+
 def on_recorder_stopped(root):
-    active = active_state()
-    target = str(Path(root).resolve())
-    if active and str(active.get("target") or "") and str(Path(active.get("target")).resolve()) != target:
-        # 全局只维护一个 active 代理；停的不是当前 active 目标就不动钩子
-        return {"ok": True, "kept_active_for": active.get("target")}
-    return deactivate_all()
+    return deactivate_target(root)
 
 
-def hook_status():
-    active = active_state()
+def hook_status(root=None):
+    active = active_state_for(root) if root else active_state()
     curl_p = _curlrc_path()
     curl_ok = curl_p.exists() and CURL_BEGIN in curl_p.read_text(encoding="utf-8", errors="ignore")
     site_files = []
@@ -797,8 +943,16 @@ def hook_status():
             except Exception:
                 pass
     shim = _read_json(CURL_SHIM_BACKUP, None) or {}
+    proj_rc = ""
+    if root:
+        try:
+            proj_rc = str(Path(root) / "inventory" / "proxy-logs" / "curlrc")
+        except Exception:
+            proj_rc = ""
     return {"active": active, "active_file": str(ACTIVE_PATH),
             "curl_managed": bool(curl_ok), "curlrc": str(curl_p),
+            "curl_project_rc": proj_rc,
+            "curl_project_rc_exists": bool(proj_rc and Path(proj_rc).is_file()),
             "curl_shim": shim.get("dir") or "",
             "sitecustomize_managed": site_files, "pac_exists": PAC_PATH.exists(),
             "backup_exists": BACKUP_PATH.exists()}

@@ -4,7 +4,7 @@
 
 表：
   meta        键值（schema/version/target）
-  traffic     全量请求账（probe.py 与通用 adapter 都写；import 幂等）
+  traffic     全量请求账（mproxy 旁路与通用 adapter 都写；import 幂等）
   primitives  原语图节点（url path / service.method）；只由出口写
   findings    结论；status ∈ confirmed / ruled_out / open_proof_gap
   checkpoints 断点与 do_not_retry

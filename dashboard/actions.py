@@ -301,6 +301,52 @@ def remind_planner(target, message="", kind="remind"):
             "deduped": deduped, "message": msg_txt}
 
 
+def _sync_constraints_methods(target, methods):
+    """把 mission 来源的 method 约束同步为 scope.allowed_methods 口径。
+
+    MISSION.md 解析出的 `allow method read_only` 会在 constraints.evaluate 中收窄
+    方法；若只改 scope.json，POST 仍会被 CONSTRAINT_NOT_IN_ALLOW 挡住。仅调整
+    source=mission 且非 write_auth/exception 的 method 规则，人工规则保持不动。
+    """
+    import constraints as cons_mod
+    cons = cons_mod.load(str(target))
+    if not isinstance(cons, dict) or cons.get("broken"):
+        return False
+    allow = cons.get("allow") if isinstance(cons.get("allow"), list) else []
+    wanted = [str(m).upper() for m in methods]
+    read_only = {"GET", "HEAD", "OPTIONS"}
+    method_values = read_only | {"POST", "PUT", "PATCH", "DELETE"}
+    target_val = "read_only" if set(wanted) <= read_only else wanted
+    changed = False
+    new_allow = []
+    for r in allow:
+        if not isinstance(r, dict):
+            new_allow.append(r)
+            continue
+        old_val = r.get("value")
+        vals = ([str(x).upper() for x in old_val] if isinstance(old_val, (list, tuple))
+                else [str(old_val).upper()])
+        is_mission_method = (str(r.get("kind") or "") == "method"
+                             and str(r.get("source") or "") == "mission"
+                             and not r.get("write_auth") and not r.get("exception"))
+        is_gate = (any(v in ("READ_ONLY", "READONLY", "SAFE") for v in vals)
+                   or (vals and all(v in method_values for v in vals)))
+        if is_mission_method and is_gate:
+            # 保留原规则字段，只换 value；why 标注同步来源便于审计。
+            if r.get("value") != target_val:
+                nr = dict(r)
+                nr["value"] = target_val
+                nr["why"] = "mission_update 同步 scope.allowed_methods"
+                new_allow.append(nr)
+                changed = True
+                continue
+        new_allow.append(r)
+    if changed:
+        cons["allow"] = new_allow
+        cons_mod.save(str(target), cons)
+    return changed
+
+
 def update_mission(target, payload, by="dashboard-user"):
     """编辑任务合同：目标/范围 hosts/允许方法/禁止行为/注意事项。
 
@@ -321,9 +367,19 @@ def update_mission(target, payload, by="dashboard-user"):
     scope = _read_json(scope_p, {}) or {}
     if not isinstance(scope, dict):
         scope = {}
+    contract = mission.get("contract") if isinstance(mission.get("contract"), dict) else {}
     goals_doc = goals_mod._read(str(target)) if hasattr(goals_mod, "_read") else _read_json(goals_p, {})
     if not isinstance(goals_doc, dict):
         goals_doc = {"schema": getattr(goals_mod, "SCHEMA", "goals/v1"), "goals": []}
+
+    scope_payload = payload.get("scope") if isinstance(payload.get("scope"), dict) else {}
+    recognized = any(k in payload for k in ("goals", "forbidden", "notes", "hosts",
+                                            "allow_methods", "allowed_methods"))
+    recognized = recognized or any(k in scope_payload for k in (
+        "hosts", "allow_methods", "allowed_methods", "methods"))
+    if not recognized:
+        raise ValueError("没有可更新的字段：支持 goals/hosts/allow_methods/forbidden/notes，"
+                         "或 scope={hosts, allow_methods}")
 
     # ---- goals ----
     goals_in = payload.get("goals")
@@ -332,6 +388,8 @@ def update_mission(target, payload, by="dashboard-user"):
     if isinstance(goals_in, list):
         new_goals = []
         for idx, g in enumerate(goals_in):
+            if isinstance(g, str):
+                g = {"text": g}
             if not isinstance(g, dict):
                 continue
             text = str(g.get("text") or "").strip()
@@ -352,8 +410,17 @@ def update_mission(target, payload, by="dashboard-user"):
         goals_doc["goals"] = new_goals
 
     # ---- scope ----
-    hosts_in = payload.get("hosts")
-    methods_in = payload.get("allow_methods")
+    hosts_in = payload.get("hosts") if "hosts" in payload else scope_payload.get("hosts")
+    if "allow_methods" in payload:
+        methods_in = payload.get("allow_methods")
+    elif "allowed_methods" in payload:
+        methods_in = payload.get("allowed_methods")
+    elif "allow_methods" in scope_payload:
+        methods_in = scope_payload.get("allow_methods")
+    elif "allowed_methods" in scope_payload:
+        methods_in = scope_payload.get("allowed_methods")
+    else:
+        methods_in = scope_payload.get("methods")
     if isinstance(hosts_in, list):
         hosts = []
         old_scheme_map = scope.get("scheme_by_host") if isinstance(scope.get("scheme_by_host"), dict) else {}
@@ -391,11 +458,17 @@ def update_mission(target, payload, by="dashboard-user"):
         if not methods:
             raise ValueError("允许方法至少保留 1 个")
         scope["allowed_methods"] = methods
+        _sync_constraints_methods(target, methods)
 
     # ---- forbidden → constraints(dashboard-mission keyword deny) ----
     forbidden_in = payload.get("forbidden")
+    forbidden_provided = "forbidden" in payload and forbidden_in is not None
+    if isinstance(forbidden_in, str):
+        forbidden_in = [x.strip() for x in forbidden_in.splitlines() if x.strip()]
+    if forbidden_provided and not isinstance(forbidden_in, list):
+        raise ValueError("forbidden 必须是字符串数组或换行字符串")
     forbidden = []
-    if isinstance(forbidden_in, list):
+    if forbidden_provided:
         for x in forbidden_in:
             v = str(x or "").strip()
             if v and v not in forbidden:
@@ -417,10 +490,14 @@ def update_mission(target, payload, by="dashboard-user"):
                              source="dashboard-mission")
         except Exception as exc:
             raise ValueError("同步禁止行为约束失败：%s" % exc)
+    else:
+        for src in (contract.get("forbidden"), mission.get("forbidden")):
+            for x in (src or []):
+                if isinstance(x, str) and x.strip() and x not in forbidden:
+                    forbidden.append(x.strip()[:120])
 
     # ---- notes / version ----
     notes = str(payload.get("notes") or "").strip() if "notes" in payload else ""
-    contract = mission.get("contract") if isinstance(mission.get("contract"), dict) else {}
     if "notes" in payload:
         contract["notes"] = notes
     contract["goals"] = [{"id": g.get("id"), "text": g.get("text"), "metric": g.get("metric") or ""}
@@ -452,6 +529,8 @@ def update_mission(target, payload, by="dashboard-user"):
                                       "methods": scope.get("allowed_methods") or []})
     return {"schema": "dashboard-action/v1", "ok": True, "action": "update_mission",
             "version": mission["version"],
+            "hosts": list(scope.get("hosts") or []),
+            "allow_methods": list(scope.get("allowed_methods") or []),
             "message": "任务合同已保存为版本 %d" % mission["version"]}
 
 

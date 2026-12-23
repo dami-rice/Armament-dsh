@@ -4,7 +4,7 @@
 
 参考模板：先复制到 OUTDIR，按目标改 endpoint 正则/publicPath/exclude，再运行。
 用法: python3 harvest_static.py <URL> <OUTDIR> --target <TARGET_DIR>
-         （--target 或 APF_TARGET 绑定框架 target；出网走 probe.py batch）
+         （--target 或 APF_TARGET 绑定框架 target；出网走项目 mproxy 旁路）
 产出: api_static.txt / routes.txt / js/*.js / harvest_summary.json
 
 铁律：>100KB 的 bundle 不进 agent 上下文，只落盘 + 正则批处理。
@@ -12,7 +12,7 @@
 import sys, re, os, json, hashlib, urllib.request, ssl, time
 from urllib.parse import urljoin
 sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[2] / '_shared'))
-import probe_gate  # noqa: E402  唯一出网通道（probe.py batch）
+import probe_gate  # noqa: E402  唯一出网通道（项目 mproxy 旁路）
 
 HEAD = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
 

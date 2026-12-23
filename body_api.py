@@ -284,7 +284,7 @@ def record_dsh_usage(target, intent_id, agent, count=1, method="GET", url="",
                      status=None, via="dsh", note="", attempt_id=""):
     """记录 DSH Worker 原生工具（pwsh/web_fetch/浏览器等）的请求估算。
 
-    2026-12-21 起记账口径拆分：DSH 工具调用不经过 probe.py，插件通过
+    2026-12-21 起记账口径拆分：DSH 工具调用不经本地直连脚本，插件通过
     tools/result 事件估算出的请求数只写入 probe-ledger.jsonl 并标记
     usage_kind=reported（仅对照/异常提示，**不扣意图配额**）；mproxy 旁路
     写入的 usage_kind=actual 才是唯一扣配额来源。这里只要求 intent 当前
@@ -1305,7 +1305,7 @@ def _can_close_impl(target, goal_text="", goal_id="", include_candidates=True):
                 "kind": "coverage", "id": "endpoints-reached-0",
                 "reason": "侦察图有 %d 个端点，但账本里一个都没到达；"
                           "不能把“计划/发现”当覆盖" % _cov.get("endpoints_total"),
-                "next_command": "recon.py crawl 或 probe.py send 后重跑 recon.py ingest",
+                "next_command": "recon.py crawl 或经 mproxy 发包后重跑 recon.py ingest",
             })
         elif _cov.get("params_total", 0) > 0 and _cov.get("params_tested", 0) == 0:
             if "params-tested-0" in _waived_map:

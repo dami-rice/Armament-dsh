@@ -2,7 +2,7 @@
 """mutate.py —— P1-14：Verifier 变异复核。
 
 同一结论换编码/位置/顺序/账号再打；任何变体成立才 confirm。
-每次变体都走 probe.do_request，限速、预算、约束、账本不绕过。
+每次变体都走 runtime_http（经项目 mproxy），限速、预算、约束、账本不绕过。
 """
 import sys
 from pathlib import Path
@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-import probe  # noqa: E402
+import runtime_http  # noqa: E402
 
 
 def _replace_query(url, pairs):
@@ -78,7 +78,7 @@ def verify(target, url, param="", payload="", marker="", expect_status=200,
     control = None
     for v in variants(url, param=param, payload=payload,
                       account_headers=account_headers):
-        rec = probe.do_request(
+        rec = runtime_http.do_request(
             target, v["url"], method=v.get("method") or "GET",
             headers=v.get("headers") or {}, body=v.get("body"),
             note="mutate:%s" % v["kind"], role=agent, agent=agent,

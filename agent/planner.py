@@ -3,7 +3,7 @@
 """agent.planner —— 候选选择与 Action proposal 的通用接口。
 
 两种实现：
-- RulePlanner：确定性选择第一个可执行 probe-verify；source-review 由 strategist 转 local，gate 留给宿主。
+- RulePlanner：确定性选择第一个可执行 http/http_session/local 动作；source-review 由 strategist 转 local，gate 留给宿主。
 - LLMPlanner：注入一个 call(prompt)->JSON 的模型函数，模型只负责“选哪个候选/
   为什么”，输出必须经过结构校验；不把模型文本直接当 shell 命令。
 
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 
-ALLOWED_KINDS = {"http", "http_session", "probe", "local", "gate"}
+ALLOWED_KINDS = {"http", "http_session", "local", "gate"}
 FORBIDDEN_KEYS = {"cmd", "shell", "exec", "command", "bash", "session_class"}
 PAYLOAD_TEMPLATES = {"jjs_cc4", "ysoserial_cc4"}
 
@@ -75,12 +75,12 @@ class Planner:
 class RulePlanner(Planner):
     """无模型 fallback：只选队首"带 action 的可执行候选"，不猜。
 
-    v4.1：除 probe-verify 外，profile 展开的通用 http/http_session/local 动作
-    也属于可执行候选；source-review/gate/stop/blocked 仍然只交宿主复核。
+    v4.1：候选只允许 profile 展开的通用 http/http_session/local 动作；
+    source-review/gate/stop/blocked 仍然只交宿主复核。
     """
 
     name = "rule"
-    EXECUTABLE_TYPES = ("probe-verify", "http", "http_session", "local")
+    EXECUTABLE_TYPES = ("http", "http_session", "local")
 
     def propose(self, context):
         # 只处理队首：不能越过 source-review/gate 去挑后面的 probe。
@@ -129,10 +129,6 @@ def validate_action(action):
                     and _payload_command_allowed(kind, params)):
                 continue
             raise ValueError("action.params 不允许命令字段: %s" % key)
-    if kind == "probe":
-        argv = params.get("argv")
-        if not isinstance(argv, list) or not argv:
-            raise ValueError("probe action 必须提供 argv 数组")
     if kind in ("http", "http_session") and not params.get("url"):
         raise ValueError("%s action 必须提供 url" % kind)
     return {

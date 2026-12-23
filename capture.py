@@ -117,7 +117,7 @@ def main():
     elif args.cmd == "bind":
         out = store.append_binding(args.target, args.flows, ref=args.ref, note=args.note, actor=args.actor)
     elif args.cmd == "env":
-        active = proxy_hooks.active_state()
+        active = proxy_hooks.active_state_for(args.target) or {}
         out = {"proxy": active.get("proxy_url"), "env": proxy_hooks.proxy_env_map(active),
                "files": {"env": str(Path(args.target).resolve() / "inventory/proxy-logs/proxy.env"),
                          "ps1": str(Path(args.target).resolve() / "inventory/proxy-logs/proxy-env.ps1"),

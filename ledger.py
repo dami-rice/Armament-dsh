@@ -3,7 +3,7 @@
 """ledger.py —— probe-ledger.jsonl 是请求记录与意图预算的唯一来源。
 
 规则（2026-12-16 预算模型）：
-- 只有 probe.py、mproxy 旁路与通用 HTTP adapter 记账；不要用 ``>>`` 手工追加；
+- 只有 mproxy 旁路、runtime_http 与通用 HTTP adapter 记账；不要用 ``>>`` 手工追加；
 - **预算只扣 actual 行（mproxy 实际流量）**；DSH 工具估算写
   ``usage_kind=reported``，只作对照和异常提示，不扣配额；
 - 追加用 ``flock + 单次 write``，避免两个进程并发粘出 ``}{"method"...``；
@@ -132,7 +132,7 @@ def append(target, rec):
         "url": rec.get("url") or "",
         "status": rec.get("status"),
         "bytes": int(rec.get("bytes") or 0),
-        "via": rec.get("via") or "probe.py",
+        "via": rec.get("via") or "runtime",
         "source": rec.get("source") or "framework",
         "evidence": rec.get("evidence") or "",
         "note": rec.get("note") or "",
@@ -498,7 +498,14 @@ def _channel_row_bad(r):
         return True
 
 
+def _actual_channel_rows(rows):
+    """通道健康只看实际可观测流量；DSH 估算/人工补记（reported）没有真实
+    HTTP 状态，不能把 status=0 伪造成不可达，否则会误触发 PAUSED_CHANNEL。"""
+    return [r for r in (rows or []) if not is_reported_usage(r)]
+
+
 def _channel_stats(rows, window=CHANNEL_WINDOW):
+    rows = _actual_channel_rows(rows)
     tail = list(rows)[-max(1, int(window or CHANNEL_WINDOW)):]
     n = len(tail)
     bad = sum(1 for r in tail if _channel_row_bad(r))
@@ -526,7 +533,7 @@ def channel_health(target, window=CHANNEL_WINDOW, host=""):
     返回 n / unreachable / ratio / ok_streak（末尾连续可达响应条数：
     2xx/3xx/4xx/应用 5xx 均算可达；连接失败与网关 5xx 截断）/ paused。
     """
-    rows = read(target)
+    rows = _actual_channel_rows(read(target))
     host_q = str(host or "").strip().lower().strip(".")
     if host_q:
         rows = [r for r in rows if _row_host(r) == host_q]
@@ -540,7 +547,7 @@ def channel_health(target, window=CHANNEL_WINDOW, host=""):
 
 def channel_health_by_host(target, window=CHANNEL_WINDOW):
     """按 host 分桶的通道健康统计；避免单个坏 host 拖垮全部目标。"""
-    rows = read(target)
+    rows = _actual_channel_rows(read(target))
     buckets = {}
     for r in rows:
         h = _row_host(r) or "_unknown"
@@ -555,8 +562,11 @@ def channel_health_by_host(target, window=CHANNEL_WINDOW):
 
 
 def yield_stats(target, threshold=40):
-    """边际收益：最近多少条探针没有新增 confirmed（finding 数不变）。"""
-    rows = read(target)
+    """边际收益：最近多少条实际探针没有新增 confirmed（finding 数不变）。
+
+    reported 估算行同理不算真实探针，否则 DSH 工具调用会虚增无进展计数。
+    """
+    rows = _actual_channel_rows(read(target))
     try:
         import state
         conn = state.connect_readonly(target)

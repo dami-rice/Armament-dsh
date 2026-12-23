@@ -697,8 +697,10 @@ def close_assignment(target, node_id, mode="quarantined", assignment_id="", reas
             if (aid and laid == aid) or (not aid and payload.get("requeued_at")):
                 return node
         if mode == "requeue":
-            if st != "quarantined":
-                raise ValueError("requeue 失败：intent 状态不是 quarantined（当前 %s）" % st)
+            # quarantined（派单失败/失联隔离）与 blocked（Worker 执行受阻收口，如
+            # PAUSED_CHANNEL 恢复后重跑）都允许经显式确认后重新回到待领取池。
+            if st not in ("quarantined", "blocked"):
+                raise ValueError("requeue 失败：intent 状态不是 quarantined/blocked（当前 %s）" % st)
             old_aid = str(payload.get("last_assignment_id") or payload.get("quarantined_assignment_id") or "")
             if aid and old_aid and aid != old_aid:
                 raise ValueError("requeue 失败：assignment_id 不匹配（当前 %s，请求 %s）"
@@ -709,6 +711,10 @@ def close_assignment(target, node_id, mode="quarantined", assignment_id="", reas
                 "requeued_by": by,
                 "requeue_reason": why,
                 "last_assignment_id": old_aid,
+                "blocked_by": "",
+                "finish_reason": "",
+                "verdict": "",
+                "remaining": "",
                 # P1-3：清掉上一次隔离的投影字段，避免仪表盘在 open 状态仍显示旧隔离信息。
                 "quarantined_assignment_id": "",
                 "quarantine_reason": "",

@@ -1334,7 +1334,7 @@ def bootstrap(target, file_path, workers=2, ttl=None,
             "CREATE_VERIFIER 时才拉起。\n"
             "5) 每轮只做 host next 指定的一件事；子代理完成/回报后再跑 host next；"
             "直到 DONE、STOPPED 或 REPORT_TO_USER。\n"
-            "禁止：没有 role token 就发包、绕过 body.py/probe.py 直接 curl、把 Planner 和 Worker "
+            "禁止：没有 role token 就发包、绕过 mproxy 直接 curl、把 Planner 和 Worker "
             "塞进同一个上下文、用“没有 sidecar”当借口不创建子代理。"
         )
     result = {

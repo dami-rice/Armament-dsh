@@ -42,7 +42,7 @@
 用户原话与草案冲突时停下来问，不要静默改小范围或改目标。
 
 **没有独立子代理时**：如果平台不能创建 OrganizerAgent / 子代理，不要自己扮
-Worker 跑 `probe.py`，也不要声称“多 agent 已运行”。立即向用户返回
+Worker 直接发包（所有请求统一经 mproxy 旁路），也不要声称“多 agent 已运行”。立即向用户返回
 `DEGRADED_NO_SUBAGENT`，让用户显式选择 solo；solo 必须写进 MISSION，报告里
 必须写明“单进程角色模拟，无独立 Verifier”。
 

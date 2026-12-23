@@ -2,7 +2,7 @@
 """P5 本机 Chrome/Edge 走查 runner（playwright channel="chrome"）。
 
 只执行 GET 与页面交互；POST/写请求一律写 `pending-writes.jsonl`，交给
-probe.py，runner 不自己发。页面 HTML 过 redact 后落 `evidence/pages-html/`，
+统一经 mproxy 旁路发送。页面 HTML 过 redact 后落 `evidence/pages-html/`，
 并写 `inventory/browser-access.json` 供 inventory/gates 消费。
 
 依赖缺失时 SKIP，不阻塞主流程。

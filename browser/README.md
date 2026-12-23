@@ -13,7 +13,7 @@ python browser/runner.py --target T --base http://127.0.0.1:8081 `
 ```
 
 - `channel="chrome"` 使用系统 Chrome，不下载 Playwright 浏览器。
-- `GET` 走 runner；`POST` 只写 `inventory/pending-writes.jsonl`，交给 `probe.py`。
+- `GET` 走 runner；`POST` 只写 `inventory/pending-writes.jsonl`，统一经 mproxy 旁路发送。
 - 每页落 `evidence/pages-html/{URLID}.html` 和 `evidence/screenshots/{URLID}.png`，并写
   `inventory/browser-access.json`（`parsed=true` / `browser_via=chrome`）。
 - 缺 Playwright 时返回 `SKIP`，不阻塞主流程。
@@ -34,4 +34,4 @@ bib 流量不进 recorder；门禁接受 `browser_via=bib` + `html_sha` + 截图
 
 - 只记录业务链走通状态 `done|partial|skipped`，不做业务正确性判定。
 - HTML 落盘前统一过 `redact.py`。
-- 写请求必须走 `probe.py`，runner 不自己发。
+- 写请求也必须经 mproxy 旁路，runner 不直连。

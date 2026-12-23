@@ -132,19 +132,19 @@ def _base(target, spec, override=""):
 
 
 def _capture_one(target, base, item):
-    import probe
+    import runtime_http
     name = str(item.get("name") or "").strip()
     if not name:
         raise ValueError("resource 缺 name")
     method = str(item.get("method") or "GET").upper()
     path = str(item.get("path") or "/")
     url = path if path.startswith(("http://", "https://")) else base + path
-    res = probe.do_request(target, url, method=method,
-                           headers=item.get("headers") or None,
-                           body=item.get("body"),
-                           note="baseline:%s" % name,
-                           timeout=float(item.get("timeout") or 15.0),
-                           attribution="manual")
+    res = runtime_http.do_request(target, url, method=method,
+                                  headers=item.get("headers") or None,
+                                  body=item.get("body"),
+                                  note="baseline:%s" % name,
+                                  timeout=float(item.get("timeout") or 15.0),
+                                  attribution="manual")
     status = int(res.get("status") or 0)
     expect = item.get("expect_status")
     expect = [200] if expect is None else ([expect] if isinstance(expect, int) else list(expect))

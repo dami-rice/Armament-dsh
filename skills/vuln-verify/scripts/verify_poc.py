@@ -8,8 +8,8 @@ status / bytes / 特征串，输出三态 verdict 建议。
 
 工作边界（授权内方法不设限）：
   1. 读/写/PoC 方法都可复现（GET/HEAD/OPTIONS/POST/PUT/PATCH/DELETE 等），
-     最终由 probe_gate → probe.py 按 scope/constraints/速率/配额统一放行，越界才拒绝。
-  2. 参数里的凭证字段默认不落盘；需要带身份验证时由 Verifier 通过 probe.py / 浏览器等
+     最终由 probe_gate → 项目 mproxy 按 scope/constraints/速率/配额统一放行，越界才拒绝。
+  2. 参数里的凭证字段默认不落盘；需要带身份验证时由 Verifier 通过 mproxy 代理请求 / 浏览器等
      授权通道直接携带测试凭证（不把敏感值写入报告）。
   3. 变体数量固定有上限，串行发送并遵守 --min-gap；可按授权调整变体/扩展影响链。
   4. 不跟随 3xx 跳转，避免意外越出授权 host；响应只留有限摘要，敏感字段脱敏。
@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / '_shared'))
-import probe_gate  # noqa: E402  唯一出网通道（probe.py batch）
+import probe_gate  # noqa: E402  唯一出网通道（项目 mproxy 旁路）
 
 
 # ---------------------------------------------------------------- 常量配置
@@ -314,7 +314,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _build_opener():
-    """出网一律经 probe_gate（probe.py batch），且不跟随跳转（保留原始 3xx）。"""
+    """出网一律经 probe_gate（项目 mproxy 旁路），且不跟随跳转（保留原始 3xx）。"""
     return probe_gate.build_opener(no_follow=True)
 
 

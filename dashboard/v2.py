@@ -473,7 +473,7 @@ def build_v2(target, snap=None):
     camp = (snap.get("target") or {}).get("campaign") or {}
     manifest = dal._read_json(tpath / "target.json", {}) or {}
 
-    # 最近真实探针活动：events.jsonl 不记录 probe.py 的动作，但 probe-ledger.jsonl 每发一次请求都会追加。
+    # 最近真实探针活动：events.jsonl 不记录代理请求动作，但 probe-ledger.jsonl 每发一次请求都会追加。
     try:
         probe_rows = dal._tail_jsonl(tpath / "probe-ledger.jsonl", 400)
     except Exception:
@@ -918,7 +918,7 @@ def build_v2(target, snap=None):
                 "actor": str(ev.get("actor") or ""),
             })
 
-    # events.jsonl 只有角色生命周期事件；Worker 用 probe.py 发包/取证不会写 events，
+    # events.jsonl 只有角色生命周期事件；Worker 经 mproxy 发包/取证不会写 events，
     # 这里把最近真实探针流水合并进时间线，避免界面停留在旧的 idle/remind 记录。
     if ev_rows:
         probe_events = []
@@ -1215,8 +1215,11 @@ def build_v2(target, snap=None):
     }
 
     project_name = str((snap.get("target") or {}).get("name") or tpath.name)
-    campaign_status = str(camp.get("status") or camp.get("effective_status") or "")
-    if camp.get("stale") and not live_activity:
+    campaign_status = str(camp.get("effective_status") or camp.get("status") or "")
+    status_valid = bool(camp.get("status_valid", True))
+    if campaign_status == "INVALID_STATE" or not status_valid:
+        campaign_status_cn = "非法状态（需 campaign resume --by user 修复）"
+    elif camp.get("stale") and not live_activity:
         campaign_status_cn = "已停滞"
     else:
         campaign_status_cn = CAMPAIGN_CN.get(campaign_status, campaign_status or "未知")
@@ -1237,6 +1240,11 @@ def build_v2(target, snap=None):
             "target": str(tpath),
             "campaign_status": campaign_status,
             "campaign_status_cn": campaign_status_cn,
+            "status_valid": status_valid,
+            "status_error": str(camp.get("status_error") or ""),
+            "guard_ok": bool(camp.get("guard_ok", True)),
+            "guard_code": str(camp.get("guard_code") or ""),
+            "guard_reason": str(camp.get("guard_reason") or ""),
             "updated_at": time.strftime("%H:%M:%S", time.localtime(now)),
             "is_stale": bool(camp.get("stale") and not live_activity),
         },

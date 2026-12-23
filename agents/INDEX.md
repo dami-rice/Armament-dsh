@@ -3,7 +3,7 @@
 > 唯一入口是根目录 `START_HERE.md`。本目录只定义角色边界，不定义第二套启动流程。
 >
 > Leader 是主 agent，唯一直接对用户说话；Planner / Worker / Verifier 是子代理；
-> Body 是 CLI 躯体，不是 agent。角色只能通过 `body.py` / `probe.py` 改状态，
+> Body 是 CLI 躯体，不是 agent。角色只能通过 `body.py` 改状态、经 mproxy 旁路发包，
 > 不许直接改 `state.db` / `graph.jsonl` / `traffic.jsonl`。
 >
 > **组织树见 `ORCHESTRATION.md`**：每个用户请求只允许 1 个 Organizer 根（Leader）；

@@ -17,14 +17,14 @@ sys.path.insert(0, str(ROOT))
 import target_paths  # noqa: E402
 
 DEFAULT_TOOLS = [
-    {"name": "http", "kind": "builtin", "purpose": "scope/constraints 内读/写/上传/删除/PoC/WAF 变体；经 probe.py/body gate 执行，不设只读限制",
+    {"name": "http", "kind": "builtin", "purpose": "scope/constraints 内读/写/上传/删除/PoC/WAF 变体；统一经 mproxy 旁路执行，不设只读限制",
      "boundary": "scope.json 精确 host:port + 速率/预算/配额"},
     {"name": "burp-mcp", "kind": "mcp", "purpose": "人工/大脑控制 Burp 发包与重放（含读写与变体）",
      "boundary": "只对 scope 内 host；速率/配额按 scope/constraints"},
     {"name": "browser", "kind": "desktop", "purpose": "登录态浏览、交互、录制与测试（可用授权测试账号）",
      "boundary": "scope 内；敏感数据脱敏留证"},
     {"name": "python", "kind": "script", "purpose": "本地解析/复算/证据处理，也可构造授权内 PoC/利用代码",
-     "boundary": "scope 内；证据链走 probe.py"},
+     "boundary": "scope 内；证据链经 mproxy + ledger"},
     {"name": "xray", "kind": "scanner", "purpose": "主动/被动漏洞扫描与利用验证",
      "boundary": "scope 内；速率/配额按 scope/constraints"},
     {"name": "nuclei", "kind": "scanner", "purpose": "模板化检测与授权 PoC 验证",

@@ -142,4 +142,4 @@ Phase 6  写回探索图 → 报告 → 全部端点 --kind find --intent N
 
 ## 出网约束（v8.0.2）
 
-本目录脚本不再直接发包：必须带 `--target <target_dir>`（或设置 `APF_TARGET`），请求统一经 `skills/_shared/probe_gate.py` 交给 `probe.py batch`，预算、速率、scope 与证据链照常生效。没有 target 的调用会被拒绝。
+本目录脚本不再直接发包：必须带 `--target <target_dir>`（或设置 `APF_TARGET`），请求统一经 `skills/_shared/probe_gate.py` 交给 `项目 mproxy 旁路`，预算、速率、scope 与证据链照常生效。没有 target 的调用会被拒绝。

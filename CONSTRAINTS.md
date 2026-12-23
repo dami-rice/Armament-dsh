@@ -7,13 +7,13 @@
 
 ## 动作
 4. **方法不设限**：GET / 枚举 / 下载 JS / 指纹 / 假数据差分可直接打；mission/constraints 允许的写方法、状态变更、上传/删除与 PoC 变体同样可测，不要只打读方法，授权内其他方法与变体同样可测。
-5. **动作边界按授权**：任何增/删/改、上传、状态变更、数据读取/PII，只要在 MISSION 允许的方法集合与 constraints 内就直接做；集合外/未授权才拒绝。不要等人工审批，不要因为动作敏感而自我放弃，按探针工具（probe，经 mproxy 旁路硬闸）与证据链执行（历史 probe.py 仅兼容）。
+5. **动作边界按授权**：任何增/删/改、上传、状态变更、数据读取/PII，只要在 MISSION 允许的方法集合与 constraints 内就直接做；集合外/未授权才拒绝。不要等人工审批，不要因为动作敏感而自我放弃，按 mproxy 旁路硬闸与证据链执行（旧 probe.py 已移除）。
 6. **目标导向收口**：按任务目标与验收标准推进，不因第一次命中就自我停止；授权内可扩线验证利用链与影响面（批量枚举、子集采样、多路径/多方法/横向）。只保留证明所需的最小数据并脱敏，不做与目标无关的无边界破坏。
 7. **速率与配额**：速率、并发与配额按 scope/rate_limit/constraints 与框架出口执行（这是硬边界，不在框架外压测或绕框架限速）；在此范围内可并发、批量、连续多方法，不自我限制为单线程。目标侧 WAF/规则拦截可在速率与配额内通过换编码、参数位置、HTTP 方法、路径规范化、请求头与入口绕过测试，不要因一次拦截判死路。
 8. **认证与枚举不预设禁令**：弱口令、口令/验证码/账号枚举、目录与参数字典按 mission/constraints 授权执行；可先做判据，也可在配额内做实际验证，不整类放弃，未授权才停。
 
 ## 证据
-9. 所有 HTTP 请求**必须经 mproxy 旁路硬闸**（curl/Python/浏览器经代理，或运行时 `probe` 工具走 `proxy_http`）；禁止绕过代理直连目标。绕行即视为证据链断裂。`probe.py` 仅作历史兼容出口。
+9. 所有 HTTP 请求**必须经 mproxy 旁路硬闸**（curl/Python/浏览器经代理，或技能脚本经项目 mproxy）；禁止绕过代理直连目标。绕行即视为证据链断裂。旧 `probe.py` 已彻底移除。
 10. 每个 finding 必须有可复现的 req/resp 快照，绑定到 traffic 表。
 11. **三态收口**：confirmed / ruled_out / open_proof_gap。`ruled_out` 必须能说清"控制点在何处、在 sink 之前、每条可达路径都生效"；说不全就是 open_proof_gap，不许写成没洞。
 12. 版本命中、CVE 匹配、参数"看起来可注入"、代码 diff 推断，**都不算 finding**。
@@ -31,7 +31,7 @@
 ## 工具纪律（v0.10）
 
 > v7.5.0：cnebula / EJson 私有协议条目（原 17–20、30）随插件移出主包，已删除；
-> 需要时把插件放回同级目录，并用 `probe.py es`（现在固定返回 PLUGIN_NOT_INSTALLED）。
+> 需要时把插件放回同级目录；旧 `probe.py es` 兼容命令已随 probe.py 一起删除。
 
 21. **每 20 探针写断点**：`checkpoint.py --target <dir> write --note ... --hypothesis ... --next ...`；上下文压缩后先读同目录 `RESUME.md`/`NEXT.md`，禁止重测 `do_not_retry`。
 22. **敏感信息先脱敏**：证据里的 Cookie/Token/Secret 看 `redacted_evidence`；报告只用 `.redacted.txt`，原始 evidence 不分享、不截图、不进对话。
@@ -39,10 +39,10 @@
 
 v0.11 新增（每条对应 2026-11-30 在 target.example 上实测踩到的坑）：
 
-24. **规则层给的动作也要过硬闸**：`hypothesis.py` 产出的 `cmd` 走探针/mproxy 旁路（历史为 `probe.py` 调用）；不得直接给绕过 scope/证据链的 `curl`。
+24. **规则层给的动作也要过硬闸**：`hypothesis.py` 产出的 `cmd` 走探针/mproxy 旁路（统一经 mproxy）；不得直接给绕过 scope/证据链的 `curl`。
 25. **200 ≠ 命中**。任何 200 先看 `fingerprint.wall`（登录页 / 404 模板 / 错误页）。`/probe.jsp`、`/scas/<id>/probe.jsp`、`/.;/probe.jsp`、`/probe.jsp;.css` 在真实目标上全是 200，全是同一张登录页——旧判据把它们当成 12 个落点。`probe verify` / `oracle` 已内置剔墙；肉眼判断前先看 `verdict`，不是 `status`。没登记过的墙用 `probe wall --register` 登记进基线。
-26. **账本是记忆，只能由框架出口写**（mproxy 旁路自动记账或兼容 `probe.py`）。`traffic.jsonl` 的追加已改为 `flock + 单次 write`；不要用 `>>` 或别的脚本手工追加——两个进程并发写会粘出 `}{"method"...` 这样的行（2026-11-30 第 652 行）。发现粘连先 `traffic-repair`，再 `fp-backfill` 补指纹，不要静默丢行。
-27. **预算是按 intent 分配的硬闸，在出口处强制**（2026-12-16 R9 修正；2026-12-21 记账口径修正）。每个 intent 有独立 `quota_probes`（默认 200，**硬下限 100**；常规侦察 100–150，利用/验证 150–300，利用链 300+），旁路流量与兼容 `probe.py` 出口都按该 intent 的已用+预留检查配额；低于 100 报 `INTENT_BUDGET_TOO_SMALL`。2026-12-21 起配额只扣 mproxy/真实发包的 `usage_kind=actual` 行（`used_actual`）；DSH 原生工具估算与人工补记写 `usage_kind=reported`（`used_reported`），仅用于对照和异常提示，不扣配额。整个渗透测试没有总请求数上限，旧 `scope.max_probes` / `total_probe_ceiling` / `evidence_fetch_max` 仅兼容展示，不再作为全局闸门。`intent dispatch` 强制 `details`≥20 字、`directions`≥3 条、`acceptance`≥8 字，缺一报 `INTENT_TASKBOOK_INCOMPLETE`。接近突破用 `body.py intent budget --id <iid> --extend 100 --reason "<原因>"` 追加；低收益用 `intent pause` / `intent resume`。队列水位目标 `running+claimable >= 在线Worker数+2`；宿主只在有空闲 Worker 或队列覆盖不了在线 Worker 数时唤醒 Planner 补单，全部在忙且队列缓冲足够时返回 `WAIT_WORKER`；有 claimable 且有 idle Worker 只优先唤醒空闲 Worker。`--force` 只给靶场。
+26. **账本是记忆，只能由框架出口写**（mproxy 旁路自动记账或经 mproxy 旁路）。`traffic.jsonl` 的追加已改为 `flock + 单次 write`；不要用 `>>` 或别的脚本手工追加——两个进程并发写会粘出 `}{"method"...` 这样的行（2026-11-30 第 652 行）。发现粘连先 `traffic-repair`，再 `fp-backfill` 补指纹，不要静默丢行。
+27. **预算是按 intent 分配的硬闸，在出口处强制**（2026-12-16 R9 修正；2026-12-21 记账口径修正）。每个 intent 有独立 `quota_probes`（默认 200，**硬下限 100**；常规侦察 100–150，利用/验证 150–300，利用链 300+），旁路流量与 mproxy 旁路出口都按该 intent 的已用+预留检查配额；低于 100 报 `INTENT_BUDGET_TOO_SMALL`。2026-12-21 起配额只扣 mproxy/真实发包的 `usage_kind=actual` 行（`used_actual`）；DSH 原生工具估算与人工补记写 `usage_kind=reported`（`used_reported`），仅用于对照和异常提示，不扣配额。整个渗透测试没有总请求数上限，旧 `scope.max_probes` / `total_probe_ceiling` / `evidence_fetch_max` 仅兼容展示，不再作为全局闸门。`intent dispatch` 强制 `details`≥20 字、`directions`≥3 条、`acceptance`≥8 字，缺一报 `INTENT_TASKBOOK_INCOMPLETE`。接近突破用 `body.py intent budget --id <iid> --extend 100 --reason "<原因>"` 追加；低收益用 `intent pause` / `intent resume`。队列水位目标 `running+claimable >= 在线Worker数+2`；宿主只在有空闲 Worker 或队列覆盖不了在线 Worker 数时唤醒 Planner 补单，全部在忙且队列缓冲足够时返回 `WAIT_WORKER`；有 claimable 且有 idle Worker 只优先唤醒空闲 Worker。`--force` 只给靶场。
 28. **不要相信 Bash 回显里的 URL**。工具回显会把 `%XX` 当格式动词打烂（`%3A` → `%!A(MISSING)`），看着像账本坏了，其实文件是好的。判断流量内容一律在 Python 里 `json.loads` 后打印安全字段；文件是否真坏，用 `traffic-repair --dry-run` 的 `unrecoverable` 说话。
 29. **先建方法台账再动手**。`primitives.py --target <dir> methods` 列出每个 `服务.方法` 的匿名调用次数与状态分布；`all_400` 里的方法别再盲试，`reachable_200` 里的才是可达面。旧对话在 `loginByCredential_1` 上打了 31 次全 400，就是因为没有这张表。
 
@@ -74,12 +74,12 @@ v0.16 新增（状态真相源与闸门）：
 47. **frontier 只摆候选，不替人判断**。`frontier.py` 默认只读 `state.db`，候选必须带假设、预期信号、预算、停止条件；probe 候选的 budget 不得超过 scope 剩余，写/PoC/批量候选按 scope/constraints 标记授权（scope 内不默认 blocked），`do_not_retry` 命中即不输出。payload 与关键判断由宿主 agent 自主选择，不把整类方法预设为禁止。
 
 48. **核心没有自动发包；sidecar 是可选运行时**。v7.5.0 移除 `loop.py` / `auto_loop.py`；v7.8.1 的 `campaign.py` 是无 LLM 状态机，只维护 run 状态、判定 `DONE/STOPPED/WAITING_*`、输出 `next_actions`，不得直接发包或创建子代理。
-    v7.9.1 起的 `sidecar/` 是独立可选运行时：它可以拥有 Planner/Worker/Verifier 循环并调用模型，但**不得直接发 HTTP**；所有执行仍必须经 mproxy 旁路硬闸 / 运行时 `probe` 工具（历史 `probe.py` / `agent_exec.py` 兼容），所有状态仍写 graph/ledger/goals。`campaign.py` 本身仍不调模型、不发包。宿主可以不启用 sidecar，继续用外部 agent 驱动。
+    v7.9.1 起的 `sidecar/` 是独立可选运行时：它可以拥有 Planner/Worker/Verifier 循环并调用模型，但**不得直接发 HTTP**；所有执行仍必须经 mproxy 旁路硬闸 / 运行时 `probe` 工具（`agent_exec.py` 经 mproxy），所有状态仍写 graph/ledger/goals。`campaign.py` 本身仍不调模型、不发包。宿主可以不启用 sidecar，继续用外部 agent 驱动。
 
     v7.9.2 起，sidecar 模式下的角色 token 必须绑定真实进程 PID；campaign STOPPED/DONE 后禁止发包与补账；mission 预算是唯一合同；非 lab 扩 scope 只按用户明确给出的新范围记录；Verifier 必须与 finder 不同 PID；报告 audit FAIL 默认拒绝出“已完成”版本。
 
 50. **frontier 引擎不认目标节点名**。节点到下一跳的映射只能写在目标目录的 `frontier-profile.json`；`frontier.py` 只生成通用候选类型。没有 profile 的 open 节点走 `review-open:<node>`，不得猜具体利用。
-51. **profile 不能变成命令执行面**。`probe-verify` 必须有正预算，探针命令必须走 mproxy 旁路 / 兼容 `probe.py`，`frontier_profile.py` 只做 schema 校验和模板渲染；target pack 写错命令时 frontier 应 blocked，而不是执行。
+51. **profile 不能变成命令执行面**。`frontier-profile.json` 只支持 `http` / `http_session` / `source-review` / `gate` / `local`，不再接受 `probe-verify` 命令型动作；`frontier_profile.py` 只做 schema 校验与结构化 action 展开，HTTP 请求统一经 mproxy 旁路。
 
 52. **core 不认目标、不认协议、不认 SRC**。`core/` 只允许 `Target / Action / Observation / PolicyDecision / Executor`；`cnebula`、`easyservice`、`edusrc`、`target.example`、`jsp_exec` 等只能出现在 `adapters/`、`reporting/`、目标数据包或测试夹具里。
 53. **EDUSRC 不是框架默认闸门**。`gate.py` 只是兼容入口，真正的定级逻辑在 `reporting/edusrc.py`；换报告平台时换 `reporting/` 插件，不改 `frontier`/`core`。

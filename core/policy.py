@@ -227,7 +227,7 @@ class Policy:
 
         # v7.4.1：写/敏感动作不再走审批卡片；scope + constraints + 速率
         # 仍是硬边界。这里保留 _is_sensitive 供文档/审计参考，不再据此拒绝。
-        # 2026-12-16：预算改由 intent 配额在 probe._intent_quota_problem /
+        # 2026-12-16：预算改由 intent 配额在 ledger.intent_budget /
         # ledger.reserve(intent_id=...) 硬拦；Policy 不再按全局剩余拒绝。
 
         if action.kind in HTTP_KINDS and not skip_rate:
@@ -236,7 +236,7 @@ class Policy:
             limit = int(rate.get("window_max_requests") or 0)
             gap = self._min_gap()
             # v8.1.1 P1：速率预检读 host 级共享状态（跨 target 同一 host 一致）。
-            # 这仍是只读预检；权威判定与占坑在 probe.do_request → ratelimit.acquire。
+            # 这仍是只读预检；权威判定与占坑在 mproxy guard / runtime_http → ratelimit.acquire。
             snap = None
             try:
                 import ratelimit

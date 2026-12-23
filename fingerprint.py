@@ -18,7 +18,7 @@
       - 登记（register）：人看过一眼确认"这是登录页"，把 sha 写进 baselines.json
       - 判定（classify）：sha 命中基线 → 墙；没命中 → 走保守启发式（password 框 + 登录文案）
 
-证据格式：probe.py 落盘的是 "HTTP <status>\\n<headers>\\n\\n<body>"，
+证据格式：action evidence 落盘的是 "HTTP <status>\\n<headers>\\n\\n<body>"，
 backfill 时按这个格式切，body 与实时 body 的 sha 口径一致（都截 200000 字符）。
 """
 import hashlib
@@ -27,7 +27,7 @@ import re
 import time
 from pathlib import Path
 
-TEXT_CAP = 200000          # 与 probe.EVIDENCE_BODY_LIMIT 对齐，保证 sha 口径一致
+TEXT_CAP = 200000          # 与 action evidence 正文上限对齐，保证 sha 口径一致
 
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
 PASSWORD_INPUT = re.compile(r"<input[^>]+type=[\"']?password", re.I)
@@ -199,7 +199,7 @@ def classify_evidence(resp_text, baselines=None):
 def repair_traffic(target, write=True):
     """把粘连行拆开：一行里出现 }{ 时，用 raw_decode 逐个切出对象，再逐行写回。
 
-    成因是并发 append 的交错写入（已在 probe._append_line_atomic 修掉），
+    成因是并发 append 的交错写入（已在统一原子追加中修掉），
     这里负责修复历史账本。坏到切不出对象的行原样保留并报告，不静默丢弃。
     """
     root = Path(getattr(target, "root", target))

@@ -9,10 +9,10 @@
 
 | 文件 | 记什么 | 谁来写 |
 |---|---|---|
-| `traffic.jsonl` | 旧探针流量：method、url、status、耗时、指纹 | `probe.py`（历史兼容） |
+| `traffic.jsonl` | 旧探针流量：method、url、status、耗时、指纹 | mproxy 旁路 / runtime_http |
 | `inventory/proxy-logs/flows.jsonl` | 旁路流量：每次 HTTP 交换一行（flow_id、脱敏头、正文 sha、参数、状态） | mproxy 自动采集 |
 | `inventory/proxy-logs/blobs/` | 旁路正文（脱敏后按 sha256 去重）、`bindings.jsonl` 发现-流量绑定 | capture.py |
-| `probe-ledger.jsonl` | 预算占坑：每条请求一行；按 `intent_id` 统计该意图配额（非取证探针消耗，静态取证 `evidence_fetch` 不消耗攻击配额）。2026-12-21 起行带 `usage_kind`：只有 `actual`（mproxy/真实发包）扣配额 `used_actual`；DSH 估算 `reported` 只记 `used_reported` 作对照与异常提示 | `probe.py` 的 `ledger.reserve(intent_id=...)` / mproxy 旁路自动记账 |
+| `probe-ledger.jsonl` | 预算占坑：每条请求一行；按 `intent_id` 统计该意图配额（非取证探针消耗，静态取证 `evidence_fetch` 不消耗攻击配额）。2026-12-21 起行带 `usage_kind`：只有 `actual`（mproxy/真实发包）扣配额 `used_actual`；DSH 估算 `reported` 只记 `used_reported` 作对照与异常提示 | mproxy 旁路自动记账 / `runtime_http` 生成 action evidence |
 | `state.db` | 结构化事实：intent、finding、goal、route | `body.py record` 等 |
 
 自己写 HTTP 客户端直接打目标，会让前两者对不上，**审计直接失去意义**。
@@ -40,7 +40,7 @@
 3. **差异对照**：对照组是什么？为什么这个差异说明问题？
 4. **独立复核**：另一个 agent 用自己的请求复现过
 
-`probe.py send` 会自动落盘：
+mproxy 代理请求 会自动落盘：
 
 ```
 evidence/action/<hash>.json    结构化记录（status/bytes/sha/evidence 路径）
@@ -103,8 +103,8 @@ evidence/raw/                  （0600 权限）原始证据
 ```bash
 # 1) 另起独立进程，用 verifier_card 的 must_run 上岗
 # 2) 自己发一次独立请求（不要只看 Worker 的 evidence 文件）
-python probe.py --target <T> --role Verifier --role-token $BODY_ROLE_TOKEN send \
-  --url <同一条 URL> --method <同一个 method>
+curl -q -K "<T>/inventory/proxy-logs/curlrc" "<同一条 URL>" -X <同一个 method> \
+  -H "X-APF-Intent: <iid>" -H "X-APF-Attempt: <aid>" -H "X-APF-Fencing: <token>"
 
 # 3) 对照差异，给判定
 python body.py --target <T> --role Verifier verify \

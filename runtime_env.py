@@ -177,7 +177,7 @@ def app_home():
 
 DRIFT_SCHEMA = "framework-drift/v1"
 DRIFT_KEY_FILES = (
-    "VERSION", "body.py", "body_api.py", "campaign.py", "probe.py",
+    "VERSION", "body.py", "body_api.py", "campaign.py", "runtime_http.py",
     "role_policy.py", "roles_runtime.py", "core/policy.py",
     "capture/guard.py", "capture/mitm_addon.py", "capture/recorder.py",
     "recon/coverage.py", "dashboard/static/app.js", "SKILL.md",
@@ -379,6 +379,39 @@ def maybe_redirect(script=None):
             return False
     except Exception:
         pass
+    # 防降级保护（2026-12-22）：app_home 若还指向旧仓库，透明重定向会让新插件
+    # 静默执行旧代码（例如旧 body.py 不认 BODY_ROLE_PID=self，verify 直接 int 报错）。
+    # 目标脚本或 runtime_env.py 明显旧于当前副本时，拒绝重定向并告警，除非显式
+    # 设置 APF_ALLOW_STALE_REDIRECT=1。仍允许“目标更新”的共享升级场景。
+    allow_stale = str(os.environ.get("APF_ALLOW_STALE_REDIRECT") or "").strip().lower()
+    if allow_stale not in ("1", "true", "yes", "on"):
+        try:
+            src_main = Path(script).resolve() if script else Path(sys.argv[0]).resolve()
+            checks = [(src_main, target)]
+            cur_runtime = Path(__file__).resolve()
+            old_runtime = home / cur_runtime.name
+            if old_runtime.is_file():
+                checks.append((cur_runtime, old_runtime))
+            stale = []
+            for src, dst in checks:
+                try:
+                    sm = float(src.stat().st_mtime)
+                    dm = float(dst.stat().st_mtime)
+                except Exception:
+                    continue
+                if sm - dm > 1.0:
+                    stale.append(str(dst))
+            if stale:
+                sys.stderr.write(
+                    "[apf] 已拒绝透明重定向到较旧的框架副本：%s\n"
+                    "[apf] 当前执行：%s\n"
+                    "[apf] 请更新 ~/.apf/config.json 的 app_home 指向当前框架，"
+                    "或设置 APF_ALLOW_STALE_REDIRECT=1 强制启用。\n"
+                    % (stale[0], src_main))
+                sys.stderr.flush()
+                return False
+        except Exception:
+            pass
     env = os.environ.copy()
     env["APF_HOME"] = str(home)
     env["APF_PYTHON"] = PYTHON

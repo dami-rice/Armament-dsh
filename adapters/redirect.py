@@ -54,10 +54,9 @@ def scoped_opener(hosts, cookiejar=None, no_follow=False):
     build_opener 会自动跳过默认的 HTTPRedirectHandler（因为本 handler 是它的子类）。
     """
     guard = ScopeRedirectHandler(hosts)
-    # probe.py / 旧取证脚本自行记账且自己落流量与账本；显式禁用环境代理，
-    # 避免旁路 mproxy（HTTP_PROXY 由 sitecustomize 注入）二次抓取导致重复记账。
-    handlers = [urllib.request.ProxyHandler({})]
-    handlers += [NoFollowHandler()] if no_follow else [guard]
+    # 所有出站统一走环境代理（mproxy 旁路）；禁止显式清空 ProxyHandler，
+    # 否则会绕过旁路导致流量不入 flows/ledger。
+    handlers = [NoFollowHandler()] if no_follow else [guard]
     if cookiejar is not None:
         handlers.append(urllib.request.HTTPCookieProcessor(cookiejar))
     opener = urllib.request.build_opener(*handlers)

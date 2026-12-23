@@ -18,7 +18,7 @@
     fixture verify --name order.paid   只校验 state 完整性，不重放请求
     fixture rollback --name order.paid 按 cleanup 回滚；失败非零退出
 
-所有请求都走 probe.do_request：scope/constraints/限速/预算/账本一个不少。
+所有请求都走 runtime_http（经项目 mproxy）：scope/constraints/限速/预算/账本一个不少。
 """
 from __future__ import annotations
 
@@ -307,8 +307,8 @@ def _run_steps(target, spec, state, phase, base_url, dry_run=False):
             results.append({"step": name, "method": method, "url": url,
                             "expect_status": expect, "dry_run": True})
             continue
-        import probe
-        res = probe.do_request(target, url, method=method, headers=headers or None,
+        import runtime_http
+        res = runtime_http.do_request(target, url, method=method, headers=headers or None,
                                body=body, note="fixture:%s:%s" % (spec.get("name") or phase, name),
                                timeout=float(step.get("timeout") or 15.0),
                                attribution="manual")

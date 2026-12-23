@@ -42,7 +42,7 @@ POST 一次（session_class=user_creds；Policy 视为取上下文，不是写�
 
 ## 4. 跨 intent 继承
 
-`probe.do_request` 请求前统一调用 `auth_context.apply_headers()`：
+`runtime_http` / 通用 HTTP adapter 请求前统一调用 `auth_context.apply_headers()`：
 同 host 有会话就注入 `Cookie`，已有 `Cookie` 头不覆盖。
 因此登录成功后 crawl/probe/rotation/oracle 都自动带上下文，不需要每个模块自己处理。
 

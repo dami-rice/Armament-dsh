@@ -4,7 +4,7 @@
 
 设计边界：
   1. 默认方法为 GET / HEAD / OPTIONS；可按任务显式传 --methods 扩展 POST/PUT/PATCH/DELETE 等，
-     所有请求仍经 probe_gate → probe.py 按 scope/constraints/速率/配额裁决。
+     所有请求仍经 probe_gate → 项目 mproxy 按 scope/constraints/速率/配额裁决。
   2. 不内置凭证；需要认证差分时由调用方用授权测试账号/Token 经 probe/浏览器携带。
   3. 请求串行发送并遵守 --min-gap，可按配额调整；所有进度与告警写入 stderr，stdout 仅输出 JSON。
 
@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2] / "_shared"))
-import probe_gate  # noqa: E402  唯一出网通道（probe.py batch）
+import probe_gate  # noqa: E402  唯一出网通道（项目 mproxy 旁路）
 
 
 # 默认探测方法；写方法可显式传入，由 probe_gate/constraints 裁决
@@ -43,7 +43,7 @@ TIMEOUT_SECONDS = 10.0         # 单次请求超时
 
 
 def build_opener():
-    """出网一律经 probe_gate（probe.py batch），脚本不再自己发包。"""
+    """出网一律经 probe_gate（项目 mproxy 旁路），脚本不再自己发包。"""
     return probe_gate.build_opener()
 
 

@@ -1,8 +1,8 @@
 # M1 + M7–M13 能力说明（已并入 skill 8.1.0 本体）
 
-本 skill 框架在 `proto/` 下实现 M1 recorder 与 M7–M13 及其补充约束 6–8；默认发包/记账路径为 mproxy 旁路（`capture/guard.py` 硬闸），`probe.py` 仅历史兼容，不改 8.0.7 主路径语义。v8.1.0 已补 M3 浏览器走查（`browser/runner.py` + `browser/bib_bridge.py`）、M4 权限矩阵（`permission.py` / `proto/permission.py`）、M5 三闸新增检查项、M6 can-close 合并三闸；授权引用/七问核查、业务链正确性判定、长时自主运行仍不做。
+本 skill 框架在 `proto/` 下实现 M1 recorder 与 M7–M13 及其补充约束 6–8；默认发包/记账路径为 mproxy 旁路（`capture/guard.py` 硬闸），旧 `probe.py` 已彻底移除，不改 8.0.7 主路径语义。v8.1.0 已补 M3 浏览器走查（`browser/runner.py` + `browser/bib_bridge.py`）、M4 权限矩阵（`permission.py` / `proto/permission.py`）、M5 三闸新增检查项、M6 can-close 合并三闸；授权引用/七问核查、业务链正确性判定、长时自主运行仍不做。
 
-M1 recorder 是 inventory/旁路账本的输入：运行时 `probe` 工具经 mproxy 旁路生成正式证据；历史 `probe.py` 路径仍走 ledger + verify。
+M1 recorder 是 inventory/旁路账本的输入：所有发包统一经 mproxy 旁路生成正式流量并写入 ledger；正式证据由 evidence/verify 封签。
 
 ## 启动
 
@@ -96,7 +96,7 @@ python -m proto.test_recorder
 ## 已知边界
 
 - M1 recorder 已实现（mitmproxy + HAR 回退），但 M3 浏览器走查、M4 完整权限探测、M5 原始三闸采集未实现；本 skill 用文件输入契约代替，不冒充已实现。
-- M1 只记录 URL/method/status/参数/大小，不落 cookie/header/body；录制流量不是正式证据，正式 finding 仍要走 `probe.py` + ledger + verify。
+- M1 只记录 URL/method/status/参数/大小，不落 cookie/header/body；录制流量不是正式证据，正式 finding 仍要走 mproxy + ledger + verify。
 - `proto` 是旁路 CLI，不经过 `body.py` 的 role token/角色白名单；接入主路径前不要把它当生产入口。
 - 报告 HTML 是纯标准库字符串渲染，不依赖前端模板。
 - `proto` 是旁路，不会因测试通过自动进入主路径；是否提交/替换由用户决定。

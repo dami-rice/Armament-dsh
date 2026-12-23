@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """adapters.traffic —— 通用 Action 的旁路流量账。
 
-probe.py 自己会写 traffic；通用 http/http_session adapter 也必须写，
-否则 Policy 的 max_probes 只看 probe 账，会被通用 Action 绕过。
+mproxy 旁路会记录 flows/ledger；通用 http/http_session adapter 也必须写，
+否则审计只看旁路账，会被通用 Action 绕过。
 
 同一份记录也写进 probe-ledger：预算只认账本，不认 traffic 行数，
 这样"重启进程"或"换 adapter"都不能把预算清零。

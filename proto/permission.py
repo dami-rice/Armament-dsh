@@ -4,7 +4,7 @@
 边界：
   - 只发 GET，不写、不登录、不碰写授权；
   - 每个 (role,url) 最多一次，失败也落 gap，不重试；
-  - 请求必须走 probe.do_request，才能进 ledger/evidence，不能用直连 HTTP。
+  - 请求必须走 runtime_http（经项目 mproxy），才能进 ledger/evidence，不能用直连 HTTP。
 """
 import json
 import time
@@ -148,9 +148,9 @@ def build(target, urls=None, roles=None, marker="", max_probes=40, timeout=10.0)
                                  "reason": "session_read: %s" % exc})
                     continue
             fed += 1
-            import probe
+            import runtime_http
             try:
-                res = probe.do_request(
+                res = runtime_http.do_request(
                     tf, url, "GET", timeout=timeout,
                     via="proto.permission build", role="Worker",
                     session_slot=("" if slot is None else str(slot)),

@@ -34,7 +34,7 @@ import time
 from urllib import error, parse, request
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2] / "_shared"))
-import probe_gate  # noqa: E402  唯一出网通道（probe.py batch）
+import probe_gate  # noqa: E402  唯一出网通道（项目 mproxy 旁路）
 
 # 白名单：绝不在代码里加入 POST / PUT / DELETE 等写方法
 ALLOWED_METHODS = ("GET", "HEAD", "OPTIONS")
@@ -130,7 +130,7 @@ def build_headers():
 
 
 def make_opener():
-    """出网一律经 probe_gate（probe.py batch），脚本不再自己发包。"""
+    """出网一律经 probe_gate（项目 mproxy 旁路），脚本不再自己发包。"""
     return probe_gate.build_opener()
 
 

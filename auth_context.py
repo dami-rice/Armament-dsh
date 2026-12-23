@@ -280,11 +280,11 @@ def attempt_login(target, form=None, credential=None, timeout=15.0):
     pass_field = _pick([f for f in fields if f != user_field], PASS_FIELD_HINTS) or (
         [f for f in fields if f != user_field] or ["password"])[0]
 
-    # 先 GET 一次刷新 hidden token（只读）
-    import probe
+    # 先 GET 一次刷新 hidden token（只读）；统一经项目 mproxy 出站
+    import runtime_http
     tf = Target.from_path(target)
-    get_res = probe.do_request(tf, url, "GET",
-                               note="auth: fetch login form", via="auth_context")
+    get_res = runtime_http.do_request(tf, url, "GET",
+                                      note="auth: fetch login form", via="auth_context")
     body = ""
     if get_res.get("ok"):
         ev = get_res.get("evidence") or ""
@@ -312,10 +312,10 @@ def attempt_login(target, form=None, credential=None, timeout=15.0):
     body_str = "&".join("%s=%s" % (k, v) for k, v in payload.items())
 
     before = len(ledger.read(target))
-    res = probe.do_request(tf, url, "POST", body=body_str,
-                           headers={"Content-Type": "application/x-www-form-urlencoded"},
-                           allow_write=True, note="auth: single login attempt (user creds)",
-                           via="auth_context", session_class="user_creds")
+    res = runtime_http.do_request(tf, url, "POST", body=body_str,
+                                  headers={"Content-Type": "application/x-www-form-urlencoded"},
+                                  allow_write=True, note="auth: single login attempt (user creds)",
+                                  via="auth_context", session_class="user_creds")
     attempts = _dir(target) / "attempts.jsonl"
     attempts.parent.mkdir(parents=True, exist_ok=True)
     with attempts.open("a", encoding="utf-8") as f:

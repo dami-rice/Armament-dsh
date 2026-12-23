@@ -1,20 +1,19 @@
 # -*- coding: utf-8 -*-
-"""skills 脚本的唯一出网通道（v8.0.2）。
+"""skills 脚本的唯一出网通道（强制经项目 mproxy）。
 
-技能脚本过去用 urllib 自己发包，绕过了 probe.py：预算不扣、min_gap 不限、
-跨域 302 不拦、证据链断在脚本手里。本模块把"发包"收敛成 probe.py batch：
+旧版直连探针已删除；所有请求强制经项目 mproxy 发送。
+现在 fetch()/build_opener() 直接使用项目 recorder.json 记录的本机代理端口
+和 mitm CA，经 mproxy 发送请求，由 mproxy 的统一硬闸完成 scope/配额/
+campaign/fencing 校验与流量记账。没有任何直连兜底路径。
 
-    脚本逻辑（生成请求 / 解析响应）不变 → fetch() 写 req.jsonl → probe batch
-    → 读 target/evidence/action/<h>.json → 返回 Response(status/headers/body)
-
-脚本只依赖本模块，不再直接 import urllib 发包。target 由 --target 或
-APF_TARGET 提供；没有 target 就拒绝出网（没有 scope 的请求不属于框架）。
+target 由 --target 或 APF_TARGET 提供；没有 target 或没有项目代理配置就拒绝出网。
 """
 import json
 import os
-import subprocess
+import ssl
 import sys
-import uuid
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -27,7 +26,7 @@ _TARGET = ""
 
 
 class ProbeGateError(RuntimeError):
-    """probe.py 拒绝或失败：脚本应把它当成"没有观测"，不是"目标无漏洞"。"""
+    """代理通道拒绝或失败：脚本应把它当成"没有观测"，不是"目标无漏洞"。"""
 
 
 def configure(target=""):
@@ -86,14 +85,14 @@ class Response(object):
 
 
 class Opener(object):
-    """urllib opener 替身：open(Request) 走 probe batch。"""
+    """urllib opener 替身：open(Request) 经项目 mproxy 发送。"""
 
     def __init__(self, no_follow=False):
         self.no_follow = no_follow
 
     def open(self, req, timeout=None, data=None):
         headers = dict(getattr(req, "header_items", lambda: [])())
-        body = getattr(req, "data", None)
+        body = data if data is not None else getattr(req, "data", None)
         method = getattr(req, "get_method", lambda: "GET")()
         return fetch(getattr(req, "full_url", ""), method=method,
                      headers=headers, body=body, timeout=timeout,
@@ -105,75 +104,86 @@ def build_opener(no_follow=False):
     return Opener(no_follow=no_follow)
 
 
-def _decode_stdout(stdout):
-    text = (stdout or "").strip()
-    if not text:
-        raise ProbeGateError("probe.py 没有输出")
+class _NoFollow(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _proxy_config(target):
+    p = Path(target) / "inventory" / "proxy-logs" / "recorder.json"
     try:
-        return json.loads(text)
+        rec = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
-        start = text.find("{")
-        if start >= 0:
-            try:
-                return json.loads(text[start:])
-            except Exception:
-                pass
-    raise ProbeGateError("probe.py 输出无法解析: %s" % text[:180])
+        raise ProbeGateError(
+            "未找到本项目 mproxy recorder.json；先执行 capture.py --target <T> ensure")
+    port = int((rec or {}).get("port") or 0)
+    if port <= 0:
+        raise ProbeGateError("本项目 mproxy 未监听（recorder.json 无 port）；先检查 capture.py")
+    return "http://127.0.0.1:%d" % port, str((rec or {}).get("ca_cert") or "")
+
+
+def _lease_headers(headers):
+    out = {}
+    for k, v in (headers or {}).items():
+        if v is not None:
+            out[str(k)] = str(v)
+    lower = {k.lower() for k in out}
+    for env_name, hdr in (
+        ("APF_INTENT", "X-APF-Intent"),
+        ("APF_INTENT_ID", "X-APF-Intent"),
+        ("APF_ATTEMPT", "X-APF-Attempt"),
+        ("APF_ATTEMPT_ID", "X-APF-Attempt"),
+        ("APF_FENCING", "X-APF-Fencing"),
+        ("APF_FENCING_TOKEN", "X-APF-Fencing"),
+    ):
+        val = str(os.environ.get(env_name) or "").strip()
+        if val and hdr.lower() not in lower:
+            out[hdr] = val
+            lower.add(hdr.lower())
+    return out
 
 
 def fetch(url, method="GET", headers=None, body=None, timeout=None, no_follow=False):
-    """发一条请求：req.jsonl → probe batch → 读证据。"""
+    """经项目 mproxy 发一条请求并返回最小响应对象。"""
     target = current_target()
     if not url:
         raise ProbeGateError("fetch 缺少 url")
-    if isinstance(body, bytes):
-        body_text = body.decode("utf-8", errors="replace")
+    proxy, ca_cert = _proxy_config(target)
+    if isinstance(body, str):
+        data = body.encode("utf-8")
+    elif isinstance(body, bytearray):
+        data = bytes(body)
     else:
-        body_text = body
-    item = {"url": url, "method": str(method or "GET").upper(),
-            "headers": headers or {}, "body": body_text,
-            "note": "skill-probe-gate", "no_follow": bool(no_follow)}
-    plan_dir = Path(target) / "ops" / "skill-http"
-    plan_dir.mkdir(parents=True, exist_ok=True)
-    plan = plan_dir / ("%s.jsonl" % uuid.uuid4().hex[:12])
-    plan.write_text(json.dumps(item, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    cmd = [runtime_env.PYTHON, str(runtime_env.ROOT / "probe.py"),
-           "--target", target, "batch", "--file", str(plan)]
-    if timeout:
-        cmd.extend(["--timeout", str(float(timeout))])
+        data = body
+    req = urllib.request.Request(
+        str(url), data=data, headers=_lease_headers(headers),
+        method=str(method or "GET").upper())
     try:
-        proc = subprocess.run(cmd, cwd=str(runtime_env.ROOT), capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", timeout=max(30.0, float(timeout or 15.0) * 4))
-    except subprocess.TimeoutExpired:
-        raise ProbeGateError("probe batch 超时（%s）" % url)
-    out = _decode_stdout(proc.stdout)
-    results = out.get("results") or []
-    if not results:
-        raise ProbeGateError("probe batch 无结果: %s" % (out.get("code") or proc.stderr[-180:]))
-    r = results[0]
-    if not r.get("ok"):
-        raise ProbeGateError("probe 拒绝/失败 %s: %s %s" % (
-            r.get("code") or "GATE", r.get("status"), url))
-
-    evidence = r.get("evidence") or ""
-    rec = {}
-    if evidence:
-        ep = Path(target) / evidence
+        ctx = ssl.create_default_context(cafile=ca_cert) if ca_cert and Path(ca_cert).exists() \
+            else ssl.create_default_context()
+    except Exception as exc:
+        raise ProbeGateError("加载项目 mproxy CA 失败: %s" % exc)
+    handlers = [
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+        urllib.request.HTTPSHandler(context=ctx),
+    ]
+    if no_follow:
+        handlers.append(_NoFollow())
+    opener = urllib.request.build_opener(*handlers)
+    try:
         try:
-            rec = json.loads(ep.read_text(encoding="utf-8"))
-        except Exception:
-            rec = {}
-    resp = rec.get("response") or {}
-    status = resp.get("status", r.get("status"))
-    rheaders = resp.get("headers") or {}
-    if resp.get("encoding") == "binary" and resp.get("raw_ref"):
-        try:
-            raw = (Path(target) / resp["raw_ref"]).read_bytes()
-        except Exception:
-            raw = b""
-    else:
-        raw = str(resp.get("body") or "").encode("utf-8")
-    if not rec and r.get("status") is not None:
-        raw = b""
-    return Response(status, rheaders, raw, evidence, url)
+            with opener.open(req, timeout=float(timeout or 15.0)) as r:
+                status = int(getattr(r, "status", 0) or r.getcode() or 0)
+                rh = dict(r.headers.items()) if r.headers else {}
+                raw = r.read(2_000_000)
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code or 0)
+            rh = dict(exc.headers.items()) if exc.headers else {}
+            raw = exc.read(2_000_000)
+    except Exception as exc:
+        raise ProbeGateError("mproxy 转发失败（%s）: %s" % (url, exc))
+    if str(rh.get("X-APF-Guard") or rh.get("x-apf-guard") or ""):
+        code = str(rh.get("X-APF-Guard") or rh.get("x-apf-guard"))
+        detail = (raw or b"").decode("utf-8", "replace")[:300]
+        raise ProbeGateError("mproxy 拒绝请求（%s）: %s" % (code, detail))
+    return Response(status, rh, raw, "", url)

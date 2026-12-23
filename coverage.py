@@ -11,7 +11,7 @@ confirmed / ruled_out / open_proof_gap，不许留空。
 账本存在的意义就是把"没测"变成一条待办，而不是一片沉默。
 
 数据源优先级：
-  1. traffic.jsonl（probe.py 自动写的旁路日志，记全量，含登录每一步）
+  1. traffic.jsonl（各出口写入的统一流量日志，含登录每一步）
   2. .artex.db 的 traffic 表（只记被挑出来绑证据的那几条）
 
 用法：

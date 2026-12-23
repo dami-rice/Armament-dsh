@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""带 role token 的 body/probe/agent_exec 子进程客户端。
+"""带 role token 的 body/agent_exec 子进程客户端（probe.py 直连出口已移除）。
 
 Phase 2 的 BodyClient 直接 import body_api，适合 FakeLLM 跑协议；
-Phase 3 换成这里：每次动作都起一个短命子进程，走 body.py / probe.py /
-agent_exec.py 的正式入口，并带 --role / --role-token / --agent。
+Phase 3 换成这里：每次动作都起一个短命子进程，走 body.py / agent_exec.py 的正式入口，并带 --role / --role-token / --agent。
 
 约束：
 - 不在 sidecar 内直接发 HTTP；
@@ -88,7 +87,7 @@ def _add_flag(cmd: List[str], flag: str, value: Any) -> None:
 
 
 class BodyProcessClient(BodyClient):
-    """每次 execute 都起独立 body/probe/agent_exec 子进程。"""
+    """每次 execute 都起独立 body/agent_exec 子进程。"""
 
     def __init__(self, target: str, role: str = "", agent: str = "",
                  token: str = "", python: str = "", timeout: int = 180):
@@ -125,9 +124,6 @@ class BodyProcessClient(BodyClient):
 
     def _body(self, args: List[str], timeout: Optional[int] = None):
         return self._run("body.py", args, timeout=timeout)
-
-    def _probe(self, args: List[str], timeout: Optional[int] = None):
-        return self._run("probe.py", args, timeout=timeout)
 
     def execute(self, role: str, agent: str, action: Dict[str, Any]) -> Dict[str, Any]:
         tool = str((action or {}).get("tool") or "").strip()
@@ -335,26 +331,7 @@ class BodyProcessClient(BodyClient):
             return self._body(cmd)
 
         if tool == "probe":
-            cmd = ["send", "--url", str(args.get("url") or "")]
-            _add(cmd, "--method", args.get("method") or "GET")
-            headers = args.get("headers") or args.get("header") or {}
-            if isinstance(headers, dict):
-                for k, v in headers.items():
-                    cmd.extend(["--header", "%s: %s" % (k, v)])
-            elif isinstance(headers, (list, tuple)):
-                for h in headers:
-                    cmd.extend(["--header", str(h)])
-            _add(cmd, "--body", args.get("body"))
-            _add(cmd, "--body-file", args.get("body_file"))
-            _add(cmd, "--note", args.get("note"))
-            _add(cmd, "--intent", args.get("intent"))
-            _add(cmd, "--timeout", args.get("timeout"))
-            _add_flag(cmd, "--allow-write", args.get("allow_write"))
-            _add_flag(cmd, "--allow-poc", args.get("allow_poc"))
-            _add(cmd, "--extend-budget", args.get("extend_budget"))
-            _add(cmd, "--extend-by", args.get("extend_by"))
-            _add_flag(cmd, "--force", args.get("force"))
-            return self._probe(cmd, timeout=int(args.get("timeout") or 120) + 15)
+            raise ValueError("probe.py 直连出口已移除：请使用项目 mproxy（capture.py run / proxy-env）或 agent_exec 经代理发包")
 
         if tool == "agent_exec":
             action = args.get("action") if "action" in args else args

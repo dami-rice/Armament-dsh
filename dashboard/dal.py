@@ -48,7 +48,11 @@ def _row_is_reported(row):
 
 
 def _collect_capture_status(tpath: Path, active_path: Path | None = None) -> dict:
-    """判定当前预算来源是否为 mproxy 实际流量（WP-1 出站计量闭环）。"""
+    """判定当前预算来源是否为 mproxy 实际流量（WP-1 出站计量闭环）。
+
+    多项目并行：优先按目标自己的代理注册/recorder.json 识别，不能只看全局
+    active-proxy.json 单槽，否则后启动的项目会被误报“未检测到 mproxy”。
+    """
     tpath = Path(tpath).resolve()
     out = {
         "active": False, "proxy_port": 0, "listen": "", "target": "",
@@ -58,32 +62,37 @@ def _collect_capture_status(tpath: Path, active_path: Path | None = None) -> dic
         "recorder_status": "",
     }
     rec = _read_json(tpath / "inventory" / "proxy-logs" / "recorder.json", {}) or {}
+    rec_running = False
     if isinstance(rec, dict) and rec:
         out["recorder_status"] = str(rec.get("status") or "")
+        rec_running = out["recorder_status"] == "running"
         try:
             out["proxy_port"] = _as_int(rec.get("port"))
         except Exception:
             out["proxy_port"] = 0
         out["listen"] = str(rec.get("listen") or "")
         out["target"] = str(rec.get("target") or "")
-    ap = Path(active_path) if active_path else (Path.home() / ".apf" / "active-proxy.json")
-    active = _read_json(ap, {}) or {}
-    if not isinstance(active, dict) or not active:
-        return out
+    active = {}
     try:
-        active_target = str(Path(str(active.get("target") or "")).resolve()).lower()
+        from capture import proxy_hooks as _proxy_hooks
+        active = _proxy_hooks.active_state_for(tpath) or {}
     except Exception:
-        active_target = str(active.get("target") or "").lower()
-    same_target = bool(active_target) and active_target == str(tpath).lower()
-    if not same_target:
-        out["detail"] = "active-proxy.json 指向其他目标（%s），当前目标没有 mproxy 实测" % (
-            str(active.get("target") or "-")[:120])
-        return out
-    host = str(active.get("host") or "127.0.0.1")
-    port = _as_int(active.get("port"))
-    out["proxy_port"] = port
-    out["listen"] = "%s:%s" % (host, port)
-    out["target"] = str(active.get("target") or "")
+        active = {}
+    if not active and active_path:
+        # 兼容旧调用方显式传入的 active-proxy 路径
+        candidate = _read_json(Path(active_path), {}) or {}
+        if isinstance(candidate, dict) and candidate.get("target"):
+            try:
+                if str(Path(str(candidate.get("target"))).resolve()).lower() == str(tpath).lower():
+                    active = candidate
+            except Exception:
+                pass
+    host = str(active.get("host") or rec.get("host") or "127.0.0.1")
+    port = _as_int(active.get("port")) or _as_int(rec.get("port"))
+    if active or rec_running:
+        out["proxy_port"] = port
+        out["listen"] = "%s:%s" % (host, port) if port else out["listen"]
+        out["target"] = str(active.get("target") or rec.get("target") or tpath)
     port_open = False
     if port > 0:
         import socket
@@ -92,14 +101,13 @@ def _collect_capture_status(tpath: Path, active_path: Path | None = None) -> dic
                 port_open = True
         except Exception:
             port_open = False
-    if port > 0 and port_open:
+    if port > 0 and port_open and (rec_running or active):
         out["active"] = True
         out["budget_source"] = "mproxy_actual"
         out["budget_source_cn"] = "mproxy 实际流量（used_actual 唯一扣配额来源）"
         out["detail"] = "mproxy %s 正在监听，预算按旁路实际流量扣减" % out["listen"]
     elif port > 0:
-        out["detail"] = "active-proxy.json 指向本目标 %s，但端口未监听（mproxy 可能已崩溃）；当前预算退化为仅估算" % (
-            out["listen"])
+        out["detail"] = "本目标 mproxy 端口 %s 未监听（mproxy 可能已崩溃）；当前预算退化为仅估算" % out["listen"]
     return out
 
 
@@ -1648,6 +1656,11 @@ def _build_snapshot_impl(target) -> dict:
         "status": str(campaign_raw.get("status") or campaign_status.get("status") or ""),
         "effective_status": str(campaign_status.get("effective_status") or
                                 campaign_raw.get("effective_status") or ""),
+        "status_valid": bool(campaign_status.get("status_valid", True)),
+        "status_error": str(campaign_status.get("status_error") or ""),
+        "guard_ok": bool(campaign_status.get("guard_ok", True)),
+        "guard_code": str(campaign_status.get("guard_code") or ""),
+        "guard_reason": str(campaign_status.get("guard_reason") or ""),
         "stale": bool(campaign_status.get("stale")),
         "stale_seconds": _as_int(campaign_status.get("stale_seconds")),
         "tick": _as_int(campaign_raw.get("tick") if campaign_raw.get("tick") is not None

@@ -7,7 +7,7 @@
 - agent 用宿主指定的工具；未指定时可用 curl、浏览器、DevTools、Kali 等本机可用工具做侦察。
 - 框架不要求 agent 一定用 `recon.py crawl`；crawl 降级为可选 bootstrap/兜底。
 - **侦察流量**（浏览器/curl/HAR）只作观察面输入，不是正式 finding 证据。
-- **验证流量**（用于坐实漏洞、写 finding）默认经 mproxy 旁路（运行时 `probe` 工具走 `proxy_http`，任意 curl/Python/浏览器经代理）或 `body.py record-exchange`；正式证据必须经 ledger + evidence 封签 + verify（`probe.py send/batch` 仅历史兼容）。
+- **验证流量**（用于坐实漏洞、写 finding）默认经 mproxy 旁路（任意 curl/Python/浏览器/技能脚本经代理）或 `body.py record-exchange`；正式证据必须经 ledger + evidence 封签 + verify（`probe.py` 已移除）。
 
 ```
 宿主 agent（浏览器 / curl / Kali / 自选工具）
@@ -61,7 +61,7 @@ DevTools 导出 HAR、curl/代理导出 HAR 都可以走同一入口；也可兼
 - 404 不生成假 endpoint；
 - endpoint `source=capture/har` 或 `capture/mproxy`，tag `capture-observed`；
 - 参数按 `params/{URLID}.json` 的 `source` 映射：`query→query`，`form/json/multipart→body` 并写 `body_format/content_type`；
-- 采集到的 body 参数没有 `body_template`，oracle 会按 not_applicable 处理，不冒充已测；需要测试时由 Worker 用 `probe.py` 重放真实请求 / `record-exchange` 补证。
+- 采集到的 body 参数没有 `body_template`，oracle 会按 not_applicable 处理，不冒充已测；需要测试时由 Worker 用 经 mproxy 重放真实请求 / `record-exchange` 补证。
 
 ## 3. 覆盖度三层 + 外部期望面
 
@@ -105,6 +105,6 @@ DevTools 导出 HAR、curl/代理导出 HAR 都可以走同一入口；也可兼
 
 ## 5. 不改的东西
 
-- mproxy 旁路（`capture/guard.py` 硬闸）是默认发包/记账路径；`record-exchange` 继续作为外部请求标准补账入口；`probe.py` 仅历史兼容；
+- mproxy 旁路（`capture/guard.py` 硬闸）是默认发包/记账路径；`record-exchange` 继续作为外部请求标准补账入口；旧 `probe.py` 已彻底移除；
 - 录制流量不是正式 finding 证据；
 - `VERSION` 仍按约定不擅自升版。

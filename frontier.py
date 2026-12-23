@@ -15,7 +15,7 @@
 
 安全边界:
   - 默认只读 state.db 和本地文件，不发包；
-  - probe 类候选必须带 budget，且 budget 不得超过 scope 剩余；
+  - http 类候选必须带预算，且预算不得超过 scope 剩余；
   - 写操作候选默认 blocked；
   - do_not_retry 命中的候选不输出。
 """
@@ -116,11 +116,8 @@ def _profile_candidates(target, nodes, scope, remaining, dnr):
         covered.add(nid)
 
         atype = a["type"]
-        command, plan = a.get("command") or None, None
         action = None
         budget = int(a.get("budget", 0))
-        # v4.1：通用 http/http_session 由 profile 直接展开成 Action；
-        # 旧 probe-verify 才走 command/plan 渲染。
         if atype in ("http", "http_session"):
             try:
                 action = profile.action_for(a, target, scope)
@@ -148,58 +145,13 @@ def _profile_candidates(target, nodes, scope, remaining, dnr):
                     stop_if="action 为空",
                     why_not_others="没有 Action 就不是候选。"))
                 continue
-        if atype == "probe-verify":
-            if budget <= 0:
-                cands.append(_candidate(
-                    id=f"blocked:{a['id']}", type="blocked",
-                    hypothesis=a.get("hypothesis", "") + "（profile 没有给正预算）",
-                    preconditions=a.get("preconditions", []) + ["budget > 0"],
-                    expected_signal="先补 action.budget，再谈发包",
-                    command=None, budget=0, priority=int(a.get("priority", 6)),
-                    stop_if="预算未定义",
-                    why_not_others="没有预算的 probe 不是候选，是失控。",
-                ))
-                continue
-            if remaining is not None:
-                budget = min(budget, remaining) if budget else remaining
-            action = None
-            try:
-                action = profile.action_for(a, target, scope)
-            except profile.ProfileError as e:
-                cands.append(_candidate(
-                    id=f"blocked:{a['id']}", type="blocked",
-                    hypothesis=a.get("hypothesis", "") + "（profile 命令非法）",
-                    preconditions=["command 只走 probe.py"],
-                    expected_signal="修正 frontier-profile.json",
-                    command=None, budget=0, priority=int(a.get("priority", 6)),
-                    stop_if=str(e),
-                    why_not_others="profile 不能变成任意命令执行面。",
-                ))
-                continue
-            # 通用 http/http_session Action 自带完整 URL，不需要 plan 文件；
-            # 旧 probe 动作才要求 plan（它按落点清单批量 verify）。
-            if not (isinstance(action, dict) and action.get("kind") in ("http", "http_session")):
-                plan = profile.plan_for(a, target)
-                if plan is None:
-                    cands.append(_candidate(
-                        id=f"blocked:{a['id']}", type="blocked",
-                        hypothesis=a.get("hypothesis", "") + "（缺少 plan 文件）",
-                        preconditions=a.get("preconditions", []) + ["plan 文件存在"],
-                        expected_signal="先生成 plan，再验证落点",
-                        command=None, budget=0, priority=int(a.get("priority", 6)),
-                            stop_if="plan 不存在",
-                        evidence=[n.get("evidence")] if n.get("evidence") else [],
-                        why_not_others="没有 plan 就不发包。",
-                    ))
-                    continue
-            command = profile.command_for(a, target, scope) if not action else None
 
         c = _candidate(
             id=a["id"], type=atype,
             hypothesis=a.get("hypothesis", ""),
             preconditions=a.get("preconditions", []),
             expected_signal=a.get("expected_signal", ""),
-            command=command,
+            command=None,
             local_action=a.get("local_action"),
             budget=budget,
             priority=int(a.get("priority", 5)),

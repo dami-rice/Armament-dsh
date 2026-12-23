@@ -26,7 +26,7 @@ import urllib.request
 import urllib.error
 
 sys.path.insert(0, str(__import__('pathlib').Path(__file__).resolve().parents[2] / '_shared'))
-import probe_gate  # noqa: E402  唯一出网通道（probe.py batch）
+import probe_gate  # noqa: E402  唯一出网通道（项目 mproxy 旁路）
 from urllib.parse import urljoin, urlparse, urldefrag
 
 HEAD = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}

@@ -10,7 +10,7 @@
 写操作（提交账号、空口令、默认口令、上传）不在这里执行：
 `write_candidates()` 只生成候选；写动作不生成卡片，由 scope 闸门在出口处裁决。
 
-所有只读请求走 probe.do_request（Policy → ledger → evidence → 三态）。
+所有只读请求走 runtime_http（经项目 mproxy 的 Policy → ledger → evidence → 三态）。
 """
 import argparse
 import json
@@ -147,10 +147,10 @@ def run(target, cand):
                "evidence": [], "requests": 0, "fields": cand.get("fields") or []}
         _append_verdict(target, rec)
         return rec
-    import probe
+    import runtime_http
     tf = Target.from_path(target)
-    res = probe.do_request(tf, url, method, note="surface:%s" % cand.get("why", ""),
-                           via="surface.py")
+    res = runtime_http.do_request(tf, url, method, note="surface:%s" % cand.get("why", ""),
+                                  via="surface.py")
     if not res.get("ok"):
         verdict, reason = "open_proof_gap", res.get("error") or res.get("code") or "请求失败"
     else:

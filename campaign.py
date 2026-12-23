@@ -2,7 +2,7 @@
 """campaign.py —— v7.8.1 持续编排状态机。
 
 它不是 loop.py，不直接发包：只维护 run 状态、判断终态、给出 next_actions。
-真正的 HTTP 仍由 Worker 调 probe.py 执行。
+真正的 HTTP 统一经 mproxy 旁路（或 runtime_http 经同一代理）执行。
 
   python3 campaign.py --target T start --workers 3 --tick 30
   python3 campaign.py --target T tick
@@ -257,15 +257,17 @@ def guard(target, allow_missing=True, host=""):
         return {"ok": False, "schema": "campaign-guard/v1", "state": status,
                 "code": "CAMPAIGN_NOT_RUNNING",
                 "reason": "campaign 状态 %s 不允许发包" % (status or "UNKNOWN")}
-    # v8.1.2 P0-5 / P2-20：通道挂掉或时间盒到点，都不该继续烧探针。
-    # 通道恢复需要"连续 2 条 200"：允许 probe send --channel-check 打健康探针。
+    # v8.1.2 P0-5：通道挂掉或时间盒到点，都不该继续烧探针。
+    # 通道恢复改为显式 resume：不再使用直连健康探针；
+    # 恢复后由 mproxy 记录的真实流量重新计算通道健康度。
     if status == "PAUSED_CHANNEL":
+        tdir = str(Path(target_paths.target_dir(target)).resolve())
         return {"ok": False, "schema": "campaign-guard/v1", "state": status,
                 "code": "CAMPAIGN_PAUSED_CHANNEL",
-                "reason": "通道不可达，campaign 已 PAUSED_CHANNEL：先 probe send --channel-check "
-                          "打两条 200 健康探针，再 campaign resume",
-                "channel_check_allowed": True,
-                "resume_requires_ok_streak": 2}
+                "reason": "通道不可达，campaign 已 PAUSED_CHANNEL：确认目标/代理恢复后由 "
+                          "Leader/user 执行 `body.py --target \"%s\" campaign resume --by Leader`，"
+                          "恢复后以 mproxy 真实流量重新校验" % tdir,
+                "resume_requires_ok_streak": 0}
     if status == "PAUSED_TIME":
         return {"ok": False, "schema": "campaign-guard/v1", "state": status,
                 "code": "CAMPAIGN_PAUSED_TIME",
@@ -275,12 +277,13 @@ def guard(target, allow_missing=True, host=""):
     if host_q:
         paused_hosts = {_norm_host(x) for x in (data.get("channel_paused_hosts") or [])}
         if host_q in paused_hosts:
+            tdir = str(Path(target_paths.target_dir(target)).resolve())
             return {"ok": False, "schema": "campaign-guard/v1", "state": "HOST_CHANNEL_PAUSED",
                     "code": "HOST_CHANNEL_PAUSED", "host": host_q,
-                    "reason": "host %s 通道不可达，仅暂停该 host：先用 probe send "
-                              "--channel-check 打两条 200 恢复，再继续" % host_q,
-                    "channel_check_allowed": True,
-                    "resume_requires_ok_streak": 2}
+                    "reason": "host %s 通道不可达，仅暂停该 host：确认恢复后由 Leader/user 执行 "
+                              "`body.py --target \"%s\" campaign resume --by Leader` 重新放行"
+                              % (host_q, tdir),
+                    "resume_requires_ok_streak": 0}
     return {"ok": True, "schema": "campaign-guard/v1", "state": status,
             "run_id": data.get("run_id") or "", "tick": data.get("tick") or 0}
 
@@ -320,19 +323,17 @@ def resume(target, by="user", extend_minutes=0):
         prev_status = str(data.get("status") or "")
         if prev_status == "DONE":
             raise ValueError("campaign 已 DONE；重开请 campaign start --force")
-        # v8.1.2 P0-5：通道恢复必须有证据（连续 2 条 200），不能拍脑袋续跑。
-        if prev_status == "PAUSED_CHANNEL":
-            try:
-                ch = ledger.channel_health(target)
-            except Exception:
-                ch = {}
-            if int(ch.get("ok_streak") or 0) < 2:
-                raise ValueError(
-                    "通道未恢复：连续 200 只有 %d 条（要求 >=2）。先 probe send "
-                    "--channel-check 打健康探针，确认目标真的回来了再 resume"
-                    % int(ch.get("ok_streak") or 0))
+        # 通道恢复改为显式 resume；不再依赖直连 probe 探针。
+        # resume 同时清理陈旧 channel_paused_hosts / channel_health 快照，
+        # 并给一段短宽限，让真实 mproxy 流量重新建立通道健康窗口。
         now = _now()
         now_epoch = _epoch()
+        data["channel_paused_hosts"] = []
+        data["channel_paused_reason"] = ""
+        data["channel_health"] = {}
+        data["channel_resumed_at"] = now
+        data["channel_grace_until"] = now_epoch + max(
+            120.0, 4.0 * float(data.get("tick_seconds") or data.get("tick") or 30))
         # 暂停期间不计入时间盒；resume 把这段暂停时长结算进 paused_seconds。
         paused_at = float(data.get("paused_at") or 0)
         paused_seconds = float(data.get("paused_seconds") or 0)
@@ -896,10 +897,18 @@ def tick(target, respect_next=False):
         try:
             bh = ledger.channel_health_by_host(target)
             by_host = bh.get("hosts") or {}
-            paused = set(_norm_host(x) for x in (data.get("channel_paused_hosts") or []) if _norm_host(x))
+            grace_until = float(data.get("channel_grace_until") or 0)
+            in_channel_grace = grace_until > time.time()
+            paused = set() if in_channel_grace else set(
+                _norm_host(x) for x in (data.get("channel_paused_hosts") or []) if _norm_host(x))
             for h, hs in by_host.items():
                 ok_streak = int(hs.get("ok_streak") or 0)
-                if hs.get("paused") and ok_streak < 2:
+                if in_channel_grace:
+                    hs = dict(hs)
+                    hs["paused"] = False
+                    by_host[h] = hs
+                    paused.discard(h)
+                elif hs.get("paused") and ok_streak < 2:
                     paused.add(h)
                 elif not hs.get("paused") or ok_streak >= 2:
                     paused.discard(h)
@@ -918,8 +927,10 @@ def tick(target, respect_next=False):
                 for h in sorted(paused):
                     hs = by_host.get(h) or {}
                     bad_parts.append("%s %d/%d" % (h, hs.get("unreachable", 0), hs.get("n", 0)))
-                channel_reason = ("通道不可达：全部目标 host 均被暂停（%s）。先 probe send --channel-check "
-                                  "打两条 200 后 campaign resume 或等待自动恢复" % "，".join(bad_parts))
+                tdir = str(Path(target_paths.target_dir(target)).resolve())
+                channel_reason = ("通道不可达：全部目标 host 均被暂停（%s）。确认目标/代理恢复后，"
+                                  "由 Leader/user 执行 `body.py --target \"%s\" campaign resume --by Leader` "
+                                  "重新放行，再由 mproxy 真实流量校验" % ("，".join(bad_parts), tdir))
             elif paused:
                 data["channel_paused_reason"] = (
                     "部分 host 通道异常，仅暂停：%s；其余 host 可继续" % ", ".join(sorted(paused)))
@@ -1302,6 +1313,20 @@ def status(target):
         return {"schema": "campaign-status/v1", "ok": False,
                 "error": "campaign 未启动"}
     data = dict(data)
+    raw_status = str(data.get("status") or "")
+    status_valid = bool(raw_status in ACTIVE or raw_status in TERMINAL)
+    data["status_valid"] = status_valid
+    data["status_error"] = "" if status_valid else (
+        "campaign.json 的 status=%r 不是合法状态（只允许 %s）；禁止手改状态，"
+        "请用 body.py campaign resume --by user 修复为 RUNNING"
+        % (raw_status or "UNKNOWN", "/".join(sorted(ACTIVE | TERMINAL))))
+    try:
+        g = guard(target)
+        data["guard_ok"] = bool(g.get("ok"))
+        data["guard_code"] = str(g.get("code") or "")
+        data["guard_reason"] = str(g.get("reason") or "")
+    except Exception:
+        pass
     data["open_intents"] = len(_open_intents(target))
     data["unverified"] = len(_unverified(target))
     data["pending_directives"] = len(_pending_directives(target))
@@ -1313,9 +1338,12 @@ def status(target):
         tick_s = max(1, int(data.get("tick_seconds") or 30))
     except Exception:
         tick_s = 30
-    data["stale"] = bool(str(data.get("status") or "") in STALE_WATCH
+    data["stale"] = bool(status_valid and raw_status in STALE_WATCH
                          and data["stale_seconds"] > 3 * tick_s)
-    data["effective_status"] = "STALE" if data["stale"] else str(data.get("status") or "")
+    if not status_valid:
+        data["effective_status"] = "INVALID_STATE"
+    else:
+        data["effective_status"] = "STALE" if data["stale"] else raw_status
     data["overdue_seconds"] = _overdue_seconds(data)
     try:
         _elapsed = _active_elapsed_seconds(data)

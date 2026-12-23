@@ -129,11 +129,11 @@ python body.py --target "$T" --role Planner intent dispatch \
 python body.py --target "$T" --role Worker-1 --agent <worker-id> intent claim \
   --id <iid> --agent <worker-id>
 
-# 3) Worker 直接用任意 HTTP 工具访问目标（旁路自动采集；不再强制 probe.py）
+# 3) Worker 直接用任意 HTTP 工具访问目标（统一经 mproxy 旁路自动采集）
 #    curl https://target/... -H "X-APF-Intent: <iid>" 或 Python requests / 浏览器均可
 python capture.py --target "$T" ensure        # 一般由 body.py/capture.py 首次命令自动拉起
 python capture.py --target "$T" search --host <host> --body-contains <关键词>
-#    旧兼容：python probe.py --target "$T" --role Worker-1 --role-token "$BODY_ROLE_TOKEN" send --url ... --intent <iid>
+#    旧 probe.py 直连兼容出口已彻底移除；请求必须走项目代理并带三头。
 
 # 4) Worker 记录 finding（必须带 --agent）
 python body.py --target "$T" --role Worker-1 --agent <worker-id> record \
@@ -141,8 +141,8 @@ python body.py --target "$T" --role Worker-1 --agent <worker-id> record \
   --json '{"title":"...","vuln_class":"...","severity":"...","summary":"...","evidence":["<evidence 路径>"],"reportable":false}'
 
 # 5) Verifier 独立复核（另起进程！不要在同一上下文里做）
-python probe.py --target "$T" --role Verifier --role-token "$VERIFIER_TOKEN" send \
-  --url <url> --method GET
+curl -q -K "$T/inventory/proxy-logs/curlrc" "<url>" \
+  -H "X-APF-Intent: <iid>" -H "X-APF-Attempt: <aid>" -H "X-APF-Fencing: <token>"
 python body.py --target "$T" --role Verifier verify --finding <fid> --by Verifier \
   --result <confirm|dismiss|inconclusive> --evidence <verifier 自己那次请求的 ev> \
   --note "<复核依据；dismiss 必填>"
@@ -164,7 +164,7 @@ echo "exit=$?"          # 3 = close:false
 
 你应该能亲眼看到这四件事，否则说明流程没真跑通：
 
-1. 直接发请求后 `capture.py search/get` 能看到本次流量与响应正文，或旧 `probe.py send` 返回真实 status code 并落盘 evidence
+1. 直接发请求后 `capture.py search/get` 能看到本次流量与响应正文，或经 mproxy 发包后返回真实 status code 并落盘 evidence
 2. `record` 成功、`graph show` 里能看到 finding 节点
 3. `verify` 能改 finding 状态（pending → confirmed / dismissed）
 4. `can-close` 给出具体的 `hard_reasons`
@@ -186,7 +186,7 @@ echo "exit=$?"          # 3 = close:false
 | `INTENT_BUDGET_TOO_SMALL` | 单 intent 预算低于硬下限 100；按预计发包次数给足（100/200/300+） |
 | `INTENT_TASKBOOK_INCOMPLETE` | 缺 `details`（≥20 字）/ `directions`（≥3 条）/ `acceptance`（≥8 字） |
 | `prompt_stale` 非空 | 角色仍是旧启动卡/旧提示词：按 `prompt_warning.rotate_commands` 对 stale 角色 `role rotate` 并重建对应角色代理 |
-| `body.py probe` 报 invalid choice | 直接用自己的 HTTP 工具发包（旁路自动记录）；`probe.py send` 仅历史兼容 |
+| `body.py probe` 报 invalid choice | 直接用自己的 HTTP 工具发包（旁路自动记录）；mproxy 代理请求 仅历史兼容 |
 | `SCOPE` / `BUDGET` / `RATE` / `LAB` | 闸门正常拦截，不要设法绕过 |
 
 更多见 `05-troubleshoot.md`。

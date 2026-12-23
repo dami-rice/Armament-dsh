@@ -347,7 +347,7 @@ python3 body.py --target T role release --token=<token>
 `check` 白名单单一来源是 `role_policy.py`；运行时收据单一来源是 `roles_runtime.py`。
 `Worker-N` 与 `Worker` 共用权限面；`role hello --role Worker-N` 精确匹配槽位，`--role Worker` 可匹配任一池槽位。
 
-执行命令（`recon crawl`、`probe send/head/verify/dirs`、`body gate`、`intent dispatch`、
+执行命令（`recon crawl`、`body gate`、`intent dispatch`、
 `record`、`record-exchange`、`verify`、`init --auto`）在 strict mission 下必须有
 Planner + 任一 Worker 的收据，并带对应角色的 `--role-token`；否则退出 3，
 `code=ROLE_NOT_READY/ROLE_TOKEN_REQUIRED/ROLE_WRONG_ROLE`。只缺 Verifier 时发包放行，
@@ -355,7 +355,7 @@ Planner + 任一 Worker 的收据，并带对应角色的 `--role-token`；否�
 门禁通过后会把该角色 receipt 的 `expires_at` 滑动续到 `max(1800, role-plan.ttl)`；
 长任务不必每 10/15 分钟手动 heartbeat。
 
-登录类探测用 `probe.py send --session-class user_creds`：200 且响应带 `Set-Cookie` 时，
+登录类探测可携带 `--session-class user_creds`（旧 probe 参数已移除；DSH 中由 `armament_attach` + mproxy 头提供租约）：200 且响应带 `Set-Cookie` 时，
 原始 Cookie 写入 `auth/session.json`，后续同 target 的 `probe` 自动携带；证据里的
 `Set-Cookie` 仍显示 `[redacted]`，避免把会话写进报告。
 

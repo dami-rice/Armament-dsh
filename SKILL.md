@@ -60,7 +60,7 @@ python body.py --target ./eng host next --brief --json
 2. **四角色隔离**：Planner 只派单不下场发包；Worker 按意图干活；Verifier 独立复核证据（`agent_id_only` 等于没复核）。Leader 负责编排与对用户汇报。
 3. **旁路取证**：所有 HTTP 尽量走框架自动拉起的 mproxy 旁路（`body.py` 的 target 命令会自动 ensure；需要时 `capture.py --target <T> ensure`）。
    Worker 直接用 curl / Python / 浏览器等任意工具访问目标即可，框架按 running intent 自动记配额并在代理层硬拦越界/超限（403 + `X-APF-Guard`）。
-   多意图并行时必须带 `X-APF-Intent: <intent_id>` 请求头归属流量与配额。`probe.py` 只是历史兼容工具。
+   多意图并行时必须带 `X-APF-Intent: <intent_id>` 请求头归属流量与配额。旧 `probe.py` 已彻底移除，不再有直连出口。
 4. **预算**：每个 intent 配额默认 200、硬下限 100（侦察 100–150，利用/验证 150–300，利用链 300+），**没有全渗透总请求上限**；
    接近 70% 且有正信号由 Planner 追加预算；`min_gap` 最小 1.0 秒防手滑。
 5. **诚实收口**：没有可复现证据与独立复核不得写 `confirmed`；确实没洞就如实 ruled_out / 写缺口。`can-close` 的硬阻塞不要绕过。

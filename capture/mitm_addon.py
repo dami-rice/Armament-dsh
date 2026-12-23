@@ -268,7 +268,7 @@ def _set_block_response(flow, res):
 
 
 def _strip_fencing_header(req):
-    """fencing_token 是租约凭据，校验通过后剥离，绝不能转发给目标或落进请求日志。"""
+    """租约凭据校验通过后剥离，不能转发给目标或落进请求日志。"""
     try:
         for key in list(req.headers.keys()):
             if str(key).lower() == "x-apf-fencing":

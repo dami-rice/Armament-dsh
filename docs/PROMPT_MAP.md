@@ -1,0 +1,53 @@
+# Worker 提示词与工具契约（PROMPT MAP）
+
+本文件说明 DSH 版 Armament 的提示词分层与唯一维护位置，避免把规则改到不再生效的旧角色卡里。
+
+## 分层与唯一事实源
+
+| 内容 | 唯一维护位置 | 消费者 | 说明 |
+|---|---|---|---|
+| Worker 稳定角色、红线、工具协议、收尾顺序 | `cordis.patch.yml` → `preset-armament-worker` → `persona.prefix` | DSH Worker 系统提示 | 由 `agentPreset: 'armament-worker'` 自动注入，每次派发共享 |
+| 本次任务的动态上下文 | `worker_prompt.js` → `buildWorkerTaskPrompt()` | `tools.js` 的 `armament_worker_run` 启动 prompt | 目标、目标目录、代理路径、intent/assignment、权限预检、必读技能、Router 任务说明 |
+| Router 稳定角色与派单规则 | `cordis.patch.yml` → `preset-armament-router` → `persona.prefix` | DSH Router 系统提示 | Router 负责创建项目、派单、复核与用户确认 |
+| Worker 启动/自检/attach/回写/收尾工具定义 | `tools.js`（`role === 'worker'` 区块） | DSH Worker 工具列表 | 工具说明必须与 persona、`worker_prompt.js` 一致 |
+| 旧 CLI/host 角色卡 | `prompts/*.md`、`agents/*.md` | 旧 CLI/host 兼容模式 | **不会注入 DSH Worker**；文件顶部已标注 `[LEGACY]`，不要在这里改 DSH 规则 |
+
+## 托管 Worker 的目标作用域
+
+- Worker 会话（子 Session）**不绑定** Router 的 `session-bindings`；它的目标由本次派单记录 `run.target / run.targetPath` 决定。
+- 所有 Worker 工具调用都经过 `service.js::resolveCallerTarget()`：
+  - 省略 `target`：自动使用 `run.targetPath`；
+  - 显式 `target` 解析到同一路径：允许（名称、base name、路径均可）；
+  - 显式 `target` 解析到其他目标：拒绝并返回 `TARGET_SCOPE_MISMATCH`；
+  - Router / 非托管调用：保持原会话绑定逻辑不变。
+- 涉及方法：`snapshot`、`intentBrief`、`dshAttach`、`dshHeartbeat`、`dshRecord`、`dshFinish`。
+
+## 技能合同
+
+- 技能内容不会自动注入；Worker 必须通过 `skill` 工具按需加载。
+- Router 调用 `armament_worker_run` 时可通过 `skills` 参数（逗号或换行分隔）列出必读技能，例如：
+
+  ```json
+  { "skills": "payloader-web-attack-manual,pengstrike" }
+  ```
+
+- `buildWorkerTaskPrompt()` 会渲染为「必读技能（开始测试前必须逐个调用 skill 工具加载）」；Worker persona 同步要求先加载再测试。
+
+## 平台支持
+
+- **Windows 为正式支持路径**：Worker 使用 `pwsh`，加载 `inventory/proxy-logs/proxy-env.ps1`。
+- POSIX（bash + `proxy.env`）已在 `worker_prompt.js` 与 `cordis.patch.yml` 中提供分支，但尚未作为正式验收平台；修改时至少保持 `worker_prompt.js` 的 `platform` 参数可测试。
+
+## 修改提示词时的检查清单
+
+1. 稳定规则改 `cordis.patch.yml` 的 persona；动态任务信息改 `worker_prompt.js`。
+2. 不要在 `prompts/` 或 `agents/` 里改 DSH 规则；它们只服务旧 CLI/host 模式。
+3. 如果新增 Worker 工具，确认是否属于 `role === 'worker'` 区块，并让 `tools.js` 传入 `workerAgentKey(exec)`。
+4. 运行：
+
+   ```powershell
+   node --test tests/*.test.mjs
+   python -m unittest discover -s tests -p "test_*.py"
+   ```
+
+5. 更新 `CHANGELOG.md` 与版本号（`package.json` / `service.js` / `docs/DSH_PLUGIN.md`）。

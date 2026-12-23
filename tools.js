@@ -7,6 +7,7 @@ import { resolve as resolvePath } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { formatAutoDispatchText } from './autodispatch.js'
 import { evaluateOutboundToolCall } from './outbound_policy.js'
+import { buildWorkerTaskPrompt, targetRuntimePaths } from './worker_prompt.js'
 import {
   BridgeError,
   formatHealthText,
@@ -131,6 +132,11 @@ export function workerAgentKey(exec) {
   if (id) return `dsh:${id}`.slice(0, 118)
   const base = name && sid ? `${name}-${sid.slice(0, 8)}` : (name || sid)
   return `dsh:${base}`.slice(0, 118)
+}
+
+/** Safe agent key for common read tools: no agent context should never block status/brief. */
+function agentKeyOf(exec) {
+  try { return workerAgentKey(exec) } catch { return '' }
 }
 
 function splitList(raw) {
@@ -277,13 +283,13 @@ export function apply(ctx, config = {}) {
     host: 'independent',
     description: '读取 Armament 目标的中文态势摘要：横幅、角色在线状态、Worker、发现计数、意图、覆盖、阻塞与下一步提示。默认选择本对话绑定的项目。',
     parameters: {
-      target: { type: 'string', description: '目标名称（如 demo-app-20261219），省略则使用本对话绑定的项目。' },
+      target: { type: 'string', description: '目标名称；省略时 Router 使用本对话绑定的项目，托管 Worker 自动使用本次派单目标。' },
       fresh: { type: 'boolean', description: '是否跳过插件 1.2 秒缓存直接读取仪表盘。' },
     },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     async execute(args, exec) {
       try {
-        const snapshot = await svc.snapshot(args.target, { fresh: args.fresh === true, sessionId: sessionIdOf(exec) })
+        const snapshot = await svc.snapshot(args.target, { fresh: args.fresh === true, sessionId: sessionIdOf(exec), agent: agentKeyOf(exec) })
         return formatSnapshotText(snapshot)
       } catch (error) {
         throw new Error(errorText(error))
@@ -297,12 +303,12 @@ export function apply(ctx, config = {}) {
     description: '读取指定意图的完整中文简报：摘要、实际配额消耗（used_actual）、估算对照（used_reported）、为什么做、证伪条件、验收标准与详细说明。供 Worker 执行前获取上下文。',
     parameters: {
       intent_id: { type: 'string', required: true, description: '意图 id（支持前缀匹配）。' },
-      target: { type: 'string', description: '目标名称；省略则使用当前目标。' },
+      target: { type: 'string', description: '目标名称；省略时 Router 使用本对话绑定的项目，托管 Worker 自动使用本次派单目标。' },
     },
     output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
     async execute(args, exec) {
       try {
-        const brief = await svc.intentBrief(args.intent_id, args.target, sessionIdOf(exec))
+        const brief = await svc.intentBrief(args.intent_id, args.target, sessionIdOf(exec), agentKeyOf(exec))
         return formatIntentBriefText(brief)
       } catch (error) {
         throw new Error(errorText(error))
@@ -314,12 +320,12 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_preflight',
       host: 'independent',
-      description: 'Worker 启动自检上报（必须在 armament_attach 之前调用）：先用你自己的命令执行工具验证 pwsh 可运行并能读写临时文件；成功传 ok=true，失败/命令工具不可用传 ok=false 与 detail 报错摘要，随后不要 attach（也不要尝试 claim，claim 已禁用），直接结束并由插件把未 attach 的派单退回待领取。',
+      description: `Worker 启动自检上报（必须在 armament_attach 之前调用）：先用你自己的命令执行工具（${process.platform === 'win32' ? 'pwsh' : 'bash'}）验证能读写临时文件；成功传 ok=true，失败/命令工具不可用传 ok=false 与 detail 报错摘要，随后不要 attach（也不要尝试 claim，claim 已禁用），直接结束并由插件把未 attach 的派单退回待领取。`,
       parameters: {
-        ok: { type: 'boolean', required: true, description: '自检是否通过：pwsh 可运行且临时文件读写成功为 true；否则 false。' },
+        ok: { type: 'boolean', required: true, description: '自检是否通过：命令工具可运行且临时文件读写成功为 true；否则 false。' },
         detail: { type: 'string', description: '自检说明或失败报错摘要（ok=false 时必填）。' },
         intent_id: { type: 'string', description: '可选：本次被派发的意图 id，用于失败时归因与释放保护。' },
-        target: { type: 'string', description: '目标名称；省略则使用当前目标。' },
+        target: { type: 'string', description: '目标名称；托管 Worker 可省略，自动使用本次派单目标。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args, exec) {
@@ -356,7 +362,7 @@ export function apply(ctx, config = {}) {
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute() {
-        throw new Error('DSH Worker 禁止自行 claim 抢单：Planner 已通过 armament_worker_run 原子派单，请改为调用 armament_attach(intent_id, assignment_id, target) 绑定本次派单；assignment_id 在任务说明里。若没有 assignment_id，立即结束并报告 Planner 未派单。')
+        throw new Error('DSH Worker 禁止自行 claim 抢单：Planner 已通过 armament_worker_run 原子派单，请改为调用 armament_attach(intent_id, assignment_id) 绑定本次派单（target 可省略，自动使用派单目标）；assignment_id 在任务说明里。若没有 assignment_id，立即结束并报告 Planner 未派单。')
       },
     })
 
@@ -367,7 +373,7 @@ export function apply(ctx, config = {}) {
       parameters: {
         intent_id: { type: 'string', required: true, description: 'Planner 派发的 Armament 意图 id。' },
         assignment_id: { type: 'string', required: true, description: 'armament_worker_run 派单产生的 assignment_id（在任务说明中）。' },
-        target: { type: 'string', description: '目标名称；省略则使用当前绑定目标或派单记录目标。' },
+        target: { type: 'string', description: '目标名称；托管 Worker 可省略，自动使用本次派单目标；如显式传入必须与派单目标一致。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args, exec) {
@@ -383,7 +389,18 @@ export function apply(ctx, config = {}) {
           const fenceText = out.fencing_token
             ? `网关派单凭据：attempt_id=${out.attempt_id}，fencing_token=${out.fencing_token}。之后每条发往目标的 HTTP 请求都必须带请求头 X-APF-Intent: ${out.intent_id}、X-APF-Attempt: ${out.attempt_id}、X-APF-Fencing: ${out.fencing_token}（curl 用 -H "..."；Python requests 用 headers 字典）；缺头或旧派单 token 会被 mproxy 以 409 FENCING_REQUIRED / STALE_LEASE 拒绝。fencing_token 不得写进证据或外传。`
             : ''
-          return `已绑定 Planner 派单：意图 ${out.intent_id}（目标 ${out.target}，负责人 ${out.owner}，状态 ${out.state}，assignment_id=${out.assignment_id}；实际已用 ${out.used_actual ?? 0}/${out.quota ?? '-'}，估算对照 ${out.used_reported ?? 0} 条不扣配额）。本派单不使用可过期重领的租约；失联/异常会转隔离待确认，需 Planner 显式重派。${fenceText ? `\n${fenceText}` : ''}`
+          const runtimeLines = []
+          if (out.target_path) runtimeLines.push(`目标目录：${out.target_path}`)
+          if (out.proxy_env_ps1) runtimeLines.push(`本目标代理环境（PowerShell）：${out.proxy_env_ps1}`)
+          if (out.proxy_env_sh) runtimeLines.push(`本目标代理环境（POSIX）：${out.proxy_env_sh}`)
+          if (out.curlrc) runtimeLines.push(`本目标 curlrc：${out.curlrc}`)
+          if (out.capture_script) runtimeLines.push(`capture.py：${out.capture_script}`)
+          const runtimeText = runtimeLines.length
+            ? `\n运行路径（直接使用，勿搜索旧目录）：\n${runtimeLines.map(line => `- ${line}`).join('\n')}\n- ${process.platform === 'win32'
+              ? `发包前先在同一条 pwsh 命令内执行 . "${out.proxy_env_ps1 || '<目标目录>\\inventory\\proxy-logs\\proxy-env.ps1'}"；curl 用 curl -q -K "${out.curlrc || '<目标目录>\\inventory\\proxy-logs\\curlrc'}"。`
+              : `发包前先在同一条 bash 命令内执行 . "${out.proxy_env_sh || '<目标目录>/inventory/proxy-logs/proxy.env'}"；curl 用 curl -q -K "${out.curlrc || '<目标目录>/inventory/proxy-logs/curlrc'}"。`}`
+            : ''
+          return `已绑定 Planner 派单：意图 ${out.intent_id}（目标 ${out.target}，负责人 ${out.owner}，状态 ${out.state}，assignment_id=${out.assignment_id}；实际已用 ${out.used_actual ?? 0}/${out.quota ?? '-'}，估算对照 ${out.used_reported ?? 0} 条不扣配额）。本派单不使用可过期重领的租约；失联/异常会转隔离待确认，需 Planner 显式重派。${fenceText ? `\n${fenceText}` : ''}${runtimeText}`
         } catch (error) {
           throw new Error(errorText(error))
         }
@@ -396,7 +413,7 @@ export function apply(ctx, config = {}) {
       description: '为已绑定的意图刷新心跳时间。Planner 派单没有租约 TTL，心跳只记录最后一次存活（不会续租或阻止隔离）；DSH 插件默认每 60 秒自动心跳，通常无需手动调用。',
       parameters: {
         intent_id: { type: 'string', required: true, description: '已由你 attach 绑定的意图 id。' },
-        target: { type: 'string', description: '目标名称；省略则使用当前目标。' },
+        target: { type: 'string', description: '目标名称；托管 Worker 可省略，自动使用本次派单目标；如显式传入必须与派单目标一致。' },
         ttl: { type: 'integer', description: '旧模式兼容字段；Planner 派单会忽略 TTL，不会延长租约。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
@@ -456,7 +473,7 @@ export function apply(ctx, config = {}) {
         segments: { type: 'string', description: '可选（kind=finding 时强烈建议）：JSON 对象字符串，三段证据 {"entry":"入口/参数/认证上下文","controllability":"可控输入/复现差分","sink":"实际影响/响应证据"}。也可在 data.segments 中传。' },
         data: { type: 'string', description: '可选 JSON 对象字符串，补充结构化字段：url/endpoint、method、param、payload、observation、verdict、affected_points；kind=finding 时建议给 category、severity（critical/high/medium/low/info）、endpoint、evidence（证据 ref 数组）、segments 与可选 auth_required/conditional/pii_level。不要放 Cookie/Token/密码。' },
         force_new_finding: { type: 'boolean', description: '可选：仅 kind=finding 且确需绕过服务端去重时传 true（会记录 dedupe_overridden_by 审计字段）。' },
-        target: { type: 'string', description: '目标名称；省略则使用当前目标。' },
+        target: { type: 'string', description: '目标名称；托管 Worker 可省略，自动使用本次派单目标；如显式传入必须与派单目标一致。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args, exec) {
@@ -498,7 +515,7 @@ export function apply(ctx, config = {}) {
         blocked_by: { type: 'string', description: 'state=blocked 时的阻塞原因分类或说明。' },
         summary: { type: 'string', description: '可选结构化收尾摘要（中文，概括本意图产出/结论/未决点）；省略时服务端会自动按本意图的证据文件与图节点生成摘要。' },
         coverage_refs: { type: 'string', description: '可选：覆盖引用（意图/端点的已测记录），多个用换行或逗号分隔；A2 覆盖账落地前仅登记请求值，返回 coverage_unavailable。' },
-        target: { type: 'string', description: '目标名称；省略则使用当前目标。' },
+        target: { type: 'string', description: '目标名称；托管 Worker 可省略，自动使用本次派单目标；如显式传入必须与派单目标一致。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args, exec) {
@@ -532,7 +549,7 @@ export function apply(ctx, config = {}) {
       },
     })
 
-    // 适配 DSH Worker 的原生发包方式：不强迫使用 probe.py，而是观察 tools/result，
+    // 适配 DSH Worker 的原生发包方式：不强迫使用某个本地脚本，而是观察 tools/result，
     // 把 web_fetch / pwsh / cua_run_code / 浏览器发出的请求自动写进 Armament 预算账本。
     if (typeof ctx.on === 'function') {
       ctx.on('tools/result', (exec, result) => {
@@ -608,6 +625,7 @@ export function apply(ctx, config = {}) {
       parameters: {
         description: { type: 'string', required: true, description: '3-8 个中文字的任务短标题，用于界面展示。' },
         prompt: { type: 'string', required: true, description: '完整自足的任务说明：目标、允许的动作边界、证据要求与交付格式。子代理看不到当前对话，必须写清楚。' },
+        skills: { type: 'string', description: '可选：本次任务要求 Worker 必读的技能名，多个用逗号或换行分隔（如 payloader-web-attack-manual,pengstrike）；会写入任务提示，Worker 必须先调用 skill 工具加载。' },
         name: { type: 'string', description: '可选子代理名：1-32 位小写字母、数字、连字符，字母开头，不能是 lead。' },
         target: { type: 'string', description: '可选 Armament 目标名称，会写入任务提示。' },
         intent_id: { type: 'string', required: true, description: '要派发的意图 id（必须是待领取意图）；工具会原子占用它再 spawn Worker。' },
@@ -626,7 +644,10 @@ export function apply(ctx, config = {}) {
         try { permissionPresets = ctx.get('permissionPresets') ?? ctx.permissionPresets } catch {}
         try { sandboxPolicy = ctx.get('sandboxPolicy') ?? ctx.sandboxPolicy } catch {}
         const perm = workerPermissionCheck(permissionPresets, sandboxPolicy, parent)
-        if (perm.status === 'denied') {
+        if (perm.checked && !perm.ok) {
+          if (perm.auto_review) {
+            return `未派发：当前对话的访问模式是「${perm.label}」。该实验模式会在每次工具调用前额外请求一次模型审查，Worker 子代理的审批策略固定为 never，审查失败、超时、输出不合法或拒审都会导致工具体不执行（历史会话因此出现大量 AUTO_REVIEW_FAILED），且每个调用多耗一次模型请求，无法稳定运行。请先把输入框底部的访问模式切换为「完全权限」再调用本工具；切换后新派发的 Worker 会自动继承完全权限。`
+          }
           return `未派发：当前对话的访问模式是「${perm.label}」，而 DSH 子代理启动时会固定继承当前权限、之后无法在子代理内提升。Windows 工作区写沙箱在此机器会因 ACL 授权失败（Win32 5）导致 Worker 的 pwsh / cua_run_code 全部无法启动、web_fetch 又只能 GET，Worker 将无法执行 POST 登录和业务逻辑测试。请先把输入框底部的访问模式切换为「完全权限」再调用本工具；切换后新派发的 Worker 会自动继承完全权限。`
         }
         const permissionNote = perm.status === 'unverified_host_service_missing'
@@ -773,23 +794,17 @@ export function apply(ctx, config = {}) {
             return `未派发：意图 ${intentId} 已被占用（assignment_id=${assignmentId}），但本地派单登记失败（${errorText(error)}），派单已转隔离待确认；请确认后由 Planner 显式 requeue。`
           }
         }
-        const contextLines = []
-        if (targetName) contextLines.push(`Armament 目标：${targetName}`)
-        if (intentId) contextLines.push(`意图 id：${intentId}`)
-        if (assignmentId) contextLines.push(`派单 assignment_id：${assignmentId}（已由 Planner 原子占用，移出待领取池；fencing_token 不在提示词里，由 armament_attach 返回）`)
-        if (assignmentAttemptId) contextLines.push(`派单 attempt_id（对照用）：${assignmentAttemptId}`)
-        contextLines.push(permissionNote)
-        const prompt = [
-          '你是 DSH Armament Worker 子代理。开始前先用 armament_intent_brief 读取分配给你的意图简报，然后完成下面的任务。',
-          `第一步强制自检：先用你的命令执行工具运行一条 pwsh 临时文件读写检查，例如：pwsh -NoProfile -Command "Set-Content -Path (Join-Path $env:TEMP 'arm-preflight.txt') -Value ok; Get-Content (Join-Path $env:TEMP 'arm-preflight.txt'); Remove-Item (Join-Path $env:TEMP 'arm-preflight.txt') -Force"。成功则调用 armament_preflight(ok=true${intentId ? `, intent_id="${intentId}"` : ''})；若命令执行工具不可用/报错，调用 armament_preflight(ok=false, detail="报错摘要"${intentId ? `, intent_id="${intentId}"` : ''}) 并立即结束；不要调用 armament_claim。`,
-          `回写纪律：自检通过后，第二步必须调用 armament_attach(intent_id="${intentId}", assignment_id="${assignmentId}"${targetName ? `, target="${targetName}"` : ''}) 绑定 Planner 的派单（禁止调用 armament_claim，DSH Worker 不允许自行 claim/抢单；不要用别的 assignment_id）。attach 会返回本次派单的 attempt_id 与 fencing_token 并启动自动心跳（每 60 秒，无需手动 heartbeat；正常收尾调用 armament_finish）；未 attach 前不允许发任何目标请求。测试时先用 armament_intent_brief / 已加载技能确认本任务要求的代理与发包规则；配额唯一扣减来源是 mproxy 旁路记录的实际流量（used_actual），必须确保发包请求走 mproxy 并带 X-APF-Intent/X-APF-Attempt/X-APF-Fencing；插件按可见工具调用自动估算的请求数只记入 used_reported（不扣配额，仅作对照和漏记提示），可用 armament_note_usage 补记脚本估算但不要用它替代旁路。测试过程中的真实观察与证据用 armament_record（kind=evidence）写入 Armament；发现真实漏洞时再调用 armament_record（kind=finding），data 中给 category、severity、endpoint 与 evidence（前面拿到的 evidence_ref），并用 segments 字段给三段证据 {"entry":"入口/参数/认证上下文","controllability":"可控输入与复现差分","sink":"实际影响/响应证据"}，把发现写成待复核候选并进入控制台漏洞列表（服务端会按 METHOD+path+category 自动去重合并，merged=true 表示已并入已有候选）。DSH 默认漏洞标准要求三段证据齐全、证据文件真实存在且等级不低于 low 才标记可报告；缺段就会停在待补证，不能只写推测。全部完成后必须调用 armament_finish 上报 state/verdict/evidence_refs 与 summary（证据路径直接用 armament_record 返回的 evidence_ref）。这样 Armament 仪表盘才能看到本次 DSH 测试。`,
-          '出站硬规则（WP-1）：所有发往目标的 HTTP 必须经 mproxy，且每条请求带 X-APF-Intent、X-APF-Attempt、X-APF-Fencing 三个请求头（armament_attach 返回 attempt_id 与 fencing_token）。每条 pwsh 命令内先加载目标目录 inventory/proxy-logs/proxy-env.ps1（`. .\\proxy-env.ps1`）或统一用 `python capture.py --target <T> run -- <命令>`；禁止 --noproxy \'* / -NoProxy / 清空代理变量。DSH 原生 web_fetch 无法走 mproxy，访问目标范围 URL 会被插件出站闸门直接拒绝；目标请求请用 pwsh + proxy-env / capture.py run 发送。被 mproxy 返回 409 FENCING_REQUIRED/STALE_LEASE 时不要重试旧请求：未 attach 先完成 attach；已是旧派单 token 则停止并报告 Planner 等待显式 requeue，绝不能自行 claim 重领。',
-          targetName ? `目标绑定：调用 armament_intent_brief / armament_attach / armament_record / armament_finish 时请显式传入 target="${targetName}"，不要依赖默认目标。` : '',
-          '边界：只执行任务说明允许的操作；除 armament_attach / armament_record / armament_finish 外，不要直接修改 Armament 目录；不要读取目标目录中的 .worker_token、.worker-token、.tokens 或其他凭据文件。',
-          contextLines.length ? `任务上下文：\n${contextLines.join('\n')}` : '',
-          `任务说明：\n${args.prompt}`,
-          '完成后用中文返回：结论、已做检查/证据要点（含 armament_record 返回的 evidence_ref）、意图收尾状态与未解决缺口。',
-        ].filter(Boolean).join('\n\n')
+        const targetRuntime = targetRuntimePaths(resolvedTarget?.path, svc.frameworkDir)
+        const prompt = buildWorkerTaskPrompt({
+          taskPrompt: args.prompt,
+          intentId,
+          assignmentId,
+          assignmentAttemptId,
+          targetName,
+          targetRuntime,
+          permissionNote,
+          skills: args.skills || '',
+        })
         const spawnTimeoutMs = Math.max(200, Number(svc.attachTimeoutMs) || 180000)
         let spawnTimer = null
         try {
@@ -1004,9 +1019,9 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_assignment_requeue',
       host: 'independent',
-      description: '显式重派：把 Planner 派单后失败/超时/取消而隔离（quarantined）的意图放回待领取池，保留此前 attempts 历史并记录原因。隔离不会自动回 open，防止不确定旧 Worker 是否还在跑时重复派发；调用前请确认旧 Worker 已停止/已取消。必须显式传 confirm=true，否则不执行。仅 Planner/Router 可调用。',
+      description: '显式重派/重新打开：把 Planner 派单后失败/超时/取消而隔离（quarantined）的意图，或 Worker 已收口为 blocked（例如遭遇 PAUSED_CHANNEL 等本地故障、修复后需重跑）的意图，放回待领取池；保留此前 attempts 历史并记录原因。隔离/阻塞不会自动回 open，防止不确定旧 Worker 是否还在跑时重复派发；调用前请确认旧 Worker 已停止/已取消且阻塞原因已解除。必须显式传 confirm=true，否则不执行。仅 Planner/Router 可调用。',
       parameters: {
-        intent_id: { type: 'string', required: true, description: '已隔离、需要重派的意图 id。' },
+        intent_id: { type: 'string', required: true, description: '已隔离（quarantined）或已阻塞（blocked）、需要重派/重新打开的意图 id。' },
         reason: { type: 'string', required: true, description: '重派原因：说明已确认旧 Worker 停止/为何可安全重派，会写入隔离与重派审计。' },
         confirm: { type: 'boolean', description: '必须为 true 才执行重派；表示已确认旧 Worker 停止且接受旧派单凭据彻底作废。' },
         target: { type: 'string', description: '可选目标名称；省略使用当前目标或隔离记录所属目标。' },
@@ -1043,7 +1058,7 @@ export function apply(ctx, config = {}) {
       parameters: {
         name: { type: 'string', required: true, description: '项目 slug：2-60 位小写英文/数字/连字符/下划线，如 demo-app-20261220。' },
         display_name: { type: 'string', description: '可选中文展示名，如「示例应用黑盒测试」。' },
-        scope: { type: 'string', required: true, description: '测试范围：host:port 或 URL，多个用逗号或换行分隔（如 localhost:8080）。' },
+        scope: { type: 'string', required: true, description: '测试范围：推荐直接写完整 URL（如 https://example.com 或 http://127.0.0.1:8080），多个用逗号或换行分隔；只写 host:port 时按端口/objective 推断协议并返回提醒。' },
         objective: { type: 'string', required: true, description: '本次测试的目标、账号规则、允许的操作与禁止边界（中文，越具体越好）。' },
         lab: { type: 'boolean', description: '是否靶场/实验模式；全为 localhost/127.0.0.1 时默认 true，非回环地址不能设为 true。' },
         allow_write: { type: 'boolean', description: '是否允许修改类操作（POST/PUT/PATCH/DELETE 等）；用户明确授权时传 true。' },
@@ -1068,7 +1083,9 @@ export function apply(ctx, config = {}) {
             `已创建并绑定当前对话的独立 Armament 项目「${out.target}」。`,
             `- 路径：${out.path}`,
             `- 范围：${out.scope.join(', ')}（${out.scheme}）`,
+            ...(out.scope_warnings?.length ? out.scope_warnings.map(w => `- ⚠ 范围推断提醒：${w}`) : []),
             `- 模式：${out.lab ? '靶场 lab' : '常规'}；${out.allow_write ? '允许写操作（POST/PUT/PATCH/DELETE）' : '仅只读测试'}；Worker 槽位 ${out.workers}`,
+            `- mproxy 旁路：${out.capture?.ok ? `已就绪（${out.capture.started ? '本次启动' : '已在运行'}，监听 ${out.capture.listen || '未知'}）` : `⚠ 未启动（${out.capture?.error || '未知原因'}）；Worker 发包前需先在目标目录执行 capture.py ensure`}`,
             '- 绑定：仅当前对话，不影响其他对话；项目中尚无历史发现与意图。',
             '- 漏洞标准：默认使用内置「Armament DSH 通用漏洞标准 v1.0」；查看/自定义用 armament_standard(action="show" / "set")，用户提供自己的标准 JSON 时再修改。',
             '下一步：调用 armament_intent_create 为本项目创建初始意图，然后用 armament_worker_run 派发（或开启 armament_autodispatch 自动派单）。',
@@ -1256,12 +1273,12 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_finding_verify',
       host: 'independent',
-      description: '由 Router 调用框架的 Verifier 角色对 finding 候选做独立复核：result=confirm 后该发现进入“已确认发现”计数；dismiss 需给证伪说明；inconclusive 保持待复核。可用 repro_summary 写入一份新的独立复核证据（推荐），或传已有 evidence_refs。',
+      description: '由 Router 调用框架的 Verifier 角色对 finding 候选做独立复核：result=confirm 后该发现进入“已确认发现”计数；dismiss 需给证伪说明；inconclusive 保持待复核。推荐且通常应只填写 repro_summary（独立复现记录：复核用的请求/响应/关键数据/判定依据），Router 会自动落成一份新的 Verifier 独立证据文件再复核；严禁把 Worker 原始证据路径填进 evidence_refs（会被 Verifier 拒绝，报“Verifier 不得共用 Worker 证据路径”）。',
       parameters: {
         finding_id: { type: 'string', required: true, description: '要复核的 finding id（来自 armament_finding_record 或漏洞列表）。' },
         result: { type: 'string', required: true, description: 'confirm（证实）| dismiss（证伪，需 note）| inconclusive（证据不足，保持待复核）。' },
         repro_summary: { type: 'string', description: '独立复现记录：复核用的请求、响应、关键数据与判定依据。提供后会自动写成一份新的 Verifier 证据文件并作为复核证据；推荐 confirm/inconclusive 时填写。' },
-        evidence_refs: { type: 'string', description: '可选：已有独立证据 refs，多个用换行或逗号分隔；与 repro_summary 可同时给。' },
+        evidence_refs: { type: 'string', description: '通常留空不要传！仅当确实有 Verifier 自己名下/独立路径的证据时才填；Worker 证据路径会被服务端拒绝。请改用 repro_summary 让工具自动生成独立复核证据。' },
         note: { type: 'string', description: '复核结论说明；dismiss 时必须填写证伪依据。' },
         severity: { type: 'string', description: '可选复核定级：critical | high | medium | low | info。' },
         related_intent_id: { type: 'string', description: '可选来源意图 id（纯归因写入 verification.related_intent_id，不做 owner 校验）。' },
@@ -1377,7 +1394,7 @@ export function apply(ctx, config = {}) {
       parameters: {
         action: { type: 'string', required: true, description: '白名单动作之一：intent_budget | intent_pause | worker_add | planner_remind | mission_update。' },
         target: { type: 'string', description: '目标名称；省略则使用当前目标。' },
-        params: { type: 'string', description: 'JSON 对象字符串。intent_budget 需要 intent_id、extend(1..10000)、可选 reason/resume；intent_pause 需要 intent_id；worker_add 可给 n(1..10)；planner_remind 可给 message；mission_update 给 mission 对象（goals/scope/forbidden/notes）。' },
+        params: { type: 'string', description: 'JSON 对象字符串。intent_budget 需要 intent_id、extend(1..10000)、可选 reason/resume；intent_pause 需要 intent_id；worker_add 可给 n(1..10)；planner_remind 可给 message；mission_update 给 mission 对象：goals（对象或字符串数组）、scope: { hosts: [...], allow_methods: [...] }（也可把 hosts/allow_methods 直接放顶层；allow_methods 为完整替换列表，如 ["GET","HEAD","OPTIONS","POST"]；只给 allowed_writes:true 时等价于只读方法+POST）、forbidden、notes。注意 scope.hosts 要写精确 host:port 或 URL，不支持通配子域名。' },
         reason: { type: 'string', description: '可选操作原因，会写入确认说明和审计日志。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },

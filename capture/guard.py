@@ -5,14 +5,14 @@
   campaign 状态（STOP/PAUSED/TIME/STALE/CHANNEL）
   → Policy.check（kill switch / scope host+scheme / host_policy / constraints）
   → host 级限速原子占坑（ratelimit.acquire）
-  → intent 级配额（ledger.intent_budget；与 probe 同一口径）
+  → intent 级配额（ledger.intent_budget；与 ledger.intent_budget 同一口径）
 
 静态资源/JS（category ∈ resource/js）跳过限速与配额：浏览器加载页面子资源
 不应被 min_gap 误杀，也不应消耗攻击配额。
 
 注意范围：本闸门只覆盖「确实经过 mproxy 的请求」。PAC 对 scope 外主机返回
 DIRECT，out-of-scope 流量不会进入代理；scope 内主机若未走代理（未设环境变量/
-未装 PAC）也无法在此拦截，仍由 probe/Policy 与 scope 边界约束。
+未装 PAC）也无法在此拦截，仍由 mproxy guard/Policy 与 scope 边界约束。
 """
 import json
 import os
@@ -249,6 +249,9 @@ def evaluate(target_dir, method="GET", url="", intent_id="", intent_owner="",
              category="", attempt_id="", fencing_token=""):
     """对单个即将经代理发出的请求做硬闸判定。
 
+    所有请求（包括通道恢复后的首批流量）都必须满足 fencing 与 campaign/策略闸门；
+    不再存在任何绕过角色/租约检查的特殊健康探针豁免。
+
     返回 {"schema","allowed",...,"code","reason","fix"}；allowed=False 时调用方
     应拒绝转发（mitm_addon 返回 403 JSON）。本函数不修改目标状态，只有放行时
     才可能原子占用 host 限速坑位。
@@ -308,19 +311,20 @@ def evaluate(target_dir, method="GET", url="", intent_id="", intent_owner="",
             fencing = "missing_alert"
 
     # 1) campaign 状态：STOP / PAUSED_TIME / STALE / PAUSED_CHANNEL 等一律拒绝。
+    cg = None
     try:
         import campaign as _campaign
         try:
             cg = _campaign.guard(target_dir, host=host)
         except TypeError:
             cg = _campaign.guard(target_dir)
-        if not cg.get("ok"):
-            return _deny(cg.get("code") or "CAMPAIGN_STOPPED",
-                         cg.get("reason") or "campaign 当前不允许发包",
-                         "查看 body.py campaign status；由 Leader 恢复/续窗",
-                         campaign=cg)
     except Exception:
-        pass
+        cg = None
+    if isinstance(cg, dict) and not cg.get("ok"):
+        return _deny(cg.get("code") or "CAMPAIGN_STOPPED",
+                     cg.get("reason") or "campaign 当前不允许发包",
+                     "查看 body.py campaign status；先修通道/时间盒并由 Leader 执行 campaign resume",
+                     campaign=cg)
 
     # 2) 统一策略：kill switch → scope host/scheme → host_policy → constraints。
     action = Action(id="capture-proxy", kind="http",
@@ -367,7 +371,7 @@ def evaluate(target_dir, method="GET", url="", intent_id="", intent_owner="",
                          holder=holder)
         rate_enforced = True
 
-    # 4) intent 级配额（唯一预算口径；与 probe._intent_quota_problem 同源）。
+    # 4) intent 级配额（唯一预算口径；与 ledger.intent_budget 同源）。
     if intent_id and not static:
         try:
             import ledger as _ledger

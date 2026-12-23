@@ -2,11 +2,11 @@
 # -*- coding: utf-8 -*-
 """agent.strategist —— 从“候选列表”推进到“有动作的提案”。
 
-这是 v2.1.1 之后补的 AI 层：RulePlanner 只会挑队首 probe-verify，
+这是 v2.1.1 之后补的 AI 层：RulePlanner 只会挑队首可执行动作，
 遇到 source-review 就返回 action=None，loop 只能停。Strategist 的职责是：
 
 - 给 source-review 合成一个 **只读 local 动作**（source_grep），让循环能继续；
-- 给 probe-verify / gate 透传结构化 action；
+- 给 http/http_session/local/gate 透传结构化 action；
 - 可选接入 LLM：让模型在 candidates 里选一步，并允许模型提出 local 检索参数；
 - 所有输出仍然过 `validate_action`，不允许 shell/命令字段；唯一例外是
   local payload_synthesize 的 `command` 业务参数（只合成、不发送）。
@@ -30,7 +30,7 @@ from agent import prompt as prompt_mod
 
 STOPWORDS = {
     "source", "review", "open", "proof", "gap", "confirmed", "candidate",
-    "node", "evidence", "action", "target", "python", "local", "probe",
+    "node", "evidence", "action", "target", "python", "local",
     "verify", "blocked", "gate", "http", "https", "with", "from", "this",
     "that", "into", "true", "false", "none", "null", "service", "update",
     "class", "method", "request", "response", "string", "boolean", "object",
@@ -149,7 +149,7 @@ class HeuristicStrategist:
         cid = top.get("id")
         ctype = top.get("type")
 
-        if ctype == "probe-verify" and top.get("action"):
+        if ctype in ("http", "http_session", "local") and top.get("action"):
             return Proposal(
                 candidate_id=cid, action=validate_action(top["action"]),
                 rationale=top.get("hypothesis", "") or "队首是带结构化 action 的验证动作",

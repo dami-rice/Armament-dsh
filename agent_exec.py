@@ -14,7 +14,7 @@
 
 安全：
   - 仍然过 core.Policy：scope、预算、写方法、授权、速率窗、kill switch；
-  - 不绕过 probe.py 唯一出口；
+  - 不绕过 mproxy 旁路出口；
   - 不把 Agent 的文本拼成 shell 命令，只接受结构化 Action。
 """
 import argparse
@@ -32,7 +32,6 @@ from runtime_env import ROOT, PYTHON  # noqa: E402
 from agent.planner import validate_action  # noqa: E402
 from adapters.http_generic import HttpGenericAdapter  # noqa: E402
 from adapters.http_session import HttpSessionAdapter  # noqa: E402
-from adapters.probe_legacy import ProbeLegacyAdapter  # noqa: E402
 from core.contracts import Action, Target  # noqa: E402
 from core.executor import Executor  # noqa: E402
 import role_policy  # noqa: E402
@@ -109,7 +108,7 @@ def main():
         description=normalized.get("description") or "",
     )
     target = Target.from_path(args.target)
-    adapters = [HttpGenericAdapter(), HttpSessionAdapter(), ProbeLegacyAdapter()]
+    adapters = [HttpGenericAdapter(), HttpSessionAdapter()]
     ex = Executor(adapters)
     obs = ex.execute(action, target, allow_write=args.allow_write,
                      dry_run=args.dry_run)

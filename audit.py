@@ -479,8 +479,8 @@ def _exchange_without_evidence_findings(target, base):
     return [_finding(
         "EXCHANGE_WITHOUT_EVIDENCE", 0, str(Path(base) / "traffic.jsonl"),
         "traffic 有 %d 条 record-exchange 记录 evidence 为空；不能作为 finding/对照证据" % len(bad),
-        "保留审计痕迹；用 probe.py send 重新发包取得 evidence，报告只采用重跑证据。"
-        "后续所有发包必须走 probe.py，禁止 curl 后补 record-exchange。",
+        "保留审计痕迹；经 mproxy 重发请求取得 evidence，报告只采用重跑证据。"
+        "后续所有发包必须经 mproxy，禁止直连或 curl 绕代理后补 record-exchange。",
         severity="WARN", count=len(bad), records=bad[:20])]
 
 
@@ -672,7 +672,7 @@ def _budget_findings(target, base):
     # 只有走过 baseline 流程的目标才检查漂移。
     if not baseline_path.exists():
         return []
-    # 通用框架允许 agent/probe 直接打面（via=probe.py/action:*）；这类行不是
+    # 通用框架允许 agent/通用 HTTP 直接打面（via=action:* / runtime_http）；这类行不是
     # "手工补账"，不能按 baseline+manual 口径算漂移。只有纯 baseline 目标才检查。
     agent_vias = {str(r.get("via") or "") for r in ledger_rows}
     if any(v and v not in ("baseline.py", "manual") for v in agent_vias):

@@ -4,7 +4,7 @@
 
 - 只在任务单/scope 任务范围内行动；
 - 只读优先；写动作必须有明确允许；
-- 不绕过 `probe.py` / `body.py` 的出口；
+- 所有 HTTP 请求经项目 mproxy 出站，不绕过 `body.py` 控制面；
 - 不伪造证据；没有证据就写 `open_proof_gap`；
 - 不做 DoS、爆破、批量拖数据；
 - 用户/Leader 的 `stop` 最高优先；

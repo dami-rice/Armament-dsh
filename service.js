@@ -7,7 +7,7 @@
  * runtime configuration cannot leak.
  */
 import { execFile } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { access, appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
@@ -18,13 +18,13 @@ import { DashboardHost, DashboardHostError, PACKAGE_ROOT, defaultArmamentDataDir
 
 const execFileAsync = promisify(execFile)
 
-export const PLUGIN_VERSION = '0.7.3'
+export const PLUGIN_VERSION = '0.7.8'
 export const NORMALIZED_SCHEMA = 'dsh-armament/v1'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 const DEFAULT_TIMEOUT_MS = 5000
 const DEFAULT_CACHE_MS = 1200
-const ACTION_REF_TTL_MS = 120_000
+const ACTION_REF_TTL_MS = 600_000
 const MAX_TEXT = 2000
 const MAX_DETAIL = 12000
 const MAX_DSH_WORKER_RUNS = 32
@@ -136,10 +136,24 @@ export function normalizeProjectSlug(raw) {
   return slug
 }
 
-function parseScopeEntry(raw, defaultScheme) {
+function parseScopeEntry(raw, defaultScheme, allowPort443Infer = false) {
   let s = String(raw ?? '').trim()
   if (!s) return null
+  // Router 偶尔会把用户原话一起塞进 scope（如 “www.example.com 及其子域名、关联端口”）。
+  // 只取空白前的第一个主机/URL token，其余自然语言在 parseProjectScope 里提示用户；
+  // 不把中文描述当成主机名，也不擅自扩展通配域名。
+  let ignoredSuffix = ''
+  const ws = s.search(/[\s\u3400-\u9fff]/)
+  if (ws > 0) {
+    const first = s.slice(0, ws)
+    if (/^(?:https?:\/\/\S+|localhost(?::\d{1,5})?|(?:\[[^\]]+\]|[a-z0-9._-]+)(?::\d{1,5})?)$/i.test(first)) {
+      ignoredSuffix = s.slice(ws).trim()
+      s = first
+    }
+  }
   let scheme = defaultScheme
+  let explicitScheme = false
+  let explicitPort = false
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
     let url
     try {
@@ -151,44 +165,66 @@ function parseScopeEntry(raw, defaultScheme) {
       throw new BridgeError('INVALID_PARAMS', `scope 只支持 http/https：${s}`, 400)
     }
     scheme = url.protocol.slice(0, -1)
+    explicitScheme = true
     const host = url.hostname
     const port = url.port || (scheme === 'https' ? '443' : '80')
     const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
-    return { host: `${bracketed}:${port}`, scheme, loopback: LOOPBACK_HOSTS.has(host.toLowerCase()) }
+    return { host: `${bracketed}:${port}`, scheme, loopback: LOOPBACK_HOSTS.has(host.toLowerCase()),
+      explicitScheme, explicitPort: Boolean(url.port), ignoredSuffix }
   }
   s = s.replace(/[/?#].*$/, '')
   const m = s.match(/^(\[[^\]]+\]|[^:/\s]+)(?::(\d{1,5}))?$/)
   if (!m) throw new BridgeError('INVALID_PARAMS', `scope 目标格式应为 host:port 或 URL：${raw}`, 400)
   const host = m[1]
+  explicitPort = Boolean(m[2])
   const port = m[2] || (scheme === 'https' ? '443' : '80')
   const portNum = Number(port)
   if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
     throw new BridgeError('INVALID_PARAMS', `scope 端口不合法：${raw}`, 400)
   }
-  return { host: `${host}:${portNum}`, scheme, loopback: LOOPBACK_HOSTS.has(host.toLowerCase()) }
+  // 只写 host:port 且未指定 scheme 时，按 Web 约定端口推断协议：80→http，443→https，
+  // 其余端口沿用默认/objective 推断，避免把 TLS 端口当明文 HTTP 打。
+  if (!explicitScheme && explicitPort) {
+    if (portNum === 80) scheme = 'http'
+    else if (portNum === 443) scheme = 'https'
+  }
+  return { host: `${host}:${portNum}`, scheme, loopback: LOOPBACK_HOSTS.has(host.toLowerCase()),
+    explicitScheme, explicitPort, ignoredSuffix }
 }
 
 /** Parse one or more scope targets (URLs or host:port) into exact Armament host:port entries. */
-export function parseProjectScope(rawScope, rawScheme = '') {
+export function parseProjectScope(rawScope, rawScheme = '', rawObjective = '') {
   const schemeInput = String(rawScheme ?? '').trim().toLowerCase()
   if (schemeInput && schemeInput !== 'http' && schemeInput !== 'https') {
     throw new BridgeError('INVALID_PARAMS', 'scheme 只允许 http 或 https', 400)
   }
-  const defaultScheme = schemeInput || 'http'
+  const objectiveHint = String(rawObjective ?? '')
+  const objectiveHttpsOnly = /\bhttps:\/\//i.test(objectiveHint) && !/\bhttp:\/\//i.test(objectiveHint)
+  const inferredScheme = !schemeInput && objectiveHttpsOnly
+  const defaultScheme = schemeInput || (objectiveHttpsOnly ? 'https' : 'http')
   const parts = Array.isArray(rawScope) ? rawScope : String(rawScope ?? '').split(/[\n,，;；]+/)
   const hosts = []
+  const warnings = []
   let scheme = defaultScheme
   let allLoopback = true
   for (const part of parts) {
-    const parsed = parseScopeEntry(part, defaultScheme)
+    const parsed = parseScopeEntry(part, defaultScheme, inferredScheme)
     if (!parsed) continue
     scheme = parsed.scheme
     if (!hosts.includes(parsed.host)) hosts.push(parsed.host)
     if (!parsed.loopback) allLoopback = false
+    if (!parsed.explicitScheme && !parsed.explicitPort) {
+      warnings.push(`scope「${String(part).trim()}」未写协议和端口，已按 ${parsed.scheme}://${parsed.host} 推断${inferredScheme ? '（依据 objective 中的 https URL）' : ''}；如与实际不符请显式写 URL，例如 https://${parsed.host.replace(/:(80|443)$/, '')}`)
+    } else if (!parsed.explicitScheme) {
+      warnings.push(`scope「${String(part).trim()}」只写了 host:port，已按 ${parsed.scheme}://${parsed.host} 推断`)
+    }
+    if (parsed.ignoredSuffix) {
+      warnings.push(`scope「${String(part).trim()}」包含额外描述「${parsed.ignoredSuffix.slice(0, 80)}」，已只采用精确目标 ${parsed.host}；如需覆盖同级子域名，请逐个列出精确 host:port（当前不支持通配自动扩面）`)
+    }
   }
   if (!hosts.length) throw new BridgeError('INVALID_PARAMS', '缺少 scope：请提供至少一个 host:port 或 URL', 400)
   if (hosts.length > 20) throw new BridgeError('INVALID_PARAMS', 'scope 目标过多（最多 20 个）', 400)
-  return { hosts, scheme, all_loopback: allLoopback }
+  return { hosts, scheme, all_loopback: allLoopback, warnings: warnings.slice(0, 10) }
 }
 
 function parseJsonLoose(raw) {
@@ -234,12 +270,18 @@ export function workerPermissionCheck(permissionPresets, sandboxPolicy, parent) 
     if (typeof sandboxPolicy?.overrideOf === 'function') sandbox = String(sandboxPolicy.overrideOf(session) ?? '')
   } catch {}
   if (!preset && !sandbox) return missing
-  const ok = preset === 'danger-full-access' || sandbox === 'danger-full-access'
-  const label = ok
-    ? '完全权限'
-    : (preset === 'workspace-write' || sandbox === 'workspace-write' ? '工作区内修改' : (preset || sandbox || '受限模式'))
-  return { checked: true, ok, status: ok ? 'verified_full' : 'denied',
-    preset, sandbox, label }
+  // 实验性“自动审查”(preset=auto) 会为每次工具调用额外调用一次当前模型评审；
+  // Worker 子代理固定 inherit approval=never，评审失败/超时/拒审会直接让工具体不执行。
+  // 因此 Auto 即使沙箱值等同于 Full access，也不能视为可派发 Worker 的完全权限。
+  const autoReview = preset === 'auto' || preset === 'auto-review' || /^auto(?:[-_]|review|$)/i.test(preset)
+  const ok = !autoReview && (preset === 'danger-full-access' || sandbox === 'danger-full-access')
+  const label = autoReview
+    ? '自动审查（实验）'
+    : (ok
+      ? '完全权限'
+      : (preset === 'workspace-write' || sandbox === 'workspace-write' ? '工作区内修改' : (preset || sandbox || '受限模式')))
+  return { checked: true, ok, status: ok ? 'verified_full' : (autoReview ? 'denied_auto_review' : 'denied'),
+    preset, sandbox, label, auto_review: autoReview }
 }
 
 function normalizeActions(actions) {
@@ -547,6 +589,11 @@ export function normalizeSnapshot(snap, meta = {}) {
     target: text(projectRaw.target ?? meta.target_name ?? '', 160),
     campaign_status: text(projectRaw.campaign_status ?? '', 60),
     campaign_status_cn: text(projectRaw.campaign_status_cn ?? projectRaw.campaign_status ?? '', 60),
+    status_valid: projectRaw.status_valid !== undefined ? bool(projectRaw.status_valid) : true,
+    status_error: text(projectRaw.status_error ?? '', 500),
+    guard_ok: projectRaw.guard_ok !== undefined ? bool(projectRaw.guard_ok) : true,
+    guard_code: text(projectRaw.guard_code ?? '', 80),
+    guard_reason: text(projectRaw.guard_reason ?? '', 500),
     updated_at: text(projectRaw.updated_at ?? '', 60),
     is_stale: bool(projectRaw.is_stale),
   }
@@ -680,14 +727,120 @@ function validateParams(action, rawParams) {
       return out
     }
     case 'mission_update': {
-      const mission = obj(p.mission ?? p)
+      let missionRaw = p.mission ?? p
+      if (typeof missionRaw === 'string') {
+        const trimmed = missionRaw.trim()
+        if (trimmed.startsWith('{')) {
+          try { missionRaw = JSON.parse(trimmed) } catch { missionRaw = { notes: missionRaw } }
+        } else {
+          missionRaw = { notes: missionRaw }
+        }
+      }
+      const mission = obj(missionRaw)
+      const METHOD_SET = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
+      const linesOf = (v) => {
+        if (Array.isArray(v)) return v.map(g => text(g, 500)).map(s => s.trim()).filter(Boolean)
+        if (typeof v === 'string') return v.split(/\r?\n/).map(s => text(s, 500).trim()).filter(Boolean)
+        return []
+      }
+      const methodsOf = (v) => {
+        if (v === undefined || v === null) return []
+        let raw = []
+        if (Array.isArray(v)) raw = v
+        else if (typeof v === 'string') raw = v.split(/[\r\n,]+/)
+        else throw new BridgeError('INVALID_PARAMS', 'allow_methods 必须是字符串数组或逗号/换行分隔字符串', 400)
+        const outMethods = []
+        for (const item of raw) {
+          const m = text(item, 40).trim().toUpperCase()
+          if (!m) continue
+          if (!METHOD_SET.has(m)) throw new BridgeError('INVALID_PARAMS', `不支持的 HTTP 方法：${m}`, 400)
+          if (!outMethods.includes(m)) outMethods.push(m)
+        }
+        return outMethods
+      }
+      const hostsOf = (v) => {
+        if (v === undefined || v === null) return []
+        let raw = []
+        if (Array.isArray(v)) raw = v
+        else if (typeof v === 'string') raw = v.split(/[\r\n,]+/)
+        else throw new BridgeError('INVALID_PARAMS', 'hosts 必须是字符串数组或逗号/换行分隔字符串', 400)
+        const out = []
+        for (const item of raw) {
+          const s = text(item, 500).trim()
+          if (!s) continue
+          // 统一成精确 host:port；URL 保留自带协议，裸域名按 Web 习惯 https，回环/内网按 http。
+          const defaultScheme = (/^localhost(?::|$)/i.test(s) || /^(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(s)) ? 'http' : 'https'
+          const parsed = parseScopeEntry(s, defaultScheme)
+          if (parsed && !out.includes(parsed.host)) out.push(parsed.host)
+        }
+        return out
+      }
+      const normalizeGoals = (v) => {
+        if (v === undefined || v === null) return []
+        const raw = Array.isArray(v) ? v : (typeof v === 'string' ? v.split(/\r?\n/) : [])
+        const goals = []
+        for (const g of raw) {
+          if (typeof g === 'string') {
+            const tx = text(g, 500).trim()
+            if (tx) goals.push({ text: tx })
+          } else if (g && typeof g === 'object') {
+            const tx = text(g.text ?? g.title ?? '', 500).trim()
+            if (!tx) continue
+            const item = { text: tx }
+            const id = text(g.id ?? '', 80).trim()
+            if (id) item.id = id
+            const metric = text(g.metric ?? '', 300).trim()
+            if (metric) item.metric = metric
+            goals.push(item)
+          }
+        }
+        return goals
+      }
       const cleaned = {}
-      if (Array.isArray(mission.goals)) cleaned.goals = mission.goals.slice(0, 20).map(g => text(g, 500))
-      if (Array.isArray(mission.scope)) cleaned.scope = mission.scope.slice(0, 30).map(s => text(s, 400))
-      if (Array.isArray(mission.forbidden)) cleaned.forbidden = mission.forbidden.slice(0, 30).map(s => text(s, 400))
+      const goals = normalizeGoals(mission.goals)
+      if (goals.length) cleaned.goals = goals.slice(0, 20)
+
+      const scopeRaw = mission.scope
+      let scopeObj = {}
+      const freeHosts = []
+      const freeMethods = []
+      if (scopeRaw && typeof scopeRaw === 'object' && !Array.isArray(scopeRaw)) {
+        scopeObj = scopeRaw
+      } else if (scopeRaw !== undefined && scopeRaw !== null) {
+        const tokens = Array.isArray(scopeRaw) ? scopeRaw : String(scopeRaw).split(/[\r\n,]+/)
+        for (const rawTok of tokens) {
+          const tok = text(rawTok, 500).trim()
+          if (!tok) continue
+          const up = tok.toUpperCase()
+          if (METHOD_SET.has(up)) freeMethods.push(up)
+          else if (/^https?:\/\//i.test(tok) || tok.includes('.') || tok.includes(':') || tok === 'localhost') freeHosts.push(tok)
+          else throw new BridgeError('INVALID_PARAMS', `scope 条目无法识别：${tok}。请改用 scope: { hosts: [...], allow_methods: [...] }`, 400)
+        }
+      }
+      const hosts = hostsOf(mission.hosts !== undefined ? mission.hosts : (scopeObj.hosts !== undefined ? scopeObj.hosts : freeHosts))
+      const methodsSrc = mission.allow_methods !== undefined ? mission.allow_methods
+        : (mission.allowed_methods !== undefined ? mission.allowed_methods
+          : (mission.methods !== undefined ? mission.methods
+            : (scopeObj.allow_methods !== undefined ? scopeObj.allow_methods
+              : (scopeObj.allowed_methods !== undefined ? scopeObj.allowed_methods
+                : (scopeObj.methods !== undefined ? scopeObj.methods
+                  : (freeMethods.length ? freeMethods : undefined))))))
+      let allowMethods = methodsOf(methodsSrc)
+      if (!allowMethods.length) {
+        const writeHint = typeof mission.allowed_writes === 'boolean' ? mission.allowed_writes
+          : (typeof scopeObj.allowed_writes === 'boolean' ? scopeObj.allowed_writes : null)
+        if (writeHint === true) allowMethods = ['GET', 'HEAD', 'OPTIONS', 'POST']
+        else if (writeHint === false) allowMethods = ['GET', 'HEAD', 'OPTIONS']
+      }
+      if (hosts.length) cleaned.hosts = hosts.slice(0, 30)
+      if (allowMethods.length) cleaned.allow_methods = allowMethods
+
+      const forbidden = linesOf(mission.forbidden)
+      if (forbidden.length) cleaned.forbidden = forbidden.slice(0, 30)
       if (typeof mission.notes === 'string') cleaned.notes = text(mission.notes, 2000)
+      else if (Array.isArray(mission.notes)) cleaned.notes = text(mission.notes.join('\n'), 2000)
       if (Object.keys(cleaned).length === 0) {
-        throw new BridgeError('INVALID_PARAMS', 'mission_update 需要 goals/scope/forbidden/notes 中至少一项', 400)
+        throw new BridgeError('INVALID_PARAMS', 'mission_update 需要 goals/hosts/allow_methods/forbidden/notes 中至少一项；scope 可用对象 {hosts, allow_methods}', 400)
       }
       out.mission = cleaned
       return out
@@ -1523,12 +1676,33 @@ export class ArmamentService {
    * 只读取 ~/.apf/active-proxy.json 这一份代理元数据，不读取任何目标文件内容。
    */
   _outboundProxyInfo(targetPath) {
+    if (!targetPath) return { activeProxyPort: 0, activeProxyTarget: '', activeProxyForTarget: false }
     try {
-      const activePath = join(homedir(), '.apf', 'active-proxy.json')
-      const active = JSON.parse(readFileSync(activePath, 'utf8'))
-      const activeTarget = resolve(String(active?.target || ''))
-      const sameTarget = Boolean(targetPath) && activeTarget.toLowerCase() === resolve(String(targetPath)).toLowerCase()
-      const port = Math.floor(Number(active?.port || 0))
+      const abs = resolve(String(targetPath))
+      const norm = process.platform === 'win32' ? abs.toLowerCase() : abs
+      const key = createHash('sha1').update(norm).digest('hex').slice(0, 16)
+      const regPath = join(homedir(), '.apf', 'active-proxies', `${key}.json`)
+      let active = null
+      try {
+        active = JSON.parse(readFileSync(regPath, 'utf8'))
+      } catch {}
+      if (!active || !active.target) {
+        // 回退：目标自己的 recorder.json（多项目并行即使注册表未写也能识别）
+        try {
+          const rec = JSON.parse(readFileSync(join(abs, 'inventory', 'proxy-logs', 'recorder.json'), 'utf8'))
+          if (rec && rec.status === 'running' && Number(rec.port) > 0) {
+            active = { target: rec.target || abs, port: Math.floor(Number(rec.port)) }
+          }
+        } catch {}
+      }
+      if (!active || !active.target) {
+        return { activeProxyPort: 0, activeProxyTarget: '', activeProxyForTarget: false }
+      }
+      const activeTarget = resolve(String(active.target))
+      const sameTarget = process.platform === 'win32'
+        ? activeTarget.toLowerCase() === abs.toLowerCase()
+        : activeTarget === abs
+      const port = Math.floor(Number(active.port || 0))
       return {
         activeProxyPort: sameTarget && port > 0 && port < 65536 ? port : 0,
         activeProxyTarget: text(active?.target || '', 500),
@@ -1725,6 +1899,20 @@ export class ArmamentService {
     return result
   }
 
+  /** 目标目录与旁路代理/采集脚本的精确路径，供 Worker 直接加载，避免自行搜索。 */
+  _targetRuntimeInfo(target) {
+    const root = text(typeof target === 'object' ? target?.path : target, 1000).trim()
+    if (!root) return {}
+    const proxyDir = join(root, 'inventory', 'proxy-logs')
+    return {
+      target_path: root,
+      proxy_env_ps1: join(proxyDir, 'proxy-env.ps1'),
+      proxy_env_sh: join(proxyDir, 'proxy.env'),
+      curlrc: join(proxyDir, 'curlrc'),
+      capture_script: join(this.frameworkDir, 'capture.py'),
+    }
+  }
+
   /** Locate body.py and a working Python interpreter for project/intent provisioning. */
   async _resolveTooling(workspace) {
     const key = `${this.frameworkDir}|${this.pythonPath}|${workspace || ''}`
@@ -1865,9 +2053,9 @@ export class ArmamentService {
     const sid = text(input.sessionId, 200).trim()
     if (!sid) throw new BridgeError('NO_SESSION', '缺少会话 id', 400)
     const name = normalizeProjectSlug(input.name)
-    const scopeInfo = parseProjectScope(input.scope, input.scheme)
     const objective = text(input.objective, 4000).trim()
     if (!objective) throw new BridgeError('INVALID_PARAMS', '缺少 objective：请填写本次测试的目标、规则与授权边界', 400)
+    const scopeInfo = parseProjectScope(input.scope, input.scheme, objective)
     const displayName = text(input.displayName ?? '', 80).replace(/[\r\n\t]+/g, ' ').trim()
     const allowWrite = bool(input.allowWrite)
     const lab = input.lab === undefined || input.lab === null || input.lab === '' ? scopeInfo.all_loopback : bool(input.lab)
@@ -1922,6 +2110,28 @@ export class ArmamentService {
       }
       throw new BridgeError('PROJECT_CREATE_FAILED', `创建 Armament 项目失败：${error?.message || error}`, 500)
     }
+    // bootstrap 成功后才生成 target.json；此时显式启动该项目 mproxy 并写 proxy-env/curlrc，
+    // 避免新项目要等到下一条 body.py 命令才首次拉起旁路（期间 Worker 无代理配置可用）。
+    let captureRaw = null
+    try {
+      const captureScript = join(dirname(bodyPath), 'capture.py')
+      const capRun = await this._runTool(python, [captureScript, '--target', projectPath, 'ensure'], this.projectTimeoutMs, {
+        cwd: projectPath, code: 'CAPTURE_AUTOSTART_FAILED', label: 'mproxy 自动启动失败',
+      })
+      const parsedCap = parseJsonLoose(capRun.stdout)
+      captureRaw = parsedCap && typeof parsedCap === 'object'
+        ? parsedCap
+        : { ok: false, error: 'capture.py ensure 未返回 JSON' }
+    } catch (error) {
+      captureRaw = { ok: false, error: error instanceof BridgeError ? error.message : String(error?.message ?? error) }
+    }
+    const captureSummary = {
+      ok: captureRaw?.ok === true,
+      started: captureRaw?.started === true,
+      already_running: captureRaw?.already_running === true,
+      listen: text(captureRaw?.listen || '', 100),
+      error: text(captureRaw?.error || captureRaw?.skipped || '', 300),
+    }
     if (displayName) {
       try {
         const targetFile = join(projectPath, 'target.json')
@@ -1952,10 +2162,12 @@ export class ArmamentService {
       project: pickTarget(target),
       scope: scopeInfo.hosts,
       scheme: scopeInfo.scheme,
+      scope_warnings: scopeInfo.warnings || [],
       lab,
       allow_write: allowWrite,
       workers,
       objective,
+      capture: captureSummary,
     }
   }
 
@@ -2091,9 +2303,48 @@ export class ArmamentService {
     return item
   }
 
-  async snapshot(rawTarget, { fresh = false, sessionId = '' } = {}) {
+  /**
+   * Resolve the target for an Armament tool call.
+   *
+   * - Managed DSH Worker: the target recorded on its dispatch run is authoritative.
+   *   Omit `rawTarget` to use it automatically; an explicit target is allowed only
+   *   when it resolves to the same target path, otherwise fail closed.
+   * - Router / legacy callers: unchanged session-binding (or current target) resolution.
+   */
+  async resolveCallerTarget(rawTarget, { sessionId = '', agent = '' } = {}) {
+    const wanted = text(rawTarget, 500).trim()
+    const workerKey = text(agent, 130).trim()
     const sid = text(sessionId, 200).trim()
-    const target = await this.resolveTarget(rawTarget, { sessionId: sid })
+    const run = this._findDshWorkerRun({ sessionId: sid, agent: workerKey })
+    if (run) {
+      const runPath = text(run.targetPath, 1000).trim()
+      const runName = text(run.target, 500).trim()
+      if (runPath) {
+        if (!wanted) return this.resolveTarget(runPath)
+        const explicit = await this.resolveTarget(wanted)
+        const left = resolve(String(explicit.path || ''))
+        const right = resolve(runPath)
+        const same = process.platform === 'win32'
+          ? left.toLowerCase() === right.toLowerCase()
+          : left === right
+        if (!same) {
+          throw new BridgeError(
+            'TARGET_SCOPE_MISMATCH',
+            `当前 Worker 只能操作本次派单目标「${runName || runPath}」，不能操作「${explicit.name || wanted}」`,
+            403,
+          )
+        }
+        return explicit
+      }
+      if (wanted) return this.resolveTarget(wanted)
+      if (runName) return this.resolveTarget(runName)
+    }
+    return this.resolveTarget(rawTarget, { sessionId: sid })
+  }
+
+  async snapshot(rawTarget, { fresh = false, sessionId = '', agent = '' } = {}) {
+    const sid = text(sessionId, 200).trim()
+    const target = await this.resolveCallerTarget(rawTarget, { sessionId: sid, agent })
     const attachWorkers = (base) => {
       if (!sid) {
         base.dsh_workers = this.listDshWorkers(target.name)
@@ -2119,16 +2370,17 @@ export class ArmamentService {
     return attachWorkers(value)
   }
 
-  async intentBrief(intentId, rawTarget, sessionId = '') {
+  async intentBrief(intentId, rawTarget, sessionId = '', agent = '') {
     const id = text(intentId, 120).trim()
     if (!id) throw new BridgeError('INVALID_PARAMS', '缺少 intent_id', 400)
-    const target = await this.resolveTarget(rawTarget, { sessionId })
+    const target = await this.resolveCallerTarget(rawTarget, { sessionId, agent })
     const raw = obj(await this._requestJson(`/api/snapshot?t=${encodeURIComponent(target.path)}`))
     const found = arr(raw.intents).map(obj).find(i => i.id === id || i.id.startsWith(id))
     if (!found) throw new BridgeError('INTENT_NOT_FOUND', `目标 ${target.name} 中找不到意图 ${id}`, 404)
     return {
       target: target.name,
       id: text(found.id, 100),
+      ...this._targetRuntimeInfo(target),
       summary: text(found.summary, 1000),
       status_cn: text(found.status_cn ?? found.status, 40),
       test_class: text(found.test_class, 80),
@@ -2253,7 +2505,7 @@ export class ArmamentService {
       throw new BridgeError('WORKER_IDENTITY_MISMATCH',
         `调用 Worker 会话 ${sid} 与派单 ${aid} 的子代理会话 ${childId} 不一致，拒绝 attach。`, 403)
     }
-    const resolved = await this.resolveTarget(target || run.target || '', { sessionId: sid || sessionId })
+    const resolved = await this.resolveCallerTarget(target || '', { sessionId: sid || sessionId, agent: worker })
     let result
     try {
       result = await this._dshWrite(resolved.path, '/api/dsh/attach', {
@@ -2290,6 +2542,7 @@ export class ArmamentService {
       target: resolved.name,
       intent_id: text(result.intent_id ?? id, 120),
       assignment_id: aid,
+      ...this._targetRuntimeInfo(resolved),
       assignment_state: text(result.assignment_state ?? 'attached', 30),
       owner: text(result.owner ?? worker, 130),
       state: text(result.state ?? 'running', 40),
@@ -2393,7 +2646,7 @@ export class ArmamentService {
     const id = this.cleanDshIntent(intentId)
     const worker = this.cleanDshAgent(agent)
     const lease = normalizeDshLeaseTtl(ttl)
-    const resolved = await this.resolveTarget(target, { sessionId })
+    const resolved = await this.resolveCallerTarget(target, { sessionId, agent: worker })
     const result = await this._dshWrite(resolved.path, '/api/dsh/heartbeat', {
       target: resolved.path, intent_id: id, agent: worker, ttl: lease,
     }, { target: resolved.name, action: 'dsh_heartbeat', intent_id: id, agent: worker })
@@ -2545,7 +2798,7 @@ export class ArmamentService {
     if (JSON.stringify(cleanPayload).length > 12000) {
       throw new BridgeError('INVALID_PARAMS', 'payload 过大（上限 12000 字符），请精简后再记录', 400)
     }
-    const resolved = await this.resolveTarget(target, { sessionId })
+    const resolved = await this.resolveCallerTarget(target, { sessionId, agent: worker })
     const result = await this._dshWrite(resolved.path, '/api/dsh/record', {
       target: resolved.path, intent_id: id, related_intent_id: relId,
       force_new_finding: Boolean(forceNewFinding),
@@ -2698,7 +2951,10 @@ export class ArmamentService {
       const parsed = parseJsonLoose(run.stdout)
       if (!parsed?.ok) {
         const reason = parsed?.reason || parsed?.error || parsed?.message || 'verify 未返回 ok'
-        throw new BridgeError('VERIFY_FAILED', redactSecret(`Verifier 复核失败：${reason}`, token), 400)
+        const hint = /不得共用 Worker 证据路径/.test(reason)
+          ? '；请改用 repro_summary 生成 Verifier 独立复核证据，或传 Verifier 自己名下的证据路径，不要复用 Worker 原始证据路径'
+          : ''
+        throw new BridgeError('VERIFY_FAILED', redactSecret(`Verifier 复核失败：${reason}${hint}`, token), 400)
       }
       await this._audit({
         kind: 'finding_verify', ok: true, actor: 'armament-router', target: resolved.name,
@@ -2748,7 +3004,7 @@ export class ArmamentService {
       .map(v => text(v, 300).trim()).filter(Boolean).slice(0, 20)
     const covList = (Array.isArray(coverageRefs) ? coverageRefs : (coverageRefs ? String(coverageRefs).split(/[\n,，]+/) : []))
       .map(v => text(v, 300).trim()).filter(Boolean).slice(0, 50)
-    const resolved = await this.resolveTarget(target, { sessionId })
+    const resolved = await this.resolveCallerTarget(target, { sessionId, agent: worker })
     const result = await this._dshWrite(resolved.path, '/api/dsh/finish', {
       target: resolved.path,
       intent_id: id,
@@ -2850,7 +3106,7 @@ export class ArmamentService {
     }
     this._actionRefs.set(ref, record)
     for (const [key, value] of this._actionRefs) {
-      if (value.expires_at < now) this._actionRefs.delete(key)
+      if (value.expires_at + 300_000 < now) this._actionRefs.delete(key)
     }
     return {
       ref,
@@ -2881,11 +3137,17 @@ export class ArmamentService {
   async executeActionRef(ref) {
     const key = text(ref, 120)
     const record = this._actionRefs.get(key)
-    if (!record) throw new BridgeError('ACTION_REF_INVALID', '操作凭据无效、已过期或已使用，请重新发起并等待用户确认', 403)
-    this._actionRefs.delete(key)
-    if (record.expires_at < Date.now()) {
+    if (!record) throw new BridgeError('ACTION_REF_INVALID', '操作凭据不存在或无效，请重新发起并等待用户确认', 403)
+    const now = Date.now()
+    if (record.used_at) {
+      throw new BridgeError('ACTION_REF_USED', '操作凭据已使用（一次性凭据不能重复执行），请重新发起并等待用户确认', 409)
+    }
+    if (record.expires_at < now) {
+      this._actionRefs.delete(key)
       throw new BridgeError('ACTION_REF_EXPIRED', '操作凭据已过期，请重新发起并等待用户确认', 403)
     }
+    // 先标记已使用再执行：即使最后一步网络失败，也禁止同一凭据被重复提交。
+    record.used_at = now
     this.requireControl()
     try {
       const result = await this._requestJson(record.endpoint, { method: 'POST', body: record.body })
@@ -2946,6 +3208,9 @@ export function formatTargetsText(payload) {
 export function formatSnapshotText(s) {
   const lines = [
     `【${s.target_name || s.project.name}】${s.project.campaign_status_cn || s.project.campaign_status || '状态未知'}${s.project.is_stale ? '（数据可能已过期）' : ''}｜生成时间 ${s.generated_at || '未知'}`,
+    ...(s.project.status_valid === false || s.project.guard_ok === false
+      ? [`状态告警：${s.project.status_error || s.project.guard_reason || s.project.guard_code || 'campaign 当前状态不允许发包'}`]
+      : []),
     `发现：共 ${s.finding_counts.total} 条，已确认 ${s.finding_counts.confirmed}，可报告 ${s.finding_counts.reportable}（${Object.entries(s.finding_counts.by_severity).map(([k, v]) => `${k} ${v}`).join('，') || '无'}）`,
     `意图：共 ${s.intent_counts.total} 条（${Object.entries(s.intent_counts.by_status).map(([k, v]) => `${k} ${v}`).join('，') || '无'}）`,
     s.active_intent ? `当前执行意图：${s.active_intent.id}｜${s.active_intent.summary}` : '当前执行意图：无',
@@ -2983,6 +3248,11 @@ export function formatSnapshotText(s) {
 export function formatIntentBriefText(brief) {
   return [
     `【Worker 任务简报】目标：${brief.target}｜意图：${brief.id}｜状态：${brief.status_cn}｜类别：${brief.test_class}｜优先级：${brief.priority}`,
+    brief.target_path ? `目标目录：${brief.target_path}` : '',
+    brief.proxy_env_ps1 ? `代理环境（PowerShell）：${brief.proxy_env_ps1}` : '',
+    brief.proxy_env_sh ? `代理环境（POSIX）：${brief.proxy_env_sh}` : '',
+    brief.curlrc ? `curl 配置：${brief.curlrc}` : '',
+    brief.capture_script ? `capture.py：${brief.capture_script}` : '',
     `摘要：${brief.summary}`,
     `预算(实际扣配额)：${brief.used_actual ?? brief.used}/${brief.budget}，剩余 ${brief.remaining} · 估算对照 ${brief.used_reported || 0} 条（不扣配额）｜负责人：${brief.owner || '未领取'}｜关联目标：${brief.goal_id || '无'}`,
     brief.reconcile_warning ? `预算对账提示：${brief.reconcile_warning}` : '',

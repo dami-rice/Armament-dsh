@@ -101,10 +101,6 @@ def _campaign_cmd(target: str) -> str:
     return " ".join([PYTHON, str(ROOT / "campaign.py"), "--target", str(target)])
 
 
-def _probe_cmd(target: str) -> str:
-    return " ".join([PYTHON, str(ROOT / "probe.py"), "--target", str(target)])
-
-
 def _campaign_argv(target: str) -> list:
     return [PYTHON, str(ROOT / "campaign.py"), "--target", str(target)]
 
@@ -425,10 +421,11 @@ def _pick_action(target: str, tick_result: Dict[str, Any],
         return _action(
             "REPORT_TO_USER", "Leader",
             tick_result.get("facts", {}).get("channel_reason")
-            or "通道不可达（gateway/连接失败占比过高）；先修通道，再打两条健康探针",
+            or "通道不可达（gateway/连接失败占比过高）；确认目标/代理恢复后由 Leader/user 显式 resume",
             code_detail="CHANNEL_UNHEALTHY",
-            command="%s send --url <目标> --method GET --channel-check" % _probe_cmd(target),
-            resume_requires="连续 2 条 200 后 campaign resume")
+            command="%s campaign resume --by Leader" % _body_cmd(target, "Leader"),
+            command_argv=_body_argv(target, "Leader") + ["campaign", "resume", "--by", "Leader"],
+            resume_requires="Leader/user 显式 resume；恢复后以 mproxy 真实流量重新校验通道")
 
     # 1.5) 2026-12-16：全局预算口径分歧闸已退场（budget_guard 恒放行）。
     try:

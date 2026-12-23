@@ -1,6 +1,6 @@
 # 出站计量闭环（Outbound Accounting，WP-1）
 
-> 适用版本：dsh-armament 0.7.3 内置 Armament 8.4.6（2026-12-21 WP-1 起）。
+> 适用版本：dsh-armament 0.7.8 内置 Armament 8.4.6（2026-12-21 WP-1 起，2026-12-22 多项目代理隔离更新）。
 > 目标：**mproxy 旁路实际流量 = 唯一扣配额来源**；DSH 工具调用估算只作 `used_reported` 对照；目标范围直连出站被插件闸门和代理闸门双层拦截；租约变更后旧请求自动失效。
 
 ## 1. 三条防线
@@ -20,7 +20,7 @@
   - `used_reported > used_actual` → 可能重复估算或旁路漏记 actual；
   - 有实际流量后仅作双栏对照展示。
 - `capture.budget_source` 由 `dashboard/dal.py::_collect_capture_status` 判定：
-  - `mproxy_actual`：`~/.apf/active-proxy.json` 指向当前目标且端口在监听（mproxy 存活）；
+  - `mproxy_actual`：`~/.apf/active-proxies/<目标路径sha1>.json`（找不到时回退项目 `inventory/proxy-logs/recorder.json`，再回退旧 `~/.apf/active-proxy.json`）指向当前目标且端口在监听（mproxy 存活）；
   - `reported_only`：未检测到匹配当前目标的 mproxy 或端口未监听 → 预算退化为仅估算，Dashboard 产生 `capture_reported_only` 提醒，不构成实测闭环。
 
 ## 3. 租约栅栏（fencing）与撤销

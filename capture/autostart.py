@@ -78,7 +78,7 @@ def ensure(target, host="127.0.0.1", port=recorder.DEFAULT_PORT,
         st = recorder.status(root)
         if st.get("running"):
             state = st.get("state") or {}
-            active = proxy_hooks.active_state()
+            active = proxy_hooks.active_state_for(root)
             need_hooks = bool(force_hooks or (enable_hooks and (
                 not active or str(active.get("target") or "") != str(root) or
                 int(active.get("port") or 0) != int(state.get("port") or 0) or
@@ -130,7 +130,7 @@ def doctor(target):
     _add("recorder_running", bool(st.get("running")),
          "mproxy pid=%s listen=%s flows=%s" % (st.get("pid"), st.get("listen"), st.get("flows")),
          "error")
-    active = proxy_hooks.active_state() or {}
+    active = proxy_hooks.active_state_for(root) or {}
     same_target = bool(active and str(Path(active.get("target") or "").resolve()) == str(root))
     _add("active_proxy_matches_target", same_target,
          "active=%s target=%s" % (active.get("proxy_url") or "-", active.get("target") or "-"))
@@ -146,14 +146,14 @@ def doctor(target):
     _add("proxy_port_reachable", port_open, "127.0.0.1:%s" % port)
     hs = {}
     try:
-        hs = proxy_hooks.hook_status()
+        hs = proxy_hooks.hook_status(root)
     except Exception as exc:
         hs = {"error": str(exc)}
     _add("python_sitecustomize_hook", bool(hs.get("sitecustomize_managed")),
          "managed=%s" % (hs.get("sitecustomize_managed") or []), "warning")
-    _add("curl_hook", bool(hs.get("curl_managed") or hs.get("curl_shim")),
-         "curlrc=%s shim=%s" % (hs.get("curl_managed"), hs.get("curl_shim") or "-"),
-         "warning")
+    _add("curl_project_rc", bool(hs.get("curl_project_rc_exists")),
+         "project_curlrc=%s global_managed=%s" % (
+             hs.get("curl_project_rc") or "-", hs.get("curl_managed")), "warning")
     if sys.platform == "win32":
         pac_ok = bool(hs.get("pac_exists"))
         _add("windows_pac", pac_ok, "pac_exists=%s backup=%s" % (pac_ok, hs.get("backup_exists")),
@@ -206,7 +206,7 @@ def run_command(target, argv):
     res = ensure(target)
     if not res.get("ok"):
         return {"ok": False, "error": "AUTOSTART_FAILED", "detail": res}
-    active = proxy_hooks.active_state()
+    active = proxy_hooks.active_state_for(target) or proxy_hooks.active_state()
     env = dict(os.environ)
     env.update(proxy_hooks.proxy_env_map(active))
     try:

@@ -93,7 +93,7 @@ init 之后所有 GET 返回 `CONSTRAINT_NOT_IN_ALLOW`。
 共享同一份状态：`<state_home>/hosts/<sha1(host_key)[:16]>.json`（只存时间戳与 holder，权限 0600）。
 
 - `state_home` 解析顺序：`scope.state_home` > `APF_STATE_HOME` > Windows `%USERPROFILE%\.apf` / POSIX `~/.apf`。
-- 权威判定点只有一个：`probe.do_request` 在 budget / policy 之后、记账之前原子占坑。`core/policy.py` 的 RATE 只是只读预检。
+- 权威判定点只有一个：mproxy 旁路 guard 在 budget / policy 之后、记账之前原子占坑（`runtime_http` 经同一代理，不再有直连 `probe.do_request`）。`core/policy.py` 的 RATE 只是只读预检。
 - 默认快速失败（返回 `RATE` + `retry_after` + `holder`）。排队要显式开启：`scope.rate_limit.queue_wait_seconds = 3`，或 `probe send --queue`，或 burst 路径。
 - 排队实现：锁外 sleep 到可发、锁内重新判定，最多等 `queue_wait_seconds`；不会把窗口让给别的进程插队。
 - 单机语义：不承诺跨机共享；多机并行时每台机器各有一份状态。
@@ -104,13 +104,13 @@ init 之后所有 GET 返回 `CONSTRAINT_NOT_IN_ALLOW`。
 
 - 前置：`scope.concurrency_grant = {"approver": "...", "lanes": 5, "expires_at": <epoch|ISO>, "purpose": "..."}`。
   没有 grant 一律 `CONCURRENCY_GRANT_REQUIRED`；`n > lanes` 一律 `CONCURRENCY_GRANT_EXCEEDED`。AI 不得自批并发。
-- 命令：`probe.py --target T burst --url U --n 5 --window-ms 50`。线程用 `Barrier` 对齐，`ratelimit.reserve_burst()` 一次占 n 个槽位（只校验时间窗，不套 min_gap）。
+- 并发场景由 `ratelimit.reserve_burst()` 一次占 n 个槽位（只校验时间窗，不套 min_gap）；旧 `probe.py burst` 命令已移除。
 - 审计：n 条全部走 `do_request`，逐条落账本，`class=burst`、`grant_id` 可追溯到批准人与到期时间。
 - 扩容：`body.py --target T role add-lane --n 3` 只追加 Worker 槽位，`role_plan_id` 不变，旧 token 继续有效（旧行为是 `spawn-plan --force` 全量作废）。
 
 ## 预算：按意图配额 + 动态追加（v8.3.1 R9；v8.1.x 全局模型已废）
 
-- 2026-12-16 起：每个 intent 有独立 `quota_probes`（默认 200，**硬下限 100**：常规侦察 100–150，利用/验证 150–300，利用链 300+），在 `probe.py` 出口硬拦；低于 100 报 `INTENT_BUDGET_TOO_SMALL`。
+- 2026-12-16 起：每个 intent 有独立 `quota_probes`（默认 200，**硬下限 100**：常规侦察 100–150，利用/验证 150–300，利用链 300+），在 mproxy guard / ledger 出口硬拦；低于 100 报 `INTENT_BUDGET_TOO_SMALL`。
 - 任务书硬闸：`intent dispatch` 强制 `details`≥20 字、`directions`≥3 条独立方向、`acceptance`≥8 字，缺一报 `INTENT_TASKBOOK_INCOMPLETE`。
 - 调度水位：目标 `running+claimable >= 在线 Worker 数 + 2`；宿主只在有空闲 Worker 或队列覆盖不了在线 Worker 数时 `WAKE_PLANNER` 补单，全部 Worker 在忙且队列缓冲足够时返回 `WAIT_WORKER`（不空转催 Planner）；有 claimable 且有 idle Worker 时 `WAKE_WORKER` 只优先唤醒空闲槽位。
 - **整个渗透测试没有总请求数上限**。旧 `mission.budget.max_probes` / `scope.max_probes` / `total_probe_ceiling` / `evidence_fetch_max` 仅保留 `legacy_*` 兼容展示，不再作为全局闸门；`core.Policy` 不再按旧预算拒绝，审计改为按 intent 配额查 `INTENT_BUDGET_EXCEEDED`。
@@ -122,7 +122,7 @@ init 之后所有 GET 返回 `CONSTRAINT_NOT_IN_ALLOW`。
 
 - `unreachable` 是独立 verdict：连接失败、网关 5xx（502/503/504/520-524）、envoy 出口故障都算，**不得**写成 `ruled_out`。
 - `ledger.channel_health(window=20)`：最近 20 条里 unreachable 占比 ≥60%（且样本 ≥5）→ `campaign.tick` 置 `PAUSED_CHANNEL`，停止烧预算。
-- 恢复条件：连续 2 条 200。`PAUSED_CHANNEL` 下只放行 `probe send --channel-check`（GET/HEAD）；`campaign resume` 在 `ok_streak < 2` 时拒绝。
+- 恢复方式：不再使用直连探针。确认目标/代理恢复后，由 Leader/user 执行 `campaign resume` 显式恢复；恢复后给一段短宽限，由真实 mproxy 流量重新计算通道健康窗口。
 - `PAUSED_TIME`（时间盒到点）是独立暂停态；`PAUSED_BUDGET` 已废除（旧状态仅兼容提示 `campaign resume`），不再因全局预算熔断。
 
 ## solo / team 两种角色模式（v8.1.1）

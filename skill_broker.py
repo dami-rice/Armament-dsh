@@ -1076,7 +1076,7 @@ def check_requirements(target, test_class, method="GET", url="", role="",
                      "--kind http --value '%s %s' --write-auth"
                      % (target, method, url))
     if "verifier" in missing:
-        fixes.append("改用 Verifier 角色执行（probe.py --role Verifier ...）或先由 Verifier 复核")
+        fixes.append("改用 Verifier 角色经 mproxy 复核，或先由 Verifier 复核")
     if "two_accounts" in missing:
         fixes.append("准备双账号材料写 %s/idor-roles.json（两个可区分账号/对象）；"
                      "若只是 GET/HEAD 只读基线，可加 --baseline 暂免 two_accounts"

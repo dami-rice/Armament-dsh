@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 import graph  # noqa: E402
-import probe  # noqa: E402
+import runtime_http  # noqa: E402
 
 STATES = ("open", "confirmed", "reported", "fixed", "retested")
 FLOW = {"": {"open"}, "open": {"confirmed", "open"},
@@ -110,9 +110,9 @@ def retest(target, finding_id, by="Verifier", url="", marker="", expect_status=2
     assertion = payload.get("assertion") or {}
     marker = str(marker or assertion.get("marker") or payload.get("marker") or "")
     expect_status = int(assertion.get("expect_status") or expect_status or 200)
-    rec = probe.do_request(target, url, method="GET", note="finding-retest:%s" % fid,
-                           role=by, agent=by, expect_status=expect_status,
-                           rec_class="finding-retest")
+    rec = runtime_http.do_request(target, url, method="GET", note="finding-retest:%s" % fid,
+                                  role=by, agent=by, expect_status=expect_status,
+                                  rec_class="finding-retest")
     body = ""
     rel = str(rec.get("resp") or "")
     if rel:

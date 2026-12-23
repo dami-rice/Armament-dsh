@@ -5,7 +5,7 @@
 <h1 align="center">dsh-armament · DSH 插件</h1>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.7.3-7C3AED?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.7.8-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <a href="../README.md"><b>← 返回 Armament 主文档</b></a>
@@ -15,7 +15,38 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 
 > **免责声明**：本项目（含插件与内置 Armament 框架）仅允许用于已获得明确授权的安全测试、漏洞复现、防御研究与教学靶场；严禁任何未授权扫描、探测、入侵、攻击、数据窃取或破坏行为。使用者应自行确认测试授权与行为合规，因违规或滥用造成的一切后果由使用者自行承担（违规后果自负），项目作者与贡献者不承担任何责任。
 
-> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题；0.7.3 起项目删除前会自动停止该项目仍运行的 mproxy 录制器，解决 Windows 文件占用导致的删除失败。
+> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题；0.7.3 起项目删除前会自动停止该项目仍运行的 mproxy 录制器，解决 Windows 文件占用导致的删除失败；0.7.4 起修复旧目录重定向降级、PAUSED_CHANNEL 通道恢复死锁、多项目代理隔离与工具契约问题；0.7.5 起彻底移除 `probe.py` 直连出口，所有请求统一经 mproxy 并重构通道恢复；0.7.6 起修复 DSH `mission_update` 同步 `scope.json`/`constraints.json` 的方法授权链路；0.7.7 起挂载 `skill-filesystem`/`tool-skill` 修复 Worker 技能加载，禁用 Auto review 逐调用审查阻塞，并补齐 Worker 代理路径上下文与 mproxy 自动启动；0.7.8 起托管 Worker 可省略 `target`（自动绑定本次派单目标、跨目标显式传参 403 `TARGET_SCOPE_MISMATCH`），新增 `worker_prompt.js` 与 `docs/PROMPT_MAP.md`，`armament_worker_run` 支持 `skills` 必读技能参数，并在开发期恢复最小 Node/Python 回归测试（测试文件不随纯净仓库发布）。
+
+## 0.7.8：托管 Worker 目标作用域、提示词单一事实源与回归测试（2026-12-23）
+
+- **目标作用域兜底**：`service.js::resolveCallerTarget()` 对托管 Worker 自动使用派单记录的 `targetPath`；`armament_status` / `armament_intent_brief` / `armament_attach` / `armament_heartbeat` / `armament_record` / `armament_finish` 可省略 `target`，显式传入其他目标返回 403 `TARGET_SCOPE_MISMATCH`；Router 会话绑定逻辑不变。
+- **提示词与技能合同**：新增 `worker_prompt.js` 生成动态任务 prompt；`armament_worker_run` 新增 `skills` 参数（逗号/换行分隔），Router/Worker persona 同步要求先调用 `skill` 工具加载必读技能；`docs/PROMPT_MAP.md` 记录各层提示词唯一维护位置，`prompts/*.md` 标注 `[LEGACY]`。
+- **回归测试（开发期）**：开发期使用 Node 内置测试与 Python unittest 覆盖目标作用域、提示词/技能解析、Worker/Router 工具隔离与 agent 透传，以及 attach/record/finish 的 owner 闸门；按纯净版约定，`tests/` 不随仓库发布，`package.json` 不保留测试脚本，发布包通过 `package.json` 的 `files` 白名单排除 `tests/`。
+- **平台支持**：Windows 为当前正式支持路径（PowerShell + `pwsh`）；POSIX（bash + `proxy.env`）分支已在代码与提示词中提供，但尚未作为正式验收平台。
+
+## 0.7.7：修复 Worker 技能加载、Auto review 阻塞与运行时上下文（2026-12-23）
+
+- **技能目录与工具**：Armament Router/Worker preset 均挂载 `@deepseek-ai/dsh-skill-filesystem` 与 `@deepseek-ai/dsh-tool-skill`；技能库位于 `%USERPROFILE%\.dsh\skills` 真实目录（只保留 8 个：`pengstrike`、`claude-bughunter`、`edusrc`、`edusrc-report`、`edusrc-auto-submit`、`payloader-web-attack-manual`、`butian-report`、`butian-auto-submit`；无软链接），Worker 通过 `skill` 工具加载，不再磁盘搜索 SKILL.md。
+- **Auto review 禁用**：桌面 profile 增加 `auto-review` 禁用行（保留 bundle 可恢复）；`workerPermissionCheck` 拒绝 `preset=auto` 并返回 `denied_auto_review`，旧 Auto 会话自动迁移到完全权限。
+- **任务合同与路径**：`mission_update` 归一 `scope`/hosts/URL/裸域名，支持 `methods` 与 `allowed_writes:true`；Worker 派发上下文补齐目标目录、`proxy-env.ps1`、`proxy.env`、`curlrc`、`capture.py` 精确路径；bootstrap 后二次触发 mproxy 自动启动。
+- **复核指引**：`armament_finding_verify` 明确使用 `repro_summary` 生成 Verifier 独立证据，避免复用 Worker 证据路径。
+
+## 0.7.6：修复 mission_update 方法授权未同步（2026-12-22）
+
+- **DSH 工具参数归一**：`armament_action(mission_update)` 不再把 `scope` 当自由字符串列表；支持 `scope: {hosts, allow_methods}` 与顶层 `hosts`/`allow_methods`，`goals` 支持字符串/对象数组，合法方法大小写归一并拒绝未知方法。
+- **控制台侧兜底**：`dashboard/actions.py::update_mission` 拒绝无可更新字段的空操作，支持 `scope` 结构与字符串 goals，保留未提交的 forbidden，并在修改 `scope.allowed_methods` 时同步 `constraints.json` 中 mission 来源的 method 规则，避免 `method:read_only` 继续拦截 POST。
+- **工具说明同步**：`tools.js` 明确 `allow_methods` 为完整替换列表。
+
+## 0.7.5：彻底移除直连 probe.py，统一经 mproxy 出站（2026-12-22）
+
+- **移除直连出口**：删除 `probe.py` 与 legacy adapter，新增 `runtime_http.py` 并迁移内部调用方；frontier/planner/strategist/body env 与技能 `probe_gate.py` 全部改为项目 mproxy 通道。
+- **通道恢复**：删除 `--channel-check` / `X-APF-Channel-Check` 豁免；`campaign resume` 清理暂停快照并给宽限窗口，由真实 mproxy 流量重建健康度，所有请求重新过 fencing/campaign/policy/限速/配额。
+
+## 0.7.4：修复通道恢复、代理隔离与工具契约问题（2026-12-22）
+
+- **通道恢复**：`probe.py send --channel-check` 跳过角色收据闸门与 intent/配额/watchdog/去重/限速并按只读 GET/HEAD 发送（暂停时 Worker 收据可能已过期，避免 `ROLE_NOT_READY` 恢复死锁）；`capture/guard.py` 在 fencing 前识别 `X-APF-Channel-Check` 仅放行 campaign 的 paused-channel 探针；`campaign.py`/`dal.py`/`v2.py` 展示 `INVALID_STATE` 与真实 channel-check 恢复命令。
+- **代理隔离**：项目级 `~/.apf/active-proxies/<key>.json` 注册与项目内 `curlrc` 取代全局 `~/_curlrc`，避免多项目代理串线；Python/Node/Dashboard 均按目标识别代理与 recorder。
+- **部署与工具契约**：拒绝旧目录降级重定向；`mission_update` 兼容数组/字符串；操作凭据延长至 10 分钟并区分无效/已用/过期；`blocked` 意图支持显式 requeue；finding 复核引导使用 `repro_summary` 生成独立 Verifier 证据。
 
 ## 0.7.3：修复项目删除被 mproxy 文件锁阻塞（2026-12-22）
 
@@ -48,7 +79,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 
 ### 0.7.2 明细：DSH 预算记账口径拆分（2026-12-21）
 
-- **唯一扣配额来源**：`probe-ledger.jsonl` 行新增 `usage_kind`（`actual` / `reported`）；mproxy 旁路写入 `usage_kind=actual`，只有 actual 流量扣减 intent 配额（`used_actual` / `used` / `remaining`）；兼容 `probe.py` 与通用 adapter 也属 actual。
+- **唯一扣配额来源**：`probe-ledger.jsonl` 行新增 `usage_kind`（`actual` / `reported`）；mproxy 旁路写入 `usage_kind=actual`，只有 actual 流量扣减 intent 配额（`used_actual` / `used` / `remaining`）；通用 adapter 也属 actual。
 - **DSH 估算只对照**：`body_api.record_dsh_usage` / `/api/dsh/usage` / 插件 `tools/result` 估算统一写 `usage_kind=reported`，汇总到 `used_reported`，不扣配额、不影响 `remaining`；旧账本 `source=dsh` 行按 reported 兼容识别。
 - **对账告警**：仅有估算无 mproxy 实际流量（`actual_capture_missing`）、或估算高于实际时，生成 `reconcile_warning`，在快照预算、Worker 预算卡、Worker/Planner 简报中提示；正常“实际 > 估算”不误报。
 - **提示词同步**：`tools.js` 与 `prompts/worker.md` 明确“mproxy 实际流量是唯一扣配额来源；`armament_note_usage` 只补 `used_reported` 对照，不替代旁路”；仪表盘与简报改为“实际/估算对照”双栏展示。
@@ -115,7 +146,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 1. 先**完全退出 DSH Desktop**，再在终端安装（或直接用 DSH 插件页安装本地路径 / tarball）：
    ```powershell
    dsh plugin --profile desktop add <npm 包名或本地绝对路径>
-   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.3.tgz
+   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.8.tgz
    ```
 2. 重启 DSH Desktop，进入「Armament 指挥台」会话或打开 Armament 页签。
 3. 首次调用工具/页签时，插件自动复用已有仪表盘或拉起内置仪表盘；无需配置 `frameworkDir` / `pythonPath`。
@@ -268,6 +299,8 @@ npm pack --dry-run --json    # 确认包含 body.py/dashboard/ 与运行兼容�
 
 - 当前实现是可安装、可验证的首版：真实仪表盘快照、全中文视图、工具注册、Worker 派生、按会话绑定项目、宿主条件触发自动派单、带审批的白名单控制动作已打通。
 - 0.5.0 方案 A 已完成单包合并与自动拉起仪表盘；0.6.0 增加面板内版本检查与一键更新（在线覆盖更新需重启 DSH 生效，依赖系统 `tar` 与 GitHub 网络；仓库公开后无需 Token，私有 fork 可配置 `githubToken` 或本机 Git 凭据）；0.6.1 公开仓库、补充免责声明并重写 DSH 专用首页介绍；0.6.2 更新通道改为 GitHub API 优先并保留 raw / codeload 回退；0.7.0 新增更新确认弹窗、CHANGELOG 更新摘要与升级进度反馈。仍依赖目标机器有 Python 3.8+。跨平台便携 Python 运行时（方案 B，真正零系统 Python 依赖）尚未实现，`dashboard_host.js` 已预留 `runtime/<platform>-<arch>/` 候选路径。
+- **平台支持声明（0.7.8）**：Windows 为当前正式支持路径（PowerShell / `pwsh`、`proxy-env.ps1`）；代码与提示词中已提供 POSIX（bash / `proxy.env`）分支，但尚未在 Linux/macOS 上做端到端验收，不作为正式支持平台。
+- 回归测试（开发期）：使用 Node 内置测试与 Python unittest 覆盖 Worker 目标作用域、提示词/技能解析、角色工具隔离与 record/finish owner 闸门；测试文件不随纯净仓库发布，发布包通过 `package.json` 的 `files` 白名单排除 `tests/`。
 - 已在 DSH 0.3.0-rc.4 实测：`Armament 指挥台` / `Armament Worker` 预设挂载、`armament_health` 工具、`armament_worker_run` 派生 Worker、`armament_action` 原生确认弹窗（取消分支不发送写请求）、会话 `Armament` 页签渲染真实快照。
 - 自动派单依赖 DSH 宿主运行和宿主 Schedule 服务；DSH 关闭时不巡检。每会话的自动派单任务本身保留每天一次的兜底触发，若当天队列为空会唤醒一次 Router 做空检查。
 - 完整事件网关（SSE 事件持久化/断线重放、多 Worker 对账、完整投递留痕）、Worker 崩溃/跨进程冷恢复、宿主内 token 换取全链路、原生 approval 深度整合和页面内控制按钮仍属于后续迭代。
@@ -276,7 +309,7 @@ npm pack --dry-run --json    # 确认包含 body.py/dashboard/ 与运行兼容�
 ## Planner 单写者派单（WP-2，2026-12-21）
 
 - **取消 DSH Worker 抢单**：`armament_worker_run` 现在必须显式传 `intent_id`；工具先在 spawn Worker 前调用 `svc.dshAssign` → `POST /api/dsh/assign` → `graph.assign_intent`，在 graph 文件锁内把 `open` 意图原子占为 `running`（`assignment_mode=planner`、`assignment_state=dispatching`），生成 `assignment_id`/`attempt_id`/`fencing_token`，owner 先写占位 `dsh:assigned-<id>`。占用成功即移出待领取池：同一 intent 第二次派发必失败（仅同 `request_id` 幂等重放），`armament_claim` 对 DSH Worker 返回禁用提示，`graph.claim_intent` / legacy `claim-next` / `intent_wait` 永久跳过带 `planner_assignment` 标记的意图；从未被 Planner 派发过的普通 open 意图仍可被旧 CLI claim（兼容不变）。
-- **Worker attach 绑定**：Worker 自检后调用新工具 `armament_attach(intent_id, assignment_id, target)` → `/api/dsh/attach` → `graph.attach_intent`：owner 换成真实 `dsh:<worker>`、`assignment_state=attached`，返回本次 `attempt_id` 与 `fencing_token` 并开始插件 60 秒心跳。`/api/dsh/assign` 响应与 Planner 工具结果都不返回 token；token 只在 `armament_attach` 返回与内存中使用，不写进 worker run 持久化/审计/证据。attach 前任何目标请求被 mproxy 以 `FENCING_REQUIRED`/`STALE_LEASE` 拒绝；attach 后带 `X-APF-Intent`/`X-APF-Attempt`/`X-APF-Fencing` 才放行。
+- **Worker attach 绑定**：Worker 自检后调用新工具 `armament_attach(intent_id, assignment_id, target?)` → `/api/dsh/attach` → `graph.attach_intent`：owner 换成真实 `dsh:<worker>`、`assignment_state=attached`，返回本次 `attempt_id` 与 `fencing_token` 并开始插件 60 秒心跳。自 0.7.8 起托管 Worker 可省略 `target`（自动使用派单记录的目标目录）；显式传入与派单目标不一致会返回 403 `TARGET_SCOPE_MISMATCH`。`/api/dsh/assign` 响应与 Planner 工具结果都不返回 token；token 只在 `armament_attach` 返回与内存中使用，不写进 worker run 持久化/审计/证据。attach 前任何目标请求被 mproxy 以 `FENCING_REQUIRED`/`STALE_LEASE` 拒绝；attach 后带 `X-APF-Intent`/`X-APF-Attempt`/`X-APF-Fencing` 才放行。
 - **隔离而非自动回 open**：已 attach 的 Worker 非 finish 结束/异常/取消/失联 → 调用 `/api/dsh/assignment` `mode=quarantined`：清空 `assignment_id`/`attempt_id`/`fencing_token`，`state=quarantined`，记录 `quarantine_reason/by/at`、`last_assignment_id` 并保留 `planner_assignment` 标记；旧 Worker 的任何迟到请求（带旧 token 或不带 token）均 409 `STALE_LEASE`。`reclaim_orphans`/`reclaim_intent` 跳过 Planner 派单，心跳只刷新存活时间不产生 TTL。spawn 失败或尚未 attach 的 preflight 失败确认未发包 → `mode=open` 安全退回待领取，可重新派发。
 - **attach 超时 watchdog**：`service.js` 为每次派单记录 `spawnDeadline`（默认 180 秒，可在插件配置中通过 `attachTimeoutMs` 覆盖，服务层下限 5000ms）；独立定时器每 15 秒扫描未 attach 的运行的派单，到期后尽力 dispose/interrupt 宿主句柄、run 标 `lost/spawn_attach_timeout`、派单转 `quarantined` 并通知 autoDispatch（`state=spawn_timeout`）。
 - **显式重派**：新增 Router 工具 `armament_assignment_requeue(intent_id, reason, confirm=true)` → `/api/dsh/assignment` `mode=requeue` → `graph.close_assignment`：仅 `quarantined → open`，保留 attempts 历史并记录 requeue 原因/时间；此后旧 `assignment_id` 失效，重新 `armament_worker_run` 会生成全新 assignment/attempt/token。未传 `confirm=true` 或缺少 reason 一律不执行。

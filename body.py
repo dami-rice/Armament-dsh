@@ -446,18 +446,19 @@ def _maybe_autostart_capture(target):
     """技能进入真实目标（共享库内）时自动拉起 mproxy 旁路；失败静默不影响主流程。"""
     try:
         if str(os.environ.get("APF_NO_CAPTURE_AUTOSTART") or "").strip().lower() in ("1", "true", "yes", "on"):
-            return
+            return {"ok": False, "skipped": "APF_NO_CAPTURE_AUTOSTART"}
         t = Path(target).resolve()
         if not (t / "target.json").exists():
-            return
+            return {"ok": False, "skipped": "TARGET_NOT_READY"}
         try:
             t.relative_to(Path(runtime_env.library_root()).resolve())
         except Exception:
-            return
+            return {"ok": False, "skipped": "OUTSIDE_LIBRARY"}
         from capture import autostart
-        autostart.ensure(t)
-    except Exception:
-        pass
+        out = autostart.ensure(t)
+        return out if isinstance(out, dict) else {"ok": True}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def main():
@@ -1315,7 +1316,7 @@ def main():
     fv.add_argument("--name", required=True)
     fr = fsub.add_parser("rollback")
     fr.add_argument("--name", required=True)
-    fsub.add_parser("residue", help="v8.4.2 P2-01：收尾残留核对（夹具/spawn 卡/probe 残留）")
+    fsub.add_parser("residue", help="v8.4.2 P2-01：收尾残留核对（夹具/spawn 卡/残留）")
 
     # v8.1.3 P1-13：资源基线快照 + 事后 diff
     pbl = sub.add_parser("baseline", help="资源基线：capture/diff（读 baseline.yaml）")
@@ -1381,7 +1382,6 @@ def main():
             "app_home": str(runtime_env.app_home()),
             "workspace": ws_root,
             "config_path": str(runtime_env.config_path()),
-            "probe_argv": [PYTHON, str(ROOT / "probe.py")],
             "target": tgt,
             "project": Path(tgt).name if tgt else raw_project,
             "platform": sys.platform,
@@ -1987,6 +1987,12 @@ def main():
                     sidecar_allow_fake=bool(getattr(args, "sidecar_allow_fake", False)),
                     objective=str(getattr(args, "objective", "") or ""),
                     brief=bool(getattr(args, "brief", False)))
+                # bootstrap 可能刚刚写入 target.json/scope.json；入口处的自动拉起早于
+                # target 就绪会直接跳过，因此成功后必须再触发一次，确保新项目立即有
+                # mproxy 与 inventory/proxy-logs/proxy-env.ps1。
+                if isinstance(res, dict) and res.get("ok"):
+                    _cap = _maybe_autostart_capture(args.target)
+                    res["capture_autostart"] = _cap or {}
                 return _print(res, 0 if res.get("ok") else 3)
             if args.mission_cmd == "budget":
                 if int(getattr(args, "budget_set", 0) or 0) > 0:
