@@ -320,7 +320,7 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_preflight',
       host: 'independent',
-      description: `Worker 启动自检上报（必须在 armament_attach 之前调用）：先用你自己的命令执行工具（${process.platform === 'win32' ? 'pwsh' : 'bash'}）验证能读写临时文件；成功传 ok=true，失败/命令工具不可用传 ok=false 与 detail 报错摘要，随后不要 attach（也不要尝试 claim，claim 已禁用），直接结束并由插件把未 attach 的派单退回待领取。`,
+      description: 'Worker 启动自检上报（必须在 armament_attach 之前调用）：先用 armament_exec 执行本地临时文件读写命令（例如 printf ok > "${TMPDIR:-/tmp}/arm-preflight.txt" && cat "${TMPDIR:-/tmp}/arm-preflight.txt" && rm -f "${TMPDIR:-/tmp}/arm-preflight.txt"，不要访问目标）；成功传 ok=true，失败/armament_exec 不可用传 ok=false 与 detail 报错摘要，随后不要 attach（也不要尝试 claim，claim 已禁用），直接结束并由插件把未 attach 的派单退回待领取。',
       parameters: {
         ok: { type: 'boolean', required: true, description: '自检是否通过：命令工具可运行且临时文件读写成功为 true；否则 false。' },
         detail: { type: 'string', description: '自检说明或失败报错摘要（ok=false 时必填）。' },
@@ -352,6 +352,50 @@ export function apply(ctx, config = {}) {
     })
 
     add({
+      name: 'armament_exec',
+      host: 'independent',
+      description: 'Worker 统一命令执行工具（portable POSIX bash）。传入 script（bash 脚本内容）在目标目录执行；runner 自动注入 mproxy 代理、CA 证书和当前派单的 X-APF-Intent/X-APF-Attempt/X-APF-Fencing 请求头，并自动生成临时 curlrc 与 Python requests 租约头注入。因此 curl 可直接写 `curl -sS http://...`，不需要手动 source proxy-env 或手写 -H；禁止在脚本里使用 curl -q、--noproxy、-NoProxy、unset HTTP_PROXY、NO_PROXY=* 等绕过/跳过注入的写法。attach 前仅允许本地自检（目标请求会被 mproxy 以 409 拒绝）。返回 exit code 与输出摘要，完整 stdout/stderr/meta 落盘到目标目录 inventory/exec-logs/<id>/。',
+      parameters: {
+        script: { type: 'string', required: true, description: '要执行的 POSIX bash 脚本内容（UTF-8）；例如 curl -sS http://target/login -o /tmp/login.html && cat /tmp/login.html。脚本工作目录默认为目标目录。' },
+        cwd: { type: 'string', description: '可选：相对目标目录的子目录，默认目标根目录；不允许跳出目标目录。' },
+        timeout_ms: { type: 'integer', description: '可选：超时毫秒，默认 120000，范围 1000-600000。' },
+        target: { type: 'string', description: '可选：目标名称；托管 Worker 省略即可，自动使用本次派单目标；显式传入必须与派单目标一致。' },
+      },
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+      async execute(args, exec) {
+        try {
+          const agent = workerAgentKey(exec)
+          const out = await svc.dshExec({
+            target: args.target || '',
+            sessionId: sessionIdOf(exec),
+            agent,
+            script: args.script ?? '',
+            cwd: args.cwd ?? '',
+            timeoutMs: args.timeout_ms,
+          })
+          const clip = (value, max = 6000) => {
+            const s = String(value ?? '')
+            if (s.length <= max) return s
+            const head = Math.floor(max * 0.65)
+            const tail = max - head
+            return `${s.slice(0, head)}\n…（中间省略 ${s.length - max} 字符）…\n${s.slice(-tail)}`
+          }
+          const lines = [
+            `armament_exec 执行完成（backend=${out.backend}，exit=${out.exit_code}，耗时 ${out.duration_ms}ms${out.timed_out ? '，已超时终止' : ''}${out.ok ? '' : '，失败'}）。`,
+          ]
+          if (out.note) lines.push(out.note)
+          if (out.stdout) lines.push(`stdout:\n${clip(out.stdout)}`)
+          if (out.stderr) lines.push(`stderr:\n${clip(out.stderr)}`)
+          if (out.stdout_truncated || out.stderr_truncated) lines.push('注意：输出超过 8MB 上限，返回与日志中仅保留前 8MB 内容。')
+          lines.push(`完整日志：${out.log_dir}（stdout.log / stderr.log / meta.json）`)
+          return lines.join('\n')
+        } catch (error) {
+          throw new Error(errorText(error))
+        }
+      },
+    })
+
+    add({
       name: 'armament_claim',
       host: 'independent',
       description: '已禁用：DSH Worker 不允许自行 claim/抢单。意图由 Planner 通过 armament_worker_run 原子派发，Worker 启动后只能调用 armament_attach 使用派单返回的 assignment_id 绑定。此工具仅为旧模式兼容入口，调用会返回错误提示。',
@@ -369,7 +413,7 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_attach',
       host: 'independent',
-      description: '绑定 Planner 的派单（替代旧 armament_claim）：必须用任务说明里的 intent_id 与 assignment_id 调用。成功后会返回本次派单的 attempt_id 与 fencing_token，并开始自动心跳。Worker 不得自行 claim/抢单，也不能用别的 assignment_id。',
+      description: '绑定 Planner 的派单（替代旧 armament_claim）：必须用任务说明里的 intent_id 与 assignment_id 调用。成功后会返回本次派单的 attempt_id 与 fencing_token，并开始自动心跳。绑定后统一用 armament_exec 执行命令：代理、CA 与三个租约请求头由 armament_exec 自动注入，无需手动 source proxy-env 或手写 -H。Worker 不得自行 claim/抢单，也不能用别的 assignment_id。',
       parameters: {
         intent_id: { type: 'string', required: true, description: 'Planner 派发的 Armament 意图 id。' },
         assignment_id: { type: 'string', required: true, description: 'armament_worker_run 派单产生的 assignment_id（在任务说明中）。' },
@@ -387,7 +431,7 @@ export function apply(ctx, config = {}) {
             sessionId: sessionIdOf(exec),
           })
           const fenceText = out.fencing_token
-            ? `网关派单凭据：attempt_id=${out.attempt_id}，fencing_token=${out.fencing_token}。之后每条发往目标的 HTTP 请求都必须带请求头 X-APF-Intent: ${out.intent_id}、X-APF-Attempt: ${out.attempt_id}、X-APF-Fencing: ${out.fencing_token}（curl 用 -H "..."；Python requests 用 headers 字典）；缺头或旧派单 token 会被 mproxy 以 409 FENCING_REQUIRED / STALE_LEASE 拒绝。fencing_token 不得写进证据或外传。`
+            ? `网关派单凭据：attempt_id=${out.attempt_id}，fencing_token=${out.fencing_token}。后续统一用 armament_exec 执行命令，它会自动为每条请求注入 X-APF-Intent: ${out.intent_id}、X-APF-Attempt: ${out.attempt_id}、X-APF-Fencing 三个租约头；如果改用原生 shell 手工发包，则必须自行带这三个请求头（curl 用 -H "..."；Python requests 用 headers 字典），缺头或旧派单 token 会被 mproxy 以 409 FENCING_REQUIRED / STALE_LEASE 拒绝。fencing_token 不得写进证据或外传。`
             : ''
           const runtimeLines = []
           if (out.target_path) runtimeLines.push(`目标目录：${out.target_path}`)
@@ -396,9 +440,7 @@ export function apply(ctx, config = {}) {
           if (out.curlrc) runtimeLines.push(`本目标 curlrc：${out.curlrc}`)
           if (out.capture_script) runtimeLines.push(`capture.py：${out.capture_script}`)
           const runtimeText = runtimeLines.length
-            ? `\n运行路径（直接使用，勿搜索旧目录）：\n${runtimeLines.map(line => `- ${line}`).join('\n')}\n- ${process.platform === 'win32'
-              ? `发包前先在同一条 pwsh 命令内执行 . "${out.proxy_env_ps1 || '<目标目录>\\inventory\\proxy-logs\\proxy-env.ps1'}"；curl 用 curl -q -K "${out.curlrc || '<目标目录>\\inventory\\proxy-logs\\curlrc'}"。`
-              : `发包前先在同一条 bash 命令内执行 . "${out.proxy_env_sh || '<目标目录>/inventory/proxy-logs/proxy.env'}"；curl 用 curl -q -K "${out.curlrc || '<目标目录>/inventory/proxy-logs/curlrc'}"。`}`
+            ? `\n运行路径与执行方式（直接使用，勿搜索旧目录）：\n${runtimeLines.map(line => `- ${line}`).join('\n')}\n- 所有命令优先通过 armament_exec 执行（portable POSIX bash）：代理、CA 和本次派单的 X-APF-Intent/X-APF-Attempt/X-APF-Fencing 三头会由 armament_exec 自动注入，无需手动 source proxy-env、无需 curl -q/-K、也无需手写 -H；在 armament_exec 里直接写 curl -sS http://target/... 即可。若改用原生 shell 才需要按上面的路径手动加载 proxy-env 与 curlrc（Windows 用 . "${out.proxy_env_ps1 || '<目标目录>\\inventory\\proxy-logs\\proxy-env.ps1'}"；POSIX 用 . "${out.proxy_env_sh || '<目标目录>/inventory/proxy-logs/proxy.env'}"）。`
             : ''
           return `已绑定 Planner 派单：意图 ${out.intent_id}（目标 ${out.target}，负责人 ${out.owner}，状态 ${out.state}，assignment_id=${out.assignment_id}；实际已用 ${out.used_actual ?? 0}/${out.quota ?? '-'}，估算对照 ${out.used_reported ?? 0} 条不扣配额）。本派单不使用可过期重领的租约；失联/异常会转隔离待确认，需 Planner 显式重派。${fenceText ? `\n${fenceText}` : ''}${runtimeText}`
         } catch (error) {

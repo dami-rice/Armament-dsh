@@ -15,10 +15,12 @@ import { homedir } from 'node:os'
 import { promisify } from 'node:util'
 
 import { DashboardHost, DashboardHostError, PACKAGE_ROOT, defaultArmamentDataDir, resolvePython } from './dashboard_host.js'
+import { executePortableScript, inspectPortableRuntime, PortableExecError } from './portable_exec.js'
+import { hasProxyBypass } from './outbound_policy.js'
 
 const execFileAsync = promisify(execFile)
 
-export const PLUGIN_VERSION = '0.7.8'
+export const PLUGIN_VERSION = '0.8.0'
 export const NORMALIZED_SCHEMA = 'dsh-armament/v1'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
@@ -903,6 +905,7 @@ export class ArmamentService {
       baseUrl: this.baseUrl,
       autoStart: this.autoStartDashboard,
       frameworkDir: this.frameworkDir,
+      dataDir: this.dataDir,
       pythonPath: this.pythonPath,
       workspace: this.workspaceDir,
       port: options.dashboardPort,
@@ -914,6 +917,7 @@ export class ArmamentService {
     this._preparedRoleTargets = new Set()
     this._verifierSessions = new Map()
     this._toolingCache = null
+    this._portableCache = null
     this._targetsCache = { at: 0, value: undefined }
     this._snapshotCache = new Map()
     this._actionRefs = new Map()
@@ -1242,6 +1246,7 @@ export class ArmamentService {
     run.status = nextStatus
     run.stopReason = text(stopReason, 80)
     run.settledAt = Date.now()
+    run.fencingToken = ''
     this._dshWorkerHandles.delete(id)
     void this._saveDshWorkers()
     // A1：Worker 结束/异常死亡后若意图仍停在 running，自动放回 open，避免 owner 锁死。
@@ -1400,9 +1405,13 @@ export class ArmamentService {
 
   _saveDshWorkers() {
     // 串行化写盘，避免 register/settle/cancel 几乎同时触发时旧快照覆盖新快照。
+    // fencingToken 仅保存在内存中供 armament_exec 注入，绝不写入 dsh-workers.json。
     const payload = JSON.stringify({
       version: 1,
-      workers: [...this._dshWorkers.values()].slice(-MAX_DSH_WORKER_RUNS),
+      workers: [...this._dshWorkers.values()].slice(-MAX_DSH_WORKER_RUNS).map((run) => {
+        const { fencingToken, ...safe } = run || {}
+        return safe
+      }),
     }, null, 2)
     const next = this._dshWorkersSave.catch(() => {}).then(async () => {
       try {
@@ -1899,6 +1908,59 @@ export class ArmamentService {
     return result
   }
 
+  /** 读取当前目标 mproxy 的 recorder.json；只返回运行中的状态。 */
+  _readRecorderState(targetPath) {
+    try {
+      const file = join(resolve(String(targetPath || '')), 'inventory', 'proxy-logs', 'recorder.json')
+      const state = JSON.parse(readFileSync(file, 'utf8'))
+      if (state && state.status === 'running' && Number(state.port) > 0) return state
+    } catch {}
+    return null
+  }
+
+  /** 检查并缓存 portable 运行时（bash + python + mitmdump）。 */
+  async _portableRuntime({ force = false } = {}) {
+    const key = `${this.frameworkDir}|${this.dataDir}|${this.pythonPath || ''}`
+    const now = Date.now()
+    if (!force && this._portableCache && this._portableCache.key === key && now - this._portableCache.at < 30000) {
+      return this._portableCache.value
+    }
+    let knownPython = ''
+    try {
+      const tooling = await this._resolveTooling(this.workspaceDir)
+      knownPython = tooling.python || ''
+    } catch {}
+    const value = await inspectPortableRuntime({
+      frameworkDir: this.frameworkDir,
+      dataDir: this.dataDir,
+      pythonPath: this.pythonPath,
+      env: process.env,
+      knownPython,
+      verifyVersion: this.verifyPythonVersion,
+    })
+    this._portableCache = { key, at: now, value }
+    return value
+  }
+
+  /** 返回 portable 执行层健康状态（供排查/自检；不启动任何进程）。 */
+  async portableStatus() {
+    const runtime = await this._portableRuntime({ force: true })
+    return {
+      ok: runtime.ok,
+      backend: 'portable',
+      bash: runtime.bash?.path || '',
+      bash_kind: runtime.bash?.kind || '',
+      bash_source: runtime.bash?.source || '',
+      python: runtime.python || '',
+      mitmdump: runtime.mitmdump || '',
+      missing: runtime.missing || [],
+      roots: runtime.roots || [],
+      message: runtime.ok
+        ? 'portable 运行时完整：便携 bash、Python、mitmdump 均可用。'
+        : `portable 运行时不完整，缺少：${(runtime.missing || []).join('、') || '未知'}；请运行 scripts/install-portable-runtime.ps1 或设置 ARMAMENT_PORTABLE_RUNTIME。`,
+    }
+  }
+
   /** 目标目录与旁路代理/采集脚本的精确路径，供 Worker 直接加载，避免自行搜索。 */
   _targetRuntimeInfo(target) {
     const root = text(typeof target === 'object' ? target?.path : target, 1000).trim()
@@ -1943,6 +2005,7 @@ export class ArmamentService {
         pythonPath: this.pythonPath,
         env: process.env,
         frameworkDir: this.frameworkDir,
+        dataDir: this.dataDir,
         verifyVersion: this.verifyPythonVersion,
       })
       python = resolved.python
@@ -2535,6 +2598,7 @@ export class ArmamentService {
     run.targetPath = resolved.path
     if (result?.intent_id || id) run.intentId = text(result?.intent_id ?? id, 120)
     run.attemptId = text(result?.attempt_id ?? '', 160)
+    run.fencingToken = text(result?.fencing_token ?? '', 200)
     void this._saveDshWorkers()
     this._startDshHeartbeatTimer()
     return {
@@ -2554,6 +2618,105 @@ export class ArmamentService {
       used_reported: num(result.used_reported, 0),
       reconcile_warning: text(result.reconcile_warning ?? '', 500),
       message: text(result.message ?? '', 300),
+    }
+  }
+
+  /** 便携 Worker 统一执行入口：自动注入 mproxy 代理、CA 与当前派单租约头。 */
+  async dshExec({ target = '', sessionId, agent, script = '', cwd = '', timeoutMs = 120000 } = {}) {
+    const worker = this.cleanDshAgent(agent)
+    const run = this._findDshWorkerRun({ sessionId, agent: worker })
+    if (!run || run.status !== 'running') {
+      throw new BridgeError('WORKER_NOT_FOUND', '未找到当前运行中的托管 Worker 派单记录；armament_exec 只能由已派发的 Worker 调用。', 409)
+    }
+    if (!run.targetPath || !existsSync(run.targetPath)) {
+      throw new BridgeError('TARGET_NOT_FOUND', '当前派单目标目录不存在，无法执行 armament_exec。', 404)
+    }
+    if (String(target || '').trim()) {
+      const resolved = await this.resolveCallerTarget(target, { sessionId, agent: worker })
+      const same = process.platform === 'win32'
+        ? resolve(resolved.path).toLowerCase() === resolve(run.targetPath).toLowerCase()
+        : resolve(resolved.path) === resolve(run.targetPath)
+      if (!same) {
+        throw new BridgeError('TARGET_SCOPE_MISMATCH', `armament_exec 的目标 ${resolved.name} 与当前派单目标 ${run.target} 不一致，拒绝执行。`, 403)
+      }
+    }
+    const scriptText = String(script ?? '')
+    if (!scriptText.trim()) {
+      throw new BridgeError('INVALID_PARAMS', 'script 不能为空。', 400)
+    }
+    if (hasProxyBypass(scriptText)) {
+      throw new BridgeError('PROXY_BYPASS_DENIED', '检测到绕过代理的写法（--noproxy / -NoProxy / 清空代理变量 / NO_PROXY=*）；armament_exec 已自动注入代理与租约头，删除绕过参数后重试。', 400)
+    }
+    const attached = run.assignmentState === 'attached'
+    if (attached && !(run.fencingToken && run.attemptId && run.intentId)) {
+      throw new BridgeError('FENCING_TOKEN_UNAVAILABLE', '当前派单缺少内存中的 fencing 凭据（插件重启或旧版本 attach）；请重新调用 armament_attach 获取凭据后再执行目标请求，或联系 Planner 重派。', 409)
+    }
+
+    // 确保 mproxy 可用；如果尚未启动则由插件自动拉起（使用 project 配置的 Python）。
+    let proxyInfo = this._outboundProxyInfo(run.targetPath)
+    let recorder = this._readRecorderState(run.targetPath)
+    if (!proxyInfo.activeProxyForTarget || !proxyInfo.activeProxyPort || !recorder) {
+      try {
+        const tooling = await this._resolveTooling(this.workspaceDir)
+        const captureScript = join(this.frameworkDir, 'capture.py')
+        await this._runTool(
+          tooling.python,
+          [captureScript, '--target', run.targetPath, 'ensure', '--no-system-hooks'],
+          this.projectTimeoutMs,
+          { cwd: run.targetPath, code: 'CAPTURE_AUTOSTART_FAILED', label: 'mproxy 自动启动失败' },
+        )
+      } catch (error) {
+        throw new BridgeError('MPROXY_UNAVAILABLE', `无法为当前目标启动 mproxy：${errorText(error)}`, 503)
+      }
+      proxyInfo = this._outboundProxyInfo(run.targetPath)
+      recorder = this._readRecorderState(run.targetPath)
+      if (!proxyInfo.activeProxyForTarget || !proxyInfo.activeProxyPort || !recorder) {
+        throw new BridgeError('MPROXY_UNAVAILABLE', 'mproxy 未处于运行状态，无法执行需要旁路采集的目标命令。', 503)
+      }
+    }
+
+    const runtime = await this._portableRuntime()
+    if (!runtime.ok) {
+      throw new BridgeError('PORTABLE_RUNTIME_INCOMPLETE', `portable 运行时不可用：缺少 ${(runtime.missing || []).join('、') || 'bash/python/mitmdump'}；请运行 scripts/install-portable-runtime.ps1 安装便携运行时。`, 503)
+    }
+
+    const proxyUrl = `http://${recorder.host || '127.0.0.1'}:${Math.floor(Number(recorder.port))}`
+    const caCert = recorder.ca_cert && existsSync(recorder.ca_cert) ? recorder.ca_cert : ''
+    const headers = attached
+      ? {
+          'X-APF-Intent': run.intentId,
+          'X-APF-Attempt': run.attemptId,
+          'X-APF-Fencing': run.fencingToken,
+        }
+      : {}
+    let out
+    try {
+      out = await executePortableScript({
+        runtime,
+        script: scriptText,
+        cwd,
+        targetPath: run.targetPath,
+        proxy: { proxyUrl, caCert },
+        headers,
+        timeoutMs,
+        frameworkDir: this.frameworkDir,
+        env: process.env,
+        platform: process.platform,
+      })
+    } catch (error) {
+      if (error instanceof PortableExecError) {
+        throw new BridgeError(error.code || 'PORTABLE_EXEC_FAILED', error.message, error.status || 400)
+      }
+      throw error
+    }
+    return {
+      ...out,
+      target: run.target,
+      intent_id: run.intentId || '',
+      attached,
+      note: attached
+        ? ''
+        : '当前派单尚未 attach：已注入 mproxy 代理但未注入租约头，仅适合本地自检命令；发往目标的请求会被 mproxy 拒绝（409 FENCING_REQUIRED）。请先调用 armament_attach。',
     }
   }
 

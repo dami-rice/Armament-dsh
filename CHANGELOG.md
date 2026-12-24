@@ -1,3 +1,12 @@
+## DSH 插件 0.8.0：Portable 执行层 armament_exec、自动代理/租约头注入（2026-12-23）
+
+- **统一执行入口 `armament_exec`**：新增 `portable_runtime.js`、`portable_exec.js`，Worker 只写 POSIX bash 脚本，由便携 bash（Git for Windows/MSYS2）执行；`service.js::dshExec` 自动校验派单/目标作用域、拒绝代理绕过、确保当前目标 mproxy 已启动（`capture.py ensure --no-system-hooks`），并注入 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`、CA 证书与 `X-APF-Intent`/`X-APF-Attempt`/`X-APF-Fencing` 三个租约头（curl 用一次性临时 curlrc，Python requests 用临时 sitecustomize）。Worker preset 移除原生 `tool-pwsh`/`tool-bash`，`worker_prompt.js` 与 `cordis.patch.yml` 同步改为强制 `armament_exec` 契约。
+- **运行时发现与安装脚本**：新增 `scripts/install-portable-runtime.ps1`（无需管理员权限，自动探测 Git for Windows 与带 mitmdump 的 venv，默认 junction 到 `%USERPROFILE%\.dsh\armament\runtime\win32-x64`，检查 bash/python/mitmdump 后写 `runtime.json`）；`dashboard_host.js` 的 Python 探测支持 dataDir/runtimeDirs；`capture/recorder.py` 的 `_mitmdump` 支持 venv `Scripts`/`bin` 同目录与父目录候选。
+- **修复 loopback 代理豁免**：`capture/proxy_hooks.py` 不再把 `localhost/127.0.0.1/::1` 加入 `NO_PROXY`；`proxy_env_map` 与 curlrc 强制 `NO_PROXY=""`、`noproxy=""`，防止映射到本机端口的便携目标绕过 mproxy；`ssl-no-revoke` 仅在 Windows 写入。`outbound_policy.js` 导出 `hasProxyBypass()` 并扩展拦截 `NO_PROXY=`、清空代理变量、`--proxy ""` 等绕过写法。
+- **租约凭据内存化**：`service.js::dshAttach` 将 `fencing_token` 保存在运行中 Worker 内存对象；`_saveDshWorkers()` 持久化前剔除，`settleDshWorker` 时清空；插件重启后旧记录不再带凭据，需重新 attach 或由 Planner 重派。
+- **超时与日志安全**：`portable_exec.js` 用 GNU `timeout -k 2` 杀命令进程组（Node 侧 `taskkill /T /F` 兜底），解决 Windows `taskkill` 在 MSYS fork 竞态下漏杀 `sleep.exe` 的问题；stdout/stderr 摘要落盘 `inventory/exec-logs/<id>/` 前脱敏令牌，`meta.json` 不存脚本正文与令牌；`X-APF-Fencing` 在 mproxy 转发上游前剥离。
+- **文档与验证**：新增 `docs/PORTABLE.md`（安装、runtime 布局、`armament_exec` 用法、安全边界、排障）；`docs/PROMPT_MAP.md`、`docs/DSH_PLUGIN.md`、`package.json`、`PLUGIN_VERSION` 对齐 `0.8.0`。开发期验证：JS 语法与 Python compileall 通过、Node 回归 12/12、Python 回归 3/3、portable 冒烟（真实 Git Bash + venv）通过、真实 mproxy + 本地 mock 的端到端验证通过（curl/Python requests 都经 mproxy、flows/probe-ledger 记账、未 attach 409、`--noproxy` 400、日志无令牌）。
+
 ## DSH 插件 0.7.8：Worker 目标作用域兜底、提示词单一事实源与回归测试（2026-12-23）
 
 - **托管 Worker target 作用域兜底**：`service.js` 新增 `resolveCallerTarget()`；托管 Worker 调用 `armament_status` / `armament_intent_brief` / `armament_attach` / `armament_heartbeat` / `armament_record` / `armament_finish` 时可省略 `target`，自动使用本次派单记录的目标目录（不再走 Router 会话绑定而报 `NO_SESSION_PROJECT`）；显式传入不同目标返回 403 `TARGET_SCOPE_MISMATCH`；Router / 非托管调用保持原会话绑定逻辑。`tools.js` 将调用方 `agent` 透传给服务层。

@@ -111,11 +111,18 @@ def _apf_apply():
         proxy = state.get("proxy_url") or ("http://%s:%d" % (host, port))
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             _apf_os.environ[k] = proxy
-        no_proxy = "localhost,127.0.0.1,::1"
+        # 不再自动豁免 localhost/127.0.0.1：否则目标端口映射到本机的本地靶场
+        # 会绕过 mproxy，flows/ledger 无记录。仅保留用户显式配置的非回环例外。
         existing = str(_apf_os.environ.get("NO_PROXY") or "")
+        kept = []
         for part in existing.split(","):
-            if part.strip() and part.strip() not in no_proxy:
-                no_proxy += "," + part.strip()
+            item = part.strip()
+            low = item.lower()
+            if not item or low == "*" or low in ("localhost", "::1", "0.0.0.0") or low.startswith("127."):
+                continue
+            if item not in kept:
+                kept.append(item)
+        no_proxy = ",".join(kept)
         _apf_os.environ["NO_PROXY"] = no_proxy
         _apf_os.environ["no_proxy"] = no_proxy
         ca = state.get("ca_cert") or ""
@@ -216,7 +223,7 @@ def proxy_env_map(state):
         "APF_CAPTURE_PROXY_FIXED": "1",
         "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "ALL_PROXY": proxy,
         "http_proxy": proxy, "https_proxy": proxy, "all_proxy": proxy,
-        "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
+        "NO_PROXY": "", "no_proxy": "",
         "NODE_USE_ENV_PROXY": "1",
     }
     if ca:
@@ -260,8 +267,9 @@ def _curl_block(state):
     ca = _posix(state.get("ca_cert") or "")
     lines = [CURL_BEGIN,
              'proxy = "http://%s:%d"' % (host, port),
-             'noproxy = "localhost,127.0.0.1,::1"',
-             'ssl-no-revoke']
+             'noproxy = ""']
+    if sys.platform == "win32":
+        lines.append('ssl-no-revoke')
     if ca:
         lines.append('cacert = "%s"' % ca)
     lines.append(CURL_END)
@@ -374,8 +382,9 @@ def _curl_rc_project_text(state):
     ca = _posix(state.get("ca_cert") or "")
     lines = ["# APF capture proxy for this target (managed by capture.py)",
              'proxy = "http://%s:%d"' % (host, port),
-             'noproxy = "localhost,127.0.0.1,::1"',
-             'ssl-no-revoke']
+             'noproxy = ""']
+    if sys.platform == "win32":
+        lines.append('ssl-no-revoke')
     if ca:
         lines.append('cacert = "%s"' % ca)
     return "\n".join(lines) + "\n"

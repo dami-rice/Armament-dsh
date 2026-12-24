@@ -14,6 +14,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import net from 'node:net'
+import { pythonCandidatesInRoot, runtimeRoots } from './portable_runtime.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -35,33 +36,27 @@ export function defaultArmamentDataDir(env = process.env) {
   return join(homedir(), '.dsh', 'armament')
 }
 
-/** 未来方案 B 的便携 Python 运行时候选位置（当前不存在则自动跳过）。 */
-export function bundledPythonCandidates(root = PACKAGE_ROOT) {
-  const arch = process.arch
-  const platform = process.platform
-  const candidates = []
-  if (platform === 'win32') {
-    candidates.push(
-      join(root, 'runtime', `win32-${arch}`, 'python.exe'),
-      join(root, 'runtime', 'win32-x64', 'python.exe'),
-      join(root, 'runtime', 'python', 'python.exe'),
-      join(root, 'runtime', 'python.exe'),
-    )
-  } else if (platform === 'darwin') {
-    candidates.push(
-      join(root, 'runtime', `darwin-${arch}`, 'bin', 'python3'),
-      join(root, 'runtime', 'darwin-arm64', 'bin', 'python3'),
-      join(root, 'runtime', 'darwin-x64', 'bin', 'python3'),
-      join(root, 'runtime', 'python', 'bin', 'python3'),
-    )
-  } else {
-    candidates.push(
-      join(root, 'runtime', `linux-${arch}`, 'bin', 'python3'),
-      join(root, 'runtime', 'linux-x64', 'bin', 'python3'),
-      join(root, 'runtime', 'python', 'bin', 'python3'),
-    )
+/** 便携运行时 Python 候选位置：包内 runtime、数据目录 runtime 与显式额外目录。 */
+export function bundledPythonCandidates(root = PACKAGE_ROOT, extra = {}) {
+  let dataDir = ''
+  let extraRoots = []
+  if (typeof extra === 'string') dataDir = extra
+  else if (Array.isArray(extra)) extraRoots = extra
+  else if (extra && typeof extra === 'object') {
+    dataDir = String(extra.dataDir || '')
+    extraRoots = Array.isArray(extra.extraRoots) ? extra.extraRoots : []
   }
-  return candidates
+  const roots = [
+    ...runtimeRoots({ frameworkDir: root, dataDir }),
+    ...extraRoots.map(value => String(value || '').trim()).filter(Boolean),
+  ]
+  const out = []
+  for (const base of roots) {
+    for (const candidate of pythonCandidatesInRoot(base, process.platform)) {
+      if (!out.includes(candidate)) out.push(candidate)
+    }
+  }
+  return out
 }
 
 function parsePythonVersion(output) {
@@ -99,9 +94,9 @@ async function probePython(candidate, { timeoutMs = 5000, verifyVersion = true, 
  *
  * verifyVersion=false 仅用于单测里用 Node 充当假 Python 的注入场景。
  */
-export async function resolvePython({ pythonPath = '', env = process.env, frameworkDir = PACKAGE_ROOT, verifyVersion = true } = {}) {
+export async function resolvePython({ pythonPath = '', env = process.env, frameworkDir = PACKAGE_ROOT, dataDir = '', runtimeDirs = [], verifyVersion = true } = {}) {
   const explicit = String(pythonPath || env.ARMAMENT_PYTHON || '').trim()
-  const bundled = bundledPythonCandidates(frameworkDir)
+  const bundled = bundledPythonCandidates(frameworkDir, { dataDir, extraRoots: runtimeDirs })
   const system = process.platform === 'win32' ? ['python', 'python3', 'py'] : ['python3', 'python']
   const seen = new Set()
   const candidates = []
@@ -188,6 +183,7 @@ export class DashboardHost {
     this.baseUrl = stripTrailingSlash(options.baseUrl || 'http://127.0.0.1:8799')
     this.autoStart = options.autoStart === true
     this.frameworkDir = resolve(options.frameworkDir || PACKAGE_ROOT)
+    this.dataDir = options.dataDir ? resolve(String(options.dataDir)) : ''
     this.pythonPath = String(options.pythonPath || '').trim()
     this.env = options.env || process.env
     this.workspace = resolve(options.workspace || join(defaultArmamentDataDir(this.env), 'workspace'))
@@ -256,7 +252,7 @@ export class DashboardHost {
     }
     let pythonInfo
     try {
-      pythonInfo = await resolvePython({ pythonPath: this.pythonPath, env: this.env, frameworkDir: this.frameworkDir })
+      pythonInfo = await resolvePython({ pythonPath: this.pythonPath, env: this.env, frameworkDir: this.frameworkDir, dataDir: this.dataDir })
     } catch (error) {
       throw new DashboardHostError('PYTHON_NOT_FOUND', error.message, 500)
     }

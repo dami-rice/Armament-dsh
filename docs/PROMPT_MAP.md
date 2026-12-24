@@ -33,10 +33,19 @@
 
 - `buildWorkerTaskPrompt()` 会渲染为「必读技能（开始测试前必须逐个调用 skill 工具加载）」；Worker persona 同步要求先加载再测试。
 
+## 执行契约（0.8.0+）
+
+- Worker 不直接使用宿主 `pwsh`/`bash`；所有 shell 命令通过 `armament_exec` 执行。
+- `armament_exec` 运行在 portable POSIX bash 中，自动注入当前项目 mproxy 代理、CA 与三个租约请求头；
+  Worker 提示词与工具说明必须保持一致：不要求手动 `source proxy-env`，禁止 `curl -q`、`--noproxy`、
+  `-NoProxy`、`NO_PROXY=*` 或清空代理变量。
+- 细节见 `docs/PORTABLE.md`。
+
 ## 平台支持
 
-- **Windows 为正式支持路径**：Worker 使用 `pwsh`，加载 `inventory/proxy-logs/proxy-env.ps1`。
-- POSIX（bash + `proxy.env`）已在 `worker_prompt.js` 与 `cordis.patch.yml` 中提供分支，但尚未作为正式验收平台；修改时至少保持 `worker_prompt.js` 的 `platform` 参数可测试。
+- **Windows 10/11 x64 为当前正式支持平台**：控制面运行在宿主；Worker 通过 `armament_exec` 使用 Git for Windows/MSYS2 便携 bash。
+- macOS/Linux 的 portable 运行时尚未作为发行物提供；控制面与 Worker 仍可通过显式 `ARMAMENT_PORTABLE_RUNTIME` 指向本机 POSIX runtime 做开发验证。
+- 修改平台相关逻辑时保持 `portable_runtime.js` 的 `platform`/`arch` 参数纯函数可测试。
 
 ## 修改提示词时的检查清单
 

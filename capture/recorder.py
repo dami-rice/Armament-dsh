@@ -98,10 +98,15 @@ def _mitmdump():
     env_exe = str(os.environ.get("APF_MITMDUMP") or "").strip()
     if env_exe and Path(env_exe).exists():
         return env_exe
-    for name in ("mitmdump.exe", "mitmdump"):
-        p = Path(sys.executable).with_name(name)
-        if p.exists():
-            return str(p)
+    # 便携运行时可能是 venv：python 在 Scripts/ 或 bin/，mitmdump 位于同目录或
+    # sys.prefix 的 Scripts/bin 下；同时保留旧布局（与解释器同目录）。
+    exe_dir = Path(sys.executable).parent
+    dirs = [exe_dir, exe_dir / "Scripts", exe_dir / "bin", exe_dir.parent / "Scripts", exe_dir.parent / "bin"]
+    for d in dirs:
+        for name in ("mitmdump.exe", "mitmdump"):
+            p = d / name
+            if p.exists():
+                return str(p)
     return shutil.which("mitmdump") or ""
 
 

@@ -5,7 +5,7 @@
 <h1 align="center">dsh-armament · DSH 插件</h1>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.7.8-7C3AED?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.8.0-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <a href="../README.md"><b>← 返回 Armament 主文档</b></a>
@@ -15,7 +15,15 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 
 > **免责声明**：本项目（含插件与内置 Armament 框架）仅允许用于已获得明确授权的安全测试、漏洞复现、防御研究与教学靶场；严禁任何未授权扫描、探测、入侵、攻击、数据窃取或破坏行为。使用者应自行确认测试授权与行为合规，因违规或滥用造成的一切后果由使用者自行承担（违规后果自负），项目作者与贡献者不承担任何责任。
 
-> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题；0.7.3 起项目删除前会自动停止该项目仍运行的 mproxy 录制器，解决 Windows 文件占用导致的删除失败；0.7.4 起修复旧目录重定向降级、PAUSED_CHANNEL 通道恢复死锁、多项目代理隔离与工具契约问题；0.7.5 起彻底移除 `probe.py` 直连出口，所有请求统一经 mproxy 并重构通道恢复；0.7.6 起修复 DSH `mission_update` 同步 `scope.json`/`constraints.json` 的方法授权链路；0.7.7 起挂载 `skill-filesystem`/`tool-skill` 修复 Worker 技能加载，禁用 Auto review 逐调用审查阻塞，并补齐 Worker 代理路径上下文与 mproxy 自动启动；0.7.8 起托管 Worker 可省略 `target`（自动绑定本次派单目标、跨目标显式传参 403 `TARGET_SCOPE_MISMATCH`），新增 `worker_prompt.js` 与 `docs/PROMPT_MAP.md`，`armament_worker_run` 支持 `skills` 必读技能参数，并在开发期恢复最小 Node/Python 回归测试（测试文件不随纯净仓库发布）。
+> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题；0.7.3 起项目删除前会自动停止该项目仍运行的 mproxy 录制器，解决 Windows 文件占用导致的删除失败；0.7.4 起修复旧目录重定向降级、PAUSED_CHANNEL 通道恢复死锁、多项目代理隔离与工具契约问题；0.7.5 起彻底移除 `probe.py` 直连出口，所有请求统一经 mproxy 并重构通道恢复；0.7.6 起修复 DSH `mission_update` 同步 `scope.json`/`constraints.json` 的方法授权链路；0.7.7 起挂载 `skill-filesystem`/`tool-skill` 修复 Worker 技能加载，禁用 Auto review 逐调用审查阻塞，并补齐 Worker 代理路径上下文与 mproxy 自动启动；0.7.8 起托管 Worker 可省略 `target`（自动绑定本次派单目标、跨目标显式传参 403 `TARGET_SCOPE_MISMATCH`），新增 `worker_prompt.js` 与 `docs/PROMPT_MAP.md`，`armament_worker_run` 支持 `skills` 必读技能参数；0.8.0 起新增 portable 执行层 `armament_exec`，Worker 统一用便携 POSIX bash 执行脚本，自动注入 mproxy 代理/CA/三个租约头，移除原生 `tool-pwsh`/`tool-bash`，修复 loopback `NO_PROXY` 绕过，并提供 `scripts/install-portable-runtime.ps1` 与 `docs/PORTABLE.md`。
+
+## 0.8.0：Portable 执行层 armament_exec（2026-12-23）
+
+- **统一执行入口**：新增 `armament_exec(script, cwd?, timeout_ms?, target?)`，底层用便携 Git Bash/MSYS bash 执行 POSIX 脚本；`service.js::dshExec` 自动绑定当前 Worker 派单目标、拒绝 `--noproxy`/清空代理等绕过、必要时 `capture.py ensure --no-system-hooks` 拉起项目 mproxy，并自动注入代理、CA 与 `X-APF-Intent`/`X-APF-Attempt`/`X-APF-Fencing`（curl 临时 curlrc，Python requests 临时 sitecustomize）。Worker 不再需要手工 `source proxy-env` 或写 `-H`。
+- **Worker preset 收口**：`cordis.patch.yml` 移除 Worker 的 `tool-pwsh`/`tool-bash`，`worker_prompt.js` 与工具说明统一要求先 `armament_exec` 本地自检 → `armament_preflight` → `armament_attach` → `armament_exec` 执行所有命令 → `armament_finish`。
+- **便携运行时**：新增 `portable_runtime.js`、`portable_exec.js` 与 `scripts/install-portable-runtime.ps1`；安装到 `%USERPROFILE%\.dsh\armament\runtime\win32-x64`（默认 junction，无需管理员权限，不改系统 PATH/PAC/证书），自动探测 Git for Windows 与带 mitmdump 的 venv；运行时缺失返回 `PORTABLE_RUNTIME_INCOMPLETE` 并提示安装脚本。
+- **安全与稳定性**：`capture/proxy_hooks.py` 不再豁免 `localhost/127.0.0.1/::1`，curlrc/环境强制 `NO_PROXY=""`；fencing token 仅保存在进程内存、不落 `dsh-workers.json`；mproxy 转发上游前剥离 `X-APF-Fencing`；`portable_exec.js` 用 GNU `timeout -k 2` + Node `taskkill` 兜底杀进程树；日志落盘前脱敏令牌。
+- **验证与文档**：`docs/PORTABLE.md` 说明安装、脚本示例、409/400 排障与安全边界；开发期真实 Git Bash + venv + mproxy 端到端验证通过（curl/Python requests 均经 mproxy、预算按 actual 记账、未 attach 409、绕过 400、无令牌泄漏）。
 
 ## 0.7.8：托管 Worker 目标作用域、提示词单一事实源与回归测试（2026-12-23）
 

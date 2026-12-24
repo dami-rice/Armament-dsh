@@ -37,9 +37,12 @@ const BYPASS_RE = new RegExp(
     '--noproxy(?:\\s+|=)["\']?(?:\\*|[^\\s"\']+)',
     '(?:^|\\s)-NoProxy\\b',
     '(?:Remove-Item|ri|del)\\s+(?:Env:)?(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)\\b',
-    'unset\\s+(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)\\b',
+    '\\b(?:unset|env\\s+-u)\\s+(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|NO_PROXY|no_proxy)\\b',
     '\\$env:NO_PROXY\\s*=\\s*["\']\\*["\']',
-    '(?:^|\\s)NO_PROXY\\s*=\\s*["\']?\\*',
+    '(?:^|[\\s;])(?:NO_PROXY|no_proxy)\\s*=',
+    // 把代理变量/代理参数显式置空（armament_exec 已自动注入，无需也不允许覆盖）
+    '(?:^|[\\s;])(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)=(?:\\s|["\']{2}|[;&|]|$)',
+    '(?:^|\\s)(?:--proxy|-x)(?:\\s+|=)(?:["\']{2}|(?=[\\s;]|$))',
   ].join('|'),
   'i',
 )
@@ -110,6 +113,11 @@ export function extractUrls(text) {
     if (url && !out.includes(url)) out.push(url)
   }
   return out
+}
+
+/** Whether text contains an explicit proxy-bypass pattern. */
+export function hasProxyBypass(text) {
+  return BYPASS_RE.test(String(text || ''))
 }
 
 /** Whether a URL host[:port] falls inside the target scope list. */
