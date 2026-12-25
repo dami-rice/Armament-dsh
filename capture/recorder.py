@@ -387,11 +387,140 @@ def prepare_addon_snapshot(target):
     return snap_cap / "mitm_addon.py"
 
 
+def cleanup_inactive_addon_snapshots(target, keep=None, min_age_seconds=3600, dry_run=False):
+    """清理 <target>/inventory/proxy-logs/mitm-addon-snapshot/ 下不被当前引用且已过保留期的旧快照目录。
+
+    安全与兼容契约：
+    - 只处理 mitm-addon-snapshot 目录的直接子目录（跳过普通文件、符号链接、Windows junction）；
+    - 始终保护 recorder.json 里 "addon" 指向的快照目录（祖先包含匹配）与 keep 显式传入的路径；
+    - min_age_seconds 默认 3600（1 小时），避免误删刚创建/仍在启动中的并发快照；
+    - dry_run=True 只把待删目录列入 removed 而不实际删除；
+    - 任何单个目录清理失败只记入 failed（result["ok"]=False），绝不向外抛异常影响已启动的 mproxy。
+    """
+    import stat as _stat
+
+    root = Path(_target_dir(target)).resolve()
+    base = root / "inventory" / "proxy-logs" / "mitm-addon-snapshot"
+    result = {
+        "ok": True,
+        "base": str(base),
+        "removed": [],
+        "failed": [],
+        "kept_active": [],
+        "kept_explicit": [],
+        "kept_recent": [],
+        "kept_skipped": [],
+        "dry_run": bool(dry_run),
+    }
+
+    def _is_within(child_path, parent_path):
+        if not child_path or not parent_path:
+            return False
+        try:
+            return os.path.commonpath([str(child_path), str(parent_path)]) == str(parent_path)
+        except ValueError:
+            return False
+
+    try:
+        if not base.exists() and not base.is_symlink():
+            return result
+        base_res = base.resolve()
+        if base.is_symlink() or os.path.isjunction(str(base)) or not _is_within(base_res, root):
+            result["kept_skipped"].append({"path": str(base), "reason": "unsafe_snapshot_base"})
+            result["ok"] = False
+            return result
+        if not base_res.is_dir():
+            return result
+    except OSError as exc:
+        result["failed"].append({"path": str(base), "error": str(exc)})
+        result["ok"] = False
+        return result
+
+    protected_active = []
+    try:
+        st_disk = _read_json(_state_path(target), default={}) or {}
+        addon_val = str((st_disk.get("addon") if isinstance(st_disk, dict) else "") or "").strip()
+        if addon_val:
+            addon_p = Path(addon_val)
+            addon_res = (root / addon_p).resolve() if not addon_p.is_absolute() else addon_p.resolve()
+            protected_active.append(addon_res)
+    except Exception:
+        pass
+
+    protected_explicit = []
+    keep_items = []
+    if isinstance(keep, (str, os.PathLike)):
+        keep_items = [keep]
+    elif keep:
+        try:
+            keep_items = list(keep)
+        except TypeError:
+            keep_items = [keep]
+    for item in keep_items:
+        try:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            p = Path(s)
+            protected_explicit.append((root / p).resolve() if not p.is_absolute() else p.resolve())
+        except Exception:
+            continue
+
+    try:
+        entries = sorted(base_res.iterdir(), key=lambda x: x.name)
+    except OSError as exc:
+        result["failed"].append({"path": str(base_res), "error": str(exc)})
+        result["ok"] = False
+        return result
+
+    def _rm_error_handler(func, p, _exc_info):
+        try:
+            os.chmod(p, 0o700)
+        except OSError:
+            pass
+        func(p)
+
+    now_t = time.time()
+    for entry in entries:
+        try:
+            st = entry.stat(follow_symlinks=False)
+            if entry.is_symlink() or os.path.isjunction(str(entry)) or not _stat.S_ISDIR(st.st_mode):
+                result["kept_skipped"].append({"path": str(entry), "reason": "not_plain_dir_or_link"})
+                continue
+            cand_res = entry.resolve()
+            if cand_res.parent != base_res:
+                result["kept_skipped"].append({"path": str(entry), "reason": "outside_snapshot_base"})
+                continue
+            if any(_is_within(ap, cand_res) for ap in protected_active):
+                result["kept_active"].append(str(cand_res))
+                continue
+            if any(_is_within(kp, cand_res) for kp in protected_explicit):
+                result["kept_explicit"].append(str(cand_res))
+                continue
+            age = now_t - float(st.st_mtime)
+            if min_age_seconds is not None and age < float(min_age_seconds):
+                result["kept_recent"].append(str(cand_res))
+                continue
+            if not dry_run:
+                shutil.rmtree(str(entry), onerror=_rm_error_handler)
+            result["removed"].append(str(cand_res))
+        except Exception as exc:
+            result["failed"].append({"path": str(entry), "error": str(exc)})
+    result["ok"] = len(result["failed"]) == 0
+    return result
+
+
 def start(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, allow_hosts=None,
           system_pac=False, bridge_key=""):
     with recorder_start_lock(target, timeout=30.0):
-        return _start_impl(target, host=host, port=port, extra_args=extra_args,
-                           allow_hosts=allow_hosts, system_pac=system_pac, bridge_key=bridge_key)
+        state = _start_impl(target, host=host, port=port, extra_args=extra_args,
+                            allow_hosts=allow_hosts, system_pac=system_pac, bridge_key=bridge_key)
+    # 锁外尽力清理非活跃旧快照：保护 recorder.json 当前 addon 引用与本启动快照，任何异常都不影响 mproxy。
+    try:
+        cleanup_inactive_addon_snapshots(target, keep=[state.get("addon")])
+    except Exception:
+        pass
+    return state
 
 
 def _start_impl(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, allow_hosts=None,
