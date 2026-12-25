@@ -273,6 +273,27 @@ def guard(target, allow_missing=True, host=""):
                 "code": "CAMPAIGN_PAUSED_TIME",
                 "reason": "时间盒已到（PAUSED_TIME，与预算无关）；续跑用 campaign resume",
                 "resume_requires_ok_streak": 0}
+    # v0.8.8：DSH 宿主没有常驻 ticker，时间盒到期必须由 guard 现场按
+    # started_ts + 活跃耗时实时判定，不能等 tick 把 PAUSED_TIME 写回磁盘。
+    if status in ACTIVE:
+        try:
+            _max_min = int(data.get("max_minutes") or 0)
+        except Exception:
+            _max_min = 0
+        if _max_min > 0:
+            _elapsed = _active_elapsed_seconds(data)
+            if _elapsed > _max_min * 60:
+                _remaining = 0.0
+                return {"ok": False, "schema": "campaign-guard/v1", "state": "PAUSED_TIME",
+                        "code": "CAMPAIGN_PAUSED_TIME",
+                        "reason": ("时间盒已到（上限 %d 分钟，已用 %.1f 分钟，剩余 %.1f 分钟；"
+                                   "按 started_ts 实时计算）；续跑用 campaign resume --by user "
+                                   "--extend-minutes N 或 campaign extend"
+                                   % (_max_min, _elapsed / 60.0, _remaining)),
+                        "max_minutes": _max_min,
+                        "elapsed_minutes": round(_elapsed / 60.0, 2),
+                        "remaining_minutes": 0.0,
+                        "resume_requires_ok_streak": 0}
     host_q = _norm_host(host)
     if host_q:
         paused_hosts = {_norm_host(x) for x in (data.get("channel_paused_hosts") or [])}
@@ -323,6 +344,11 @@ def resume(target, by="user", extend_minutes=0):
         prev_status = str(data.get("status") or "")
         if prev_status == "DONE":
             raise ValueError("campaign 已 DONE；重开请 campaign start --force")
+        # 时间盒是否已到期：除存储的 PAUSED_TIME 外，DSH 无 ticker 时
+        # 仍为 RUNNING 但 started_ts + 活跃耗时已超限，同样按时间盒到期处理。
+        stored_time_paused = prev_status == "PAUSED_TIME"
+        time_paused = stored_time_paused or (
+            (prev_status in ACTIVE or prev_status == "STOPPED") and _timebox_exceeded(data))
         # 通道恢复改为显式 resume；不再依赖直连 probe 探针。
         # resume 同时清理陈旧 channel_paused_hosts / channel_health 快照，
         # 并给一段短宽限，让真实 mproxy 流量重新建立通道健康窗口。
@@ -346,12 +372,13 @@ def resume(target, by="user", extend_minutes=0):
         except Exception:
             ext = 0
         if ext > 0:
-            if int(data.get("max_minutes") or 0) > 0:
-                data["max_minutes"] = int(data["max_minutes"]) + ext
+            old_max = int(data.get("max_minutes") or 0)
+            data["max_minutes"] = (old_max + ext) if old_max > 0 else ext
             data["timebox_extended_minutes"] = int(data.get("timebox_extended_minutes") or 0) + ext
-        # PAUSED_TIME 是“时间盒到期”而不是用户主动停机：显式 resume 视作开启新一轮时间盒，
-        # 否则 started_ts 不动、下一次 tick 立刻又 PAUSED_TIME（历史上必须 start --force）。
-        if prev_status == "PAUSED_TIME":
+            # v0.8.8：带 --extend-minutes N 时保留 started_ts 与已用耗时，
+            # 只把上限 +N，使“续期 60 分钟”的语义是剩余 ≈ 60-超时分钟 而非重开一整轮。
+        # 只有不带续期分钟数时，才把已到期的时间盒重开为一轮完整时间盒。
+        if time_paused and ext <= 0:
             data["started_ts"] = now_epoch
             data["paused_seconds"] = 0
             data["timebox_resets"] = int(data.get("timebox_resets") or 0) + 1
@@ -370,9 +397,53 @@ def resume(target, by="user", extend_minutes=0):
         _write(target, data)
         _append_log(target, {"ts": now, "event": "resume",
                              "prev_status": prev_status,
-                             "timebox_reset": prev_status == "PAUSED_TIME",
+                             "timebox_reset": bool(time_paused and ext <= 0),
                              "extend_minutes": ext,
                              "paused_seconds": data["paused_seconds"]})
+        return data
+    return _guarded(target, _do)
+
+
+def extend(target, minutes=60, by="user"):
+    """为运行中的 campaign 追加时间盒分钟数（保持 started_ts 不变）。
+
+    - RUNNING / WAITING_* / PAUSED_CHANNEL：上限 += minutes；max_minutes 为 0 时直接启用为 minutes。
+    - PAUSED_TIME：必须先 resume --extend-minutes（走 resume 的恢复与暂停费结算）。
+    - STOPPED / DONE：不允许 extend，需 resume / start --force。
+    """
+    _by = str(by or "user").strip().lower()
+    if _by.startswith(("worker", "planner", "verifier")):
+        raise ValueError("EXTEND_SCOPE_VIOLATION: 只有 Leader/user 能延长 campaign 时间盒")
+    try:
+        ext = int(minutes or 0)
+    except Exception:
+        ext = 0
+    if ext <= 0 or ext > 10080:
+        raise ValueError("EXTEND_INVALID: minutes 必须在 1..10080 之间")
+
+    def _do():
+        data = _read(target)
+        if not data:
+            raise ValueError("campaign 未启动；先 campaign start 启用时间盒")
+        st = str(data.get("status") or "")
+        if st == "PAUSED_TIME" or (st in ACTIVE and _timebox_exceeded(data)):
+            raise ValueError("campaign 已 PAUSED_TIME（或时间盒实时到期），请用 campaign resume --by user --extend-minutes %d" % ext)
+        if st in TERMINAL:
+            raise ValueError("campaign 已 %s，不能 extend；请用 resume/start" % st)
+        if st not in ACTIVE:
+            raise ValueError("campaign 状态 %s 不允许 extend" % (st or "UNKNOWN"))
+        now = _now()
+        now_epoch = _epoch()
+        old_max = int(data.get("max_minutes") or 0)
+        data["max_minutes"] = (old_max + ext) if old_max > 0 else ext
+        data["timebox_extended_minutes"] = int(data.get("timebox_extended_minutes") or 0) + ext
+        if not data.get("started_ts"):
+            data["started_ts"] = now_epoch
+        data["updated_at"] = now
+        _write(target, data)
+        _append_log(target, {"ts": now, "event": "extend",
+                             "minutes": ext, "max_minutes": data["max_minutes"],
+                             "prev_status": st, "by": str(by or "user")})
         return data
     return _guarded(target, _do)
 
@@ -800,11 +871,24 @@ def _timebox_warning(data, now=None):
     }
 
 
+def _timebox_exceeded(data):
+    """时间盒是否已到期（按 started_ts + 活跃耗时实时计算，不依赖 tick 写状态）。"""
+    if not isinstance(data, dict):
+        return False
+    try:
+        max_minutes = int(data.get("max_minutes") or 0)
+    except Exception:
+        max_minutes = 0
+    if max_minutes <= 0:
+        return False
+    return _active_elapsed_seconds(data) > max_minutes * 60
+
+
 def _time_paused(data):
     if not data.get("max_minutes"):
         return False, ""
-    elapsed = _active_elapsed_seconds(data)
-    if elapsed > int(data["max_minutes"]) * 60:
+    if _timebox_exceeded(data):
+        elapsed = _active_elapsed_seconds(data)
         return True, ("超过时间窗：%s 分钟（已用 %.1f 分钟，暂停不计时）"
                       % (data["max_minutes"], elapsed / 60.0))
     return False, ""
@@ -1402,6 +1486,9 @@ def status(target):
                          and data["stale_seconds"] > 3 * tick_s)
     if not status_valid:
         data["effective_status"] = "INVALID_STATE"
+    elif raw_status == "PAUSED_TIME" or str(data.get("guard_code") or "") == "CAMPAIGN_PAUSED_TIME":
+        # 时间盒到期优先于 STALE 展示：DSH 没有常驻 ticker，live 到期也须显示 PAUSED_TIME。
+        data["effective_status"] = "PAUSED_TIME"
     else:
         data["effective_status"] = "STALE" if data["stale"] else raw_status
     data["overdue_seconds"] = _overdue_seconds(data)
@@ -1410,16 +1497,21 @@ def status(target):
         _max_min = int(data.get("max_minutes") or 0)
         _warn_threshold = _timebox_warning_threshold(_max_min)
         _remaining = max(0, int(_max_min * 60 - _elapsed)) if _max_min > 0 else None
+        _warn = _timebox_warning(data)
         data["timebox"] = {
+            "enabled": bool(_max_min > 0),
             "max_minutes": _max_min,
             "elapsed_seconds": round(_elapsed, 1),
             "elapsed_minutes": round(_elapsed / 60.0, 2),
             "paused_seconds": round(float(data.get("paused_seconds") or 0), 1),
             "paused_at": data.get("paused_at") or 0,
             "remaining_seconds": _remaining,
+            "remaining_minutes": (round(_remaining / 60.0, 2) if _remaining is not None else None),
+            "expired": bool(_max_min > 0 and _remaining == 0),
             "warning_threshold_seconds": _warn_threshold,
-            "warning": bool(_remaining is not None and _warn_threshold > 0
-                            and 0 < _remaining <= _warn_threshold),
+            "warning": bool(_warn),
+            "warning_code": str((_warn or {}).get("code") or ""),
+            "warning_message": str((_warn or {}).get("reason") or ""),
         }
     except Exception:
         pass
@@ -1508,7 +1600,11 @@ def main(argv=None):
     pres = sub.add_parser("resume")
     pres.add_argument("--by", default="user")
     pres.add_argument("--extend-minutes", type=int, default=0,
-                      help="续跑时追加时间盒分钟数（PAUSED_TIME 默认重开一轮完整时间盒）")
+                      help="续跑时追加时间盒分钟数（指定 N 时保留已用耗时、上限只加 N；"
+                           "不指定则 PAUSED_TIME 重开一轮完整时间盒）")
+    pext = sub.add_parser("extend")
+    pext.add_argument("--minutes", type=int, default=60)
+    pext.add_argument("--by", default="user")
     sub.add_parser("wake")
 
     pt = sub.add_parser("stop")
@@ -1536,6 +1632,8 @@ def main(argv=None):
             out = stop(args.target, by=args.by)
         elif args.cmd == "resume":
             out = resume(args.target, by=args.by, extend_minutes=args.extend_minutes)
+        elif args.cmd == "extend":
+            out = extend(args.target, minutes=args.minutes, by=args.by)
         elif args.cmd == "wake":
             out = wake(args.target)
         elif args.cmd == "close-negative":

@@ -30,7 +30,8 @@ window.__ModuleLoader__.load({
 .ds-ha-target-delete { flex: none; width: 28px; height: 28px; margin-right: 2px; border: 0; border-radius: 7px; background: transparent; color: var(--dsw-alias-state-error-primary, #d64545); font: inherit; font-size: 17px; font-weight: 700; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
 .ds-ha-target-delete:hover { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d64545) 14%, transparent); }
 .ds-ha-target-delete:disabled { opacity: 0.45; cursor: default; }
-.ds-ha-modal.is-delete-target { width: min(440px, 100%); }
+.ds-ha-modal.is-delete-target { width: min(460px, 100%); }
+.ds-ha-modal.is-campaign { width: min(460px, 100%); }
 .ds-ha-delete-text { margin: 0; font-size: 13px; line-height: 1.65; color: var(--dsw-alias-label-secondary); word-break: break-word; }
 .ds-ha-delete-name { color: var(--dsw-alias-label-primary); font-weight: 600; }
 .ds-ha-delete-note { margin-top: 8px; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-tertiary); }
@@ -140,6 +141,26 @@ window.__ModuleLoader__.load({
 .ds-ha-notice-title { font-size: 13px; font-weight: 600; }
 .ds-ha-notice-detail { margin-top: 2px; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; word-break: break-word; }
 .ds-ha-notice-hint { color: var(--dsw-alias-label-tertiary); font-size: 11px; white-space: nowrap; flex: none; margin-top: 1px; }
+.ds-ha-notice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 9px; }
+.ds-ha-campaign { display: flex; flex-direction: column; gap: 10px; }
+.ds-ha-campaign-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.ds-ha-campaign-metrics { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.ds-ha-campaign-metrics strong { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.ds-ha-campaign-hint { font-size: 12px; color: var(--dsw-alias-label-tertiary); line-height: 1.5; word-break: break-word; }
+.ds-ha-campaign-warning { padding: 8px 11px; border-radius: 8px; font-size: 12px; line-height: 1.55; background: color-mix(in srgb, var(--dsw-alias-state-warn-label) 12%, transparent); color: var(--dsw-alias-state-warn-label); word-break: break-word; }
+.ds-ha-campaign-warning.danger { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); color: var(--dsw-alias-state-error-primary); }
+.ds-ha-campaign-error { margin-top: 8px; padding: 8px 11px; border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); color: var(--dsw-alias-state-error-primary); font-size: 12px; line-height: 1.5; word-break: break-word; }
+.ds-ha-campaign-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ds-ha-btn.is-primary { background: var(--dsw-alias-state-business-primary); border-color: var(--dsw-alias-state-business-primary); color: #fff; }
+.ds-ha-btn.is-primary:hover { opacity: 0.9; background: var(--dsw-alias-state-business-primary); }
+.ds-ha-btn.is-danger { color: var(--dsw-alias-state-error-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent); }
+.ds-ha-btn.is-primary.is-danger { background: var(--dsw-alias-state-error-primary); border-color: var(--dsw-alias-state-error-primary); color: #fff; }
+.ds-ha-blockers { display: flex; flex-direction: column; gap: 8px; }
+.ds-ha-blocker { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--dsw-alias-bg-layer-2); border-left: 2px solid var(--dsw-alias-state-warn-label); min-width: 0; }
+.ds-ha-blocker.danger { border-left-color: var(--dsw-alias-state-error-primary); }
+.ds-ha-blocker-main { flex: 1; min-width: 0; }
+.ds-ha-blocker-title { font-size: 12.5px; font-weight: 600; color: var(--dsw-alias-label-primary); word-break: break-word; }
+.ds-ha-blocker-detail { margin-top: 2px; font-size: 11.5px; color: var(--dsw-alias-label-secondary); line-height: 1.5; word-break: break-word; }
 .ds-ha-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 14px; background: var(--dsw-alias-bg-layer-1); overflow: hidden; }
 .ds-ha-stat { padding: 13px 18px; min-width: 0; }
 .ds-ha-stat + .ds-ha-stat { border-left: 0.5px solid var(--dsw-alias-border-l1); }
@@ -490,6 +511,10 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [targetToDelete, setTargetToDelete] = useState('')
       const [deleteBusy, setDeleteBusy] = useState(false)
       const [deleteError, setDeleteError] = useState('')
+      const [campaignDialog, setCampaignDialog] = useState(null)
+      const [campaignBusy, setCampaignBusy] = useState(false)
+      const [campaignError, setCampaignError] = useState('')
+      const [campaignNotice, setCampaignNotice] = useState('')
       const targetRef = useRef('')
       const targetPickerRef = useRef(null)
       targetRef.current = target
@@ -666,7 +691,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       }, [target, refreshNonce, sessionId])
 
       useEffect(() => {
-        if (!selectedFindingId && !selectedEventKey && !updateDialogOpen && !targetMenuOpen && !targetToDelete) return undefined
+        if (!selectedFindingId && !selectedEventKey && !updateDialogOpen && !targetMenuOpen && !targetToDelete && !campaignDialog) return undefined
         const onKeyDown = (event) => {
           if (event.key !== 'Escape') return
           if (selectedFindingId) setSelectedFindingId('')
@@ -677,10 +702,14 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
             setTargetToDelete('')
             setDeleteError('')
           }
+          if (campaignDialog && !campaignBusy) {
+            setCampaignDialog(null)
+            setCampaignError('')
+          }
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-      }, [selectedFindingId, selectedEventKey, updateDialogOpen, updateInfo, targetMenuOpen, targetToDelete, deleteBusy])
+      }, [selectedFindingId, selectedEventKey, updateDialogOpen, updateInfo, targetMenuOpen, targetToDelete, deleteBusy, campaignDialog, campaignBusy])
 
       useEffect(() => {
         if (!targetMenuOpen) return undefined
@@ -782,6 +811,9 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         setSelectedEventKey('')
         setFindingSeverity('all')
         setFindingExpanded(false)
+        setCampaignDialog(null)
+        setCampaignError('')
+        setCampaignNotice('')
       }, [sessionId])
 
       const openDeleteTargetDialog = useCallback((name) => {
@@ -843,6 +875,52 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         }
       }, [targetToDelete, deleteBusy, targets, sessionId])
 
+      useEffect(() => {
+        if (!campaignNotice) return undefined
+        const timer = window.setTimeout(() => setCampaignNotice(''), 6000)
+        return () => window.clearTimeout(timer)
+      }, [campaignNotice])
+
+      const openCampaignDialog = useCallback((action, params, title, message, danger) => {
+        if (!targetRef.current) return
+        setCampaignNotice('')
+        setCampaignError('')
+        setCampaignDialog({ action, params: params || {}, title: title || '确认操作', message: message || '', danger: Boolean(danger) })
+      }, [])
+
+      const closeCampaignDialog = useCallback(() => {
+        if (campaignBusy) return
+        setCampaignDialog(null)
+        setCampaignError('')
+      }, [campaignBusy])
+
+      const confirmCampaignAction = useCallback(async () => {
+        if (!campaignDialog || campaignBusy) return
+        const name = String(targetRef.current || '').trim()
+        if (!name) {
+          setCampaignError('当前没有选中项目')
+          return
+        }
+        setCampaignBusy(true)
+        setCampaignError('')
+        try {
+          const resp = await postJson('/api/armament/campaign', {
+            target: name,
+            action: campaignDialog.action,
+            params: campaignDialog.params || {},
+            reason: campaignDialog.reason || '',
+          })
+          setCampaignDialog(null)
+          const summary = resp && typeof resp.summary === 'string' ? resp.summary : ''
+          setCampaignNotice((summary ? summary + '：' : '') + '操作已执行')
+          setRefreshNonce(v => v + 1)
+        } catch (err) {
+          setCampaignError(err.message || String(err))
+        } finally {
+          setCampaignBusy(false)
+        }
+      }, [campaignDialog, campaignBusy])
+
             const dshWorkers = snap && Array.isArray(snap.dsh_workers) ? snap.dsh_workers : []
       const dshActive = dshWorkers.filter(w => w.status === 'running')
       const intentStatus = snap ? Object.entries(snap.intent_counts.by_status || {}) : []
@@ -901,7 +979,119 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         if (!snap) return null
         const coverage = snap.coverage || {}
         const debug = snap.debug || {}
+        const project = snap.project || {}
+        const banner = snap.banner || {}
+        const blockers = Array.isArray(snap.blockers) ? snap.blockers : []
+        const timebox = project.timebox || {}
+        const campaignStatus = String(project.campaign_status || '')
+        const campaignStatusCn = String(project.campaign_status_cn || campaignStatus || '未知')
+        const campaignPresent = project.campaign_present === true
+        const canControl = Boolean(health && health.allow_control)
+        const tbEnabled = timebox.enabled === true
+        const pausedTime = campaignStatus === 'PAUSED_TIME' || project.guard_code === 'CAMPAIGN_PAUSED_TIME'
+        const pausedOther = /^PAUSED_/.test(campaignStatus) && !pausedTime
+        const ended = campaignStatus === 'DONE'
+        const stopped = campaignStatus === 'STOPPED'
+        const activeCampaign = campaignStatus === 'RUNNING' || /^WAITING_/.test(campaignStatus) || campaignStatus === 'BLOCKED'
+        const fmtMinutes = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)))
+          ? '—' : ((Math.round(Number(v) * 10) / 10) + ' 分钟')
+        const bannerTone = banner.kind === 'danger'
+          ? 'danger'
+          : (/^warn/i.test(String(banner.kind || '')) ? 'warn' : ((banner.kind === 'ok' || banner.kind === 'success') ? 'ok' : ''))
+        const campaignActions = []
+        if (canControl) {
+          if (!campaignPresent || !campaignStatus) {
+            campaignActions.push({ key: 'start', label: '启用 120 分钟时间盒', primary: true, onClick: () => openCampaignDialog('campaign_start', { max_minutes: 120 }, '确认启用时间盒？', '将为项目「' + (project.name || target) + '」启用 120 分钟硬时间盒；到点后全部目标请求会被拦截，可由面板续期恢复。') })
+          } else if (ended) {
+            campaignActions.push({ key: 'start-force', label: '重新启用 120 分钟时间盒', primary: true, onClick: () => openCampaignDialog('campaign_start', { max_minutes: 120, force: true }, '确认重新启用时间盒？', 'campaign 已 DONE；将以 force 重开一轮 120 分钟时间盒并恢复 RUNNING。') })
+          } else if (stopped) {
+            campaignActions.push({ key: 'resume-stop', label: '恢复运行', primary: true, onClick: () => openCampaignDialog('campaign_resume', {}, '确认恢复 campaign？', '将把 STOPPED 的 campaign 恢复为 RUNNING，并放行目标请求。') })
+          } else if (pausedTime) {
+            campaignActions.push({ key: 'resume-extend', label: '续期 60 分钟并恢复', primary: true, onClick: () => openCampaignDialog('campaign_resume', { extend_minutes: 60 }, '确认续期并恢复 campaign？', '将保留已用耗时、把时间盒上限加 60 分钟并恢复 RUNNING；剩余时间约为 60 分钟减去超时部分。') })
+          } else if (pausedOther) {
+            campaignActions.push({ key: 'resume', label: '恢复 campaign', primary: true, onClick: () => openCampaignDialog('campaign_resume', {}, '确认恢复 campaign？', '将清除暂停状态并恢复 RUNNING；请确认暂停原因（如通道不可达）已处理。') })
+          } else if (!tbEnabled) {
+            campaignActions.push({ key: 'extend-enable', label: '启用 120 分钟时间盒', primary: true, onClick: () => openCampaignDialog('campaign_extend', { minutes: 120 }, '确认启用时间盒？', '当前 campaign 未启用时间盒；将把上限设为 120 分钟（从原 started_ts 起算）。') })
+          } else if (activeCampaign) {
+            campaignActions.push({ key: 'extend', label: '续期 60 分钟', primary: false, onClick: () => openCampaignDialog('campaign_extend', { minutes: 60 }, '确认续期 60 分钟？', '保持 started_ts 与已用耗时不变，把时间盒上限加 60 分钟。') })
+          }
+          if (campaignPresent && !ended && !stopped) {
+            campaignActions.push({ key: 'stop', label: '停止 campaign', danger: true, onClick: () => openCampaignDialog('campaign_stop', {}, '确认停止 campaign？', '停止后所有目标请求会被拦截，Worker 会报 blocked；需要恢复时再点“恢复运行”。', true) })
+          }
+        }
+        const campaignMetrics = []
+        if (tbEnabled) {
+          campaignMetrics.push(h('span', { key: 'max' }, '上限 ', h('strong', null, fmtMinutes(timebox.max_minutes))))
+          campaignMetrics.push(h('span', { key: 'elapsed' }, '已用 ', h('strong', null, fmtMinutes(timebox.elapsed_minutes))))
+          campaignMetrics.push(h('span', { key: 'remaining' }, '剩余 ', h('strong', null, fmtMinutes(timebox.remaining_minutes))))
+        } else {
+          campaignMetrics.push(h('span', { key: 'off' }, '未启用时间盒（不会因总时长自动暂停；仍受意图预算与 scope 约束）'))
+        }
+        const campaignNote = pausedTime
+          ? (project.guard_reason || project.paused_reason || '时间盒已到期，全部目标请求被拦截。')
+          : (pausedOther || stopped || ended
+            ? (project.guard_reason || project.paused_reason || project.status_error || '')
+            : ((tbEnabled && timebox.warning ? (timebox.warning_message || '时间盒即将到期') : '') || project.guard_reason || project.paused_reason || project.status_error || (project.guard_ok === false ? 'guard 当前拒绝发包' : '')))
+        const campaignTone = (pausedTime || pausedOther)
+          ? 'danger'
+          : (stopped ? 'warn' : (tbEnabled && timebox.warning ? 'warn' : (ended ? '' : (tbEnabled ? 'ok' : ''))))
+        const campaignPanel = (project.name || target) ? h('section', { className: 'ds-ha-panel ds-ha-campaign' },
+          h('div', { className: 'ds-ha-campaign-head' },
+            h('div', { className: 'ds-ha-panel-heading' },
+              h('h3', { className: 'ds-ha-panel-title' }, 'Campaign 时间盒'),
+              h('span', { className: 'ds-ha-panel-meta' }, campaignStatusCn + (project.updated_at ? ' · 更新 ' + project.updated_at : '')),
+            ),
+            h(Tag, { tone: campaignTone }, pausedTime ? '时间盒已到期' : (tbEnabled ? (timebox.warning ? '时间盒即将到期' : '时间盒已开启') : '未启用时间盒')),
+          ),
+          h('div', { className: 'ds-ha-campaign-metrics' }, campaignMetrics),
+          campaignNote ? h('div', { className: 'ds-ha-campaign-warning' + ((pausedTime || pausedOther || project.guard_ok === false) ? ' danger' : '') }, campaignNote) : null,
+          campaignNotice ? h('div', { className: 'ds-ha-campaign-hint' }, campaignNotice) : null,
+          h('div', { className: 'ds-ha-campaign-actions' },
+            campaignActions.map(a => h('button', {
+              key: a.key,
+              type: 'button',
+              className: 'ds-ha-btn' + (a.primary ? ' is-primary' : '') + (a.danger ? ' is-danger' : ''),
+              disabled: campaignBusy,
+              onClick: a.onClick,
+            }, a.label)),
+            !canControl ? h('span', { className: 'ds-ha-panel-meta' }, '当前为只读视图，控制项不可用') : null,
+            canControl && !campaignActions.length ? h('span', { className: 'ds-ha-panel-meta' }, '当前状态暂无可执行操作') : null,
+          ),
+        ) : null
+        const bannerNotice = banner.title ? h('div', { className: 'ds-ha-notice ' + bannerTone },
+          h('span', { className: 'ds-ha-notice-dot' }),
+          h('div', { className: 'ds-ha-notice-body' },
+            h('div', { className: 'ds-ha-notice-title' }, banner.title),
+            banner.detail ? h('div', { className: 'ds-ha-notice-detail' }, banner.detail) : null,
+          ),
+          (banner.primary || banner.primary_action) ? h('span', { className: 'ds-ha-notice-hint' }, banner.primary || banner.primary_action) : null,
+        ) : null
+        const blockersPanel = blockers.length ? h('section', { className: 'ds-ha-panel ds-ha-blockers-panel' },
+          h('div', { className: 'ds-ha-panel-head' },
+            h('div', { className: 'ds-ha-panel-heading' },
+              h('h3', { className: 'ds-ha-panel-title' }, '待处理事项'),
+              h('span', { className: 'ds-ha-panel-meta' }, blockers.length + ' 项'),
+            ),
+          ),
+          h('div', { className: 'ds-ha-blockers' }, blockers.slice(0, 8).map((b, idx) => {
+            const item = b || {}
+            const danger = item.severity === 'danger' || /critical|high|危险|严重|高危/.test(String(item.severity || ''))
+            const actionLabels = (Array.isArray(item.actions) ? item.actions : [])
+              .map(a => (a && typeof a === 'object' ? a.label : (typeof a === 'string' ? a : '')))
+              .filter(Boolean)
+            return h('div', { className: 'ds-ha-blocker' + (danger ? ' danger' : ''), key: String(item.id || 'blocker') + '-' + idx },
+              h('div', { className: 'ds-ha-blocker-main' },
+                h('div', { className: 'ds-ha-blocker-title' }, item.title || '待处理事项'),
+                item.detail ? h('div', { className: 'ds-ha-blocker-detail' }, item.detail) : null,
+                actionLabels.length ? h('div', { className: 'ds-ha-blocker-detail' }, '建议动作：' + actionLabels.join(' / ')) : null,
+              ),
+            )
+          })),
+        ) : null
         return h(React.Fragment, null,
+          bannerNotice,
+          campaignPanel,
+          blockersPanel,
           h('section', { className: 'ds-ha-panel ds-ha-worker-panel' },
             h('div', { className: 'ds-ha-panel-head' },
               h('div', { className: 'ds-ha-panel-heading' },
@@ -1466,6 +1656,48 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         )
       }
 
+      const renderCampaignModal = () => {
+        if (!campaignDialog) return null
+        const close = () => {
+          if (campaignBusy) return
+          setCampaignDialog(null)
+          setCampaignError('')
+        }
+        return h('div', { className: 'ds-ha-modal-mask', onClick: close },
+          h('div', {
+            className: 'ds-ha-modal is-campaign',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '确认 campaign 操作',
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'ds-ha-modal-head' },
+              h('div', { className: 'ds-ha-modal-heading' },
+                h('div', { className: 'ds-ha-modal-tags' },
+                  h(Tag, { tone: campaignDialog.danger ? 'danger' : '' }, 'campaign 控制'),
+                ),
+                h('h3', { className: 'ds-ha-modal-title' }, campaignDialog.title || '确认操作'),
+              ),
+              campaignBusy ? null : h('button', { type: 'button', className: 'ds-ha-modal-close', onClick: close, 'aria-label': '关闭确认' }, '×'),
+            ),
+            h('div', { className: 'ds-ha-modal-body' },
+              h('p', { className: 'ds-ha-delete-text' }, campaignDialog.message || '确认执行此操作？'),
+              h('div', { className: 'ds-ha-delete-note' }, '操作将通过插件面板以 actor=panel 走一次性 actionRef 并写入审计日志。'),
+              campaignError ? h('div', { className: 'ds-ha-delete-error' }, campaignError) : null,
+            ),
+            h('div', { className: 'ds-ha-delete-actions' },
+              h('button', { type: 'button', className: 'ds-ha-btn-ghost ds-ha-delete-cancel', onClick: close, disabled: campaignBusy }, '取消'),
+              h('button', {
+                type: 'button',
+                className: campaignDialog.danger ? 'ds-ha-btn-danger' : 'ds-ha-btn is-primary',
+                onClick: confirmCampaignAction,
+                disabled: campaignBusy,
+              }, campaignBusy ? '执行中…' : '确认执行'),
+            ),
+          ),
+        )
+      }
+
       const updateCurrent = String((updateInfo && updateInfo.current_version) || (health && health.version) || '')
       const updateLatest = updateInfo && updateInfo.latest_version ? String(updateInfo.latest_version) : ''
       const updateChecking = Boolean(updateInfo && updateInfo.checking)
@@ -1628,6 +1860,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         renderEventModal(),
         renderUpdateModal(),
         renderDeleteTargetModal(),
+        renderCampaignModal(),
       )
     }
 

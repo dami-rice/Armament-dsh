@@ -705,6 +705,10 @@
       doRotate(act.role || 'Planner');
     } else if (act.id === 'extend') {
       openBudget({ intent_id: act.intent_id, summary: '意图 ' + (act.intent_id || '') });
+    } else if (act.id === 'campaign_resume') {
+      doCampaignResume(act.extend_minutes || 0);
+    } else if (act.id === 'campaign_extend') {
+      doCampaignExtend(act.minutes || act.extend_minutes || 60);
     } else {
       doRemind();
     }
@@ -1411,6 +1415,20 @@
       refresh();
     }).catch(function (e) { toast('操作失败：' + e.message); });
   }
+  function doCampaignResume(extendMinutes) {
+    var ext = Math.max(0, parseInt(extendMinutes || 0, 10) || 0);
+    postAction('/campaign/resume', { extend_minutes: ext }).then(function () {
+      toast(ext > 0 ? ('已续期 ' + ext + ' 分钟并恢复 campaign') : '已恢复 campaign');
+      refresh();
+    }).catch(function (e) { toast('操作失败：' + e.message); });
+  }
+  function doCampaignExtend(minutes) {
+    var mins = Math.max(1, parseInt(minutes || 60, 10) || 60);
+    postAction('/campaign/extend', { minutes: mins }).then(function () {
+      toast('已为时间盒续期 ' + mins + ' 分钟');
+      refresh();
+    }).catch(function (e) { toast('操作失败：' + e.message); });
+  }
 
   /* ---------- 事件绑定 ---------- */
   function bind() {
@@ -1441,6 +1459,8 @@
           var act = JSON.parse(raw);
           if (act.id === 'rotate') { doRotate(act.role || 'Planner'); return; }
           if (act.id === 'remind') { doRemind(); return; }
+          if (act.id === 'campaign_resume') { doCampaignResume(act.extend_minutes || 0); return; }
+          if (act.id === 'campaign_extend') { doCampaignExtend(act.minutes || act.extend_minutes || 60); return; }
         } catch (e) {}
       }
       refresh(true);

@@ -333,6 +333,49 @@ export function apply(ctx, config = {}) {
     },
   }, 'armament: /api/armament/action')
 
+  // 插件面板专用：用户已在面板确认弹窗点击确认后，由面板直接发起 campaign 控制。
+  // 走 service.prepareAction + executeActionRef 的一次性 actionRef 审计链，actor=panel。
+  register({
+    kind: 'exact',
+    path: '/api/armament/campaign',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        res.setHeader?.('allow', 'POST')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 POST' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const target = typeof body.target === 'string' ? body.target.trim() : ''
+        const action = typeof body.action === 'string' ? body.action.trim() : ''
+        const allowed = ['campaign_start', 'campaign_resume', 'campaign_stop', 'campaign_extend']
+        if (!target) {
+          sendJson(res, 400, { ok: false, error: 'TARGET_REQUIRED', message: '缺少 target' })
+          return
+        }
+        if (!allowed.includes(action)) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_ACTION', message: '不支持的 campaign 动作' })
+          return
+        }
+        const params = (body.params && typeof body.params === 'object' && !Array.isArray(body.params)) ? body.params : {}
+        const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 400) : ''
+        const prepared = await service.prepareAction({
+          target,
+          action,
+          params,
+          actor: 'panel',
+          reason,
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        })
+        const outcome = await service.executeActionRef(prepared.ref)
+        sendJson(res, 200, outcome)
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/campaign')
+
   register({
     kind: 'exact',
     path: '/api/armament/stream',

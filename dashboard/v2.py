@@ -24,6 +24,7 @@ CAMPAIGN_CN = {
     "RUNNING": "运行中", "WAITING_PLANNER": "等待规划器",
     "WAITING_WORKER": "等待执行器", "WAITING_VERIFIER": "等待验证官",
     "WAITING_HUMAN": "等待人工处理", "PAUSED_BUDGET": "预算暂停",
+    "PAUSED_TIME": "时间盒暂停", "PAUSED_CHANNEL": "通道暂停",
     "DONE": "已完成", "STOPPED": "已停止", "BLOCKED": "已阻塞", "STALE": "已停滞",
 }
 ROLE_STATE_CN = {"active": "在线", "expired": "会话已过期", "spawning": "等待拉起",
@@ -961,6 +962,8 @@ def build_v2(target, snap=None):
         timeline = timeline[:80]
 
     # ---- 旧 blockers + 新的控制台待处理事项 ----
+    camp_status_now = str(camp.get("effective_status") or camp.get("status") or "")
+    tb = camp.get("timebox") if isinstance(camp.get("timebox"), dict) else {}
     blockers = []
     for b in (snap.get("blockers") or [])[:8]:
         blockers.append({
@@ -970,6 +973,35 @@ def build_v2(target, snap=None):
             "title": str(b.get("reason") or "收口阻塞")[:120],
             "detail": str(b.get("fix_hint") or "")[:240],
             "actions": [],
+        })
+    if camp_status_now == "PAUSED_TIME":
+        blockers.insert(0, {
+            "id": "campaign-paused-time", "kind": "campaign_paused_time",
+            "severity": "danger",
+            "title": "时间盒已到期：全部目标请求被拦截",
+            "detail": str(camp.get("guard_reason") or camp.get("paused_reason") or
+                          "campaign 处于 PAUSED_TIME；续期后可恢复发包")[:300],
+            "actions": [{"id": "campaign_resume", "label": "续期 60 分钟并恢复",
+                         "kind": "primary", "extend_minutes": 60}],
+        })
+    elif camp_status_now == "PAUSED_CHANNEL":
+        blockers.insert(0, {
+            "id": "campaign-paused-channel", "kind": "campaign_paused_channel",
+            "severity": "danger",
+            "title": "通道暂停：campaign 处于 PAUSED_CHANNEL",
+            "detail": str(camp.get("guard_reason") or camp.get("paused_reason") or
+                          "确认目标/代理恢复后执行恢复")[:300],
+            "actions": [{"id": "campaign_resume", "label": "恢复 campaign", "kind": "primary"}],
+        })
+    elif tb.get("warning") and camp_status_now not in ("STOPPED", "DONE"):
+        blockers.insert(0, {
+            "id": "campaign-timebox-warning", "kind": "campaign_timebox_warning",
+            "severity": "warning",
+            "title": "时间盒即将到期：剩余约 %.1f 分钟" % float(tb.get("remaining_minutes") or 0),
+            "detail": str(tb.get("warning_message") or
+                          "到期后全部目标请求会被 CAMPAIGN_PAUSED_TIME 拦截，可提前续期")[:300],
+            "actions": [{"id": "campaign_extend", "label": "续期 60 分钟",
+                         "kind": "primary", "minutes": 60, "extend_minutes": 60}],
         })
     if planner_state in ("expired", "missing", "spawning"):
         need_rotate = planner_state in ("expired", "missing")
@@ -1124,6 +1156,25 @@ def build_v2(target, snap=None):
         banner = {"kind": "danger", "title": "需要处理：Planner 未就位",
                   "detail": "尚无有效 Planner 收据；请生成并拉起派单角色",
                   "primary": "重签并通知 Leader", "primary_action": {"id": "rotate", "role": "Planner"}}
+    elif camp_status_now == "PAUSED_TIME":
+        banner = {"kind": "danger", "title": "时间盒已到期：全部目标请求被拦截",
+                  "detail": str(camp.get("guard_reason") or camp.get("paused_reason") or
+                                "campaign 处于 PAUSED_TIME，续期后可恢复发包"),
+                  "primary": "续期 60 分钟并恢复",
+                  "primary_action": {"id": "campaign_resume", "extend_minutes": 60}}
+    elif camp_status_now == "PAUSED_CHANNEL":
+        banner = {"kind": "danger", "title": "通道已暂停：campaign 处于 PAUSED_CHANNEL",
+                  "detail": str(camp.get("guard_reason") or camp.get("paused_reason") or
+                                "确认目标/代理恢复后执行恢复"),
+                  "primary": "恢复 campaign",
+                  "primary_action": {"id": "campaign_resume"}}
+    elif tb.get("warning") and camp_status_now not in ("STOPPED", "DONE"):
+        banner = {"kind": "warning",
+                  "title": "时间盒即将到期：剩余约 %.1f 分钟" % float(tb.get("remaining_minutes") or 0),
+                  "detail": str(tb.get("warning_message") or
+                                "到期后 campaign 将进入 PAUSED_TIME，全部目标请求被拦截"),
+                  "primary": "续期 60 分钟",
+                  "primary_action": {"id": "campaign_extend", "minutes": 60}}
     elif camp.get("stale") and not live_activity:
         banner = {"kind": "warning", "title": "任务已停滞：campaign 超过阈值未更新",
                   "detail": detail, "primary": "提醒 Planner 继续", "primary_action": {"id": "remind"}}
@@ -1216,14 +1267,19 @@ def build_v2(target, snap=None):
 
     project_name = str((snap.get("target") or {}).get("name") or tpath.name)
     campaign_status = str(camp.get("effective_status") or camp.get("status") or "")
+    campaign_present = bool(camp.get("present"))
     status_valid = bool(camp.get("status_valid", True))
-    if campaign_status == "INVALID_STATE" or not status_valid:
+    if not campaign_present and not campaign_status:
+        campaign_status_cn = "未启用时间盒"
+    elif campaign_status == "INVALID_STATE" or not status_valid:
         campaign_status_cn = "非法状态（需 campaign resume --by user 修复）"
+    elif campaign_status in ("PAUSED_TIME", "PAUSED_CHANNEL", "PAUSED_BUDGET"):
+        campaign_status_cn = CAMPAIGN_CN.get(campaign_status, campaign_status)
     elif camp.get("stale") and not live_activity:
         campaign_status_cn = "已停滞"
     else:
         campaign_status_cn = CAMPAIGN_CN.get(campaign_status, campaign_status or "未知")
-    if campaign_status not in ("STOPPED", "DONE"):
+    if campaign_status not in ("STOPPED", "DONE", "PAUSED_TIME", "PAUSED_CHANNEL"):
         if running_n:
             campaign_status_cn = "运行中 · %d 个 Worker 执行" % running_n
         elif verifier_recent_active:
@@ -1238,6 +1294,7 @@ def build_v2(target, snap=None):
         "project": {
             "name": project_name,
             "target": str(tpath),
+            "campaign_present": campaign_present,
             "campaign_status": campaign_status,
             "campaign_status_cn": campaign_status_cn,
             "status_valid": status_valid,
@@ -1245,6 +1302,19 @@ def build_v2(target, snap=None):
             "guard_ok": bool(camp.get("guard_ok", True)),
             "guard_code": str(camp.get("guard_code") or ""),
             "guard_reason": str(camp.get("guard_reason") or ""),
+            "paused_reason": str(camp.get("paused_reason") or ""),
+            "timebox": {
+                "enabled": bool(tb.get("enabled")),
+                "max_minutes": dal._as_int(tb.get("max_minutes")),
+                "elapsed_minutes": float(tb.get("elapsed_minutes") or 0),
+                "remaining_minutes": tb.get("remaining_minutes"),
+                "remaining_seconds": tb.get("remaining_seconds"),
+                "expired": bool(tb.get("expired")),
+                "warning": bool(tb.get("warning")),
+                "warning_code": str(tb.get("warning_code") or ""),
+                "warning_message": str(tb.get("warning_message") or ""),
+                "warning_threshold_seconds": dal._as_int(tb.get("warning_threshold_seconds")),
+            },
             "updated_at": time.strftime("%H:%M:%S", time.localtime(now)),
             "is_stale": bool(camp.get("stale") and not live_activity),
         },

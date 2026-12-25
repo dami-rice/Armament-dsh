@@ -1667,7 +1667,17 @@ def _build_snapshot_impl(target) -> dict:
             it["reconcile_warning"] = ""
             it["paused_reason"] = ""
 
+    _tb_raw = campaign_status.get("timebox") if isinstance(campaign_status.get("timebox"), dict) else {}
+    _tb_max = _as_int(_tb_raw.get("max_minutes") if _tb_raw.get("max_minutes") is not None
+                      else campaign_raw.get("max_minutes"))
+    _tb_enabled = bool(_tb_raw.get("enabled")) if "enabled" in _tb_raw else bool(_tb_max > 0)
+    _tb_remaining_raw = _tb_raw.get("remaining_minutes")
+    try:
+        _tb_remaining = None if _tb_remaining_raw is None else float(_tb_remaining_raw)
+    except Exception:
+        _tb_remaining = None
     camp_view = {
+        "present": bool(campaign_raw),
         "run_id": str(campaign_raw.get("run_id") or campaign_status.get("run_id") or ""),
         "status": str(campaign_raw.get("status") or campaign_status.get("status") or ""),
         "effective_status": str(campaign_status.get("effective_status") or
@@ -1677,6 +1687,20 @@ def _build_snapshot_impl(target) -> dict:
         "guard_ok": bool(campaign_status.get("guard_ok", True)),
         "guard_code": str(campaign_status.get("guard_code") or ""),
         "guard_reason": str(campaign_status.get("guard_reason") or ""),
+        "paused_reason": str(campaign_raw.get("paused_reason") or
+                             campaign_status.get("paused_reason") or ""),
+        "timebox": {
+            "enabled": _tb_enabled,
+            "max_minutes": _tb_max,
+            "elapsed_minutes": float(_tb_raw.get("elapsed_minutes") or 0),
+            "remaining_minutes": _tb_remaining,
+            "remaining_seconds": _tb_raw.get("remaining_seconds"),
+            "expired": bool(_tb_raw.get("expired")),
+            "warning": bool(_tb_raw.get("warning")),
+            "warning_code": str(_tb_raw.get("warning_code") or ""),
+            "warning_message": str(_tb_raw.get("warning_message") or ""),
+            "warning_threshold_seconds": _as_int(_tb_raw.get("warning_threshold_seconds")),
+        },
         "stale": bool(campaign_status.get("stale")),
         "stale_seconds": _as_int(campaign_status.get("stale_seconds")),
         "tick": _as_int(campaign_raw.get("tick") if campaign_raw.get("tick") is not None

@@ -85,6 +85,10 @@ export const CONTROL_ACTIONS = Object.freeze({
   worker_add: { path: '/api/worker/add', label: '增加 Worker 槽位' },
   planner_remind: { path: '/api/planner/remind', label: '提醒 Planner' },
   mission_update: { path: '/api/mission/update', label: '更新任务合同' },
+  campaign_start: { path: '/api/campaign/start', label: '启用时间盒' },
+  campaign_resume: { path: '/api/campaign/resume', label: '恢复/续期 campaign' },
+  campaign_stop: { path: '/api/campaign/stop', label: '停止 campaign' },
+  campaign_extend: { path: '/api/campaign/extend', label: '续期时间盒' },
 })
 
 function text(value, max = MAX_TEXT) {
@@ -599,9 +603,27 @@ export function normalizeSnapshot(snap, meta = {}) {
     }
   })
 
+  const timeboxRaw = obj(projectRaw.timebox)
+  const timeboxRemainingRaw = timeboxRaw.remaining_minutes
+  const timeboxRemaining = (timeboxRemainingRaw === null || timeboxRemainingRaw === undefined || timeboxRemainingRaw === '')
+    ? null
+    : (Number.isFinite(Number(timeboxRemainingRaw)) ? Number(timeboxRemainingRaw) : null)
+  const timebox = {
+    enabled: timeboxRaw.enabled !== undefined ? bool(timeboxRaw.enabled) : num(timeboxRaw.max_minutes) > 0,
+    max_minutes: num(timeboxRaw.max_minutes),
+    elapsed_minutes: num(timeboxRaw.elapsed_minutes),
+    remaining_minutes: timeboxRemaining,
+    expired: bool(timeboxRaw.expired),
+    warning: bool(timeboxRaw.warning),
+    warning_code: text(timeboxRaw.warning_code ?? '', 80),
+    warning_message: text(timeboxRaw.warning_message ?? '', 600),
+    warning_threshold_seconds: num(timeboxRaw.warning_threshold_seconds),
+  }
+
   const project = {
     name: text(projectRaw.name ?? meta.target_name ?? '', 160),
     target: text(projectRaw.target ?? meta.target_name ?? '', 160),
+    campaign_present: bool(projectRaw.campaign_present),
     campaign_status: text(projectRaw.campaign_status ?? '', 60),
     campaign_status_cn: text(projectRaw.campaign_status_cn ?? projectRaw.campaign_status ?? '', 60),
     status_valid: projectRaw.status_valid !== undefined ? bool(projectRaw.status_valid) : true,
@@ -609,6 +631,8 @@ export function normalizeSnapshot(snap, meta = {}) {
     guard_ok: projectRaw.guard_ok !== undefined ? bool(projectRaw.guard_ok) : true,
     guard_code: text(projectRaw.guard_code ?? '', 80),
     guard_reason: text(projectRaw.guard_reason ?? '', 500),
+    paused_reason: text(projectRaw.paused_reason ?? '', 500),
+    timebox,
     updated_at: text(projectRaw.updated_at ?? '', 60),
     is_stale: bool(projectRaw.is_stale),
   }
@@ -705,6 +729,11 @@ export function normalizeSnapshot(snap, meta = {}) {
       degraded: debugRaw.degraded ?? false,
       live_activity: text(debugRaw.live_activity ?? '', 500),
       role_summary: text(debugRaw.role_summary ?? '', 500),
+      campaign: {
+        status: text(obj(debugRaw.campaign).status ?? '', 60),
+        effective_status: text(obj(debugRaw.campaign).effective_status ?? '', 60),
+        timebox,
+      },
     },
   }
 }
@@ -867,6 +896,33 @@ function validateParams(action, rawParams) {
       out.mission = cleaned
       return out
     }
+    case 'campaign_start': {
+      const maxMinutes = Math.floor(num(p.max_minutes ?? p.maxMinutes ?? 120, 120))
+      if (!(maxMinutes >= 1 && maxMinutes <= 10080)) {
+        throw new BridgeError('INVALID_PARAMS', 'campaign_start 的 max_minutes 必须在 1..10080 之间', 400)
+      }
+      out.max_minutes = maxMinutes
+      if (bool(p.force)) out.force = true
+      return out
+    }
+    case 'campaign_resume': {
+      const ext = Math.floor(num(p.extend_minutes ?? p.extendMinutes ?? p.extend ?? 0, 0))
+      if (!(ext >= 0 && ext <= 10080)) {
+        throw new BridgeError('INVALID_PARAMS', 'campaign_resume 的 extend_minutes 必须在 0..10080 之间', 400)
+      }
+      if (ext > 0) out.extend_minutes = ext
+      return out
+    }
+    case 'campaign_stop':
+      return out
+    case 'campaign_extend': {
+      const minutes = Math.floor(num(p.minutes ?? p.extend_minutes ?? p.extend ?? 60, 60))
+      if (!(minutes >= 1 && minutes <= 10080)) {
+        throw new BridgeError('INVALID_PARAMS', 'campaign_extend 的 minutes 必须在 1..10080 之间', 400)
+      }
+      out.minutes = minutes
+      return out
+    }
     default:
       throw new BridgeError('ACTION_NOT_ALLOWED', `不允许的控制动作：${text(action, 80)}`, 403)
   }
@@ -894,6 +950,14 @@ function formatActionSummary(action, targetName, params) {
       return `提醒 ${targetName} 的 Planner`
     case 'mission_update':
       return `更新 ${targetName} 的任务合同`
+    case 'campaign_start':
+      return `为 ${targetName} 启用 ${params.max_minutes} 分钟时间盒${params.force ? '（强制重开）' : ''}`
+    case 'campaign_resume':
+      return `恢复 ${targetName} 的 campaign${params.extend_minutes ? `并续期 ${params.extend_minutes} 分钟` : ''}`
+    case 'campaign_stop':
+      return `停止 ${targetName} 的 campaign（将拦截全部目标请求）`
+    case 'campaign_extend':
+      return `为 ${targetName} 的 campaign 时间盒续期 ${params.minutes} 分钟`
     default:
       return `${action} @ ${targetName}`
   }
@@ -2408,7 +2472,9 @@ export class ArmamentService {
 
     const args = [bodyPath, '--target', projectPath, 'mission', 'bootstrap']
     for (const host of scopeInfo.hosts) args.push('--scope', host)
-    args.push('--scheme', scopeInfo.scheme, '--objective', objective, '--workers', String(workers), '--brief')
+    // DSH 默认不自动启用 120 分钟硬时间盒：由插件面板/控制动作按需启用（campaign_start），
+    // 避免没有常驻 ticker 的宿主里 worker 在时间盒到点后全被硬闸闷杀。
+    args.push('--scheme', scopeInfo.scheme, '--objective', objective, '--workers', String(workers), '--brief', '--no-campaign')
     if (lab) args.push('--lab')
     // 注意：绝不向 bootstrap 传 --allow-write（写方法只能后续凭 Grant 走 scope/v4 version 递增写入）
     try {

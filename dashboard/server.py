@@ -562,6 +562,7 @@ POST_ROUTES = ("/api/internal/actionref", "/api/grant/issue", "/api/grant/approv
                "/api/project/purge", "/api/trash/empty", "/api/project/rename",
                "/api/intent/budget", "/api/intent/pause", "/api/worker/add",
                "/api/role/rotate", "/api/planner/remind", "/api/mission/update",
+               "/api/campaign/start", "/api/campaign/resume", "/api/campaign/stop", "/api/campaign/extend",
                "/api/auth/session",
                "/api/dsh/claim", "/api/dsh/assign", "/api/dsh/attach", "/api/dsh/assignment",
                "/api/dsh/heartbeat", "/api/dsh/usage",
@@ -1165,6 +1166,39 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 else:
                     return self._json({"ok": True, "action": "mission_update", "unchanged": True,
                                        "message": "范围字段未变更，无其它可更新字段"})
+            elif path == "/api/campaign/start":
+                import campaign as _camp
+                try:
+                    mm = int(body.get("max_minutes") if body.get("max_minutes") is not None else 120)
+                except Exception:
+                    return self._error_json(400, "ACTION_REJECTED", "max_minutes 必须为整数分钟")
+                if mm < 1 or mm > 10080:
+                    return self._error_json(400, "ACTION_REJECTED", "max_minutes 必须在 1..10080 之间")
+                out = _camp.start(target, max_minutes=mm, force=bool(body.get("force")))
+            elif path == "/api/campaign/resume":
+                import campaign as _camp
+                by_in = "user" if role == "ui" else str(body.get("by") or "user")
+                try:
+                    ext = int(body.get("extend_minutes") if body.get("extend_minutes") is not None else 0)
+                except Exception:
+                    return self._error_json(400, "ACTION_REJECTED", "extend_minutes 必须为整数分钟")
+                if ext < 0 or ext > 10080:
+                    return self._error_json(400, "ACTION_REJECTED", "extend_minutes 必须在 0..10080 之间")
+                out = _camp.resume(target, by=by_in, extend_minutes=ext)
+            elif path == "/api/campaign/stop":
+                import campaign as _camp
+                by_in = "user" if role == "ui" else str(body.get("by") or "user")
+                out = _camp.stop(target, by=by_in)
+            elif path == "/api/campaign/extend":
+                import campaign as _camp
+                by_in = "user" if role == "ui" else str(body.get("by") or "user")
+                try:
+                    mins = int(body.get("minutes") if body.get("minutes") is not None else 60)
+                except Exception:
+                    return self._error_json(400, "ACTION_REJECTED", "minutes 必须为整数分钟")
+                if mins < 1 or mins > 10080:
+                    return self._error_json(400, "ACTION_REJECTED", "minutes 必须在 1..10080 之间")
+                out = _camp.extend(target, minutes=mins, by=by_in)
             elif path == "/api/dsh/claim":
                 out = actions.dsh_claim(
                     target, body.get("intent_id"), body.get("agent"),
