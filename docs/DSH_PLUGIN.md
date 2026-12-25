@@ -5,7 +5,7 @@
 <h1 align="center">dsh-armament · DSH 插件</h1>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.8.6-7C3AED?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.8.7-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <a href="../README.md"><b>← 返回 Armament 主文档</b></a>
@@ -15,7 +15,16 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 
 > **免责声明**：本项目（含插件与内置 Armament 框架）仅允许用于已获得明确授权的安全测试、漏洞复现、防御研究与教学靶场；严禁任何未授权扫描、探测、入侵、攻击、数据窃取或破坏行为。使用者应自行确认测试授权与行为合规，因违规或滥用造成的一切后果由使用者自行承担（违规后果自负），项目作者与贡献者不承担任何责任。
 
-> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题；0.7.3 起项目删除前会自动停止该项目仍运行的 mproxy 录制器，解决 Windows 文件占用导致的删除失败；0.7.4 起修复旧目录重定向降级、PAUSED_CHANNEL 通道恢复死锁、多项目代理隔离与工具契约问题；0.7.5 起彻底移除 `probe.py` 直连出口，所有请求统一经 mproxy 并重构通道恢复；0.7.6 起修复 DSH `mission_update` 同步 `scope.json`/`constraints.json` 的方法授权链路；0.7.7 起挂载 `skill-filesystem`/`tool-skill` 修复 Worker 技能加载，禁用 Auto review 逐调用审查阻塞，并补齐 Worker 代理路径上下文与 mproxy 自动启动；0.7.8 起托管 Worker 可省略 `target`（自动绑定本次派单目标、跨目标显式传参 403 `TARGET_SCOPE_MISMATCH`），新增 `worker_prompt.js` 与 `docs/PROMPT_MAP.md`，`armament_worker_run` 支持 `skills` 必读技能参数；0.8.0 起新增 portable 执行层 `armament_exec`，Worker 统一用便携 POSIX bash 执行脚本，自动注入 mproxy 代理/CA/三个租约头，移除原生 `tool-pwsh`/`tool-bash`，修复 loopback `NO_PROXY` 绕过，并提供 `scripts/install-portable-runtime.ps1` 与 `docs/PORTABLE.md`；0.8.1 起加入受管浏览器会话票据、mproxy 真伪校验与启动锁、提示词单一事实源与运行时版本锁定，以及更新器 commit SHA 钉死/镜像同步/本地篡改保护；0.8.2 起修复 Windows 测试基架并清理非活跃旧 mitm-addon 快照；0.8.3 起新增 mproxy 空闲 10 分钟自动停（看门狗 + 审计）、插件退出收尾与只读「流量录制」徽标；0.8.4 起更新检查在 GitHub API 限流/不可用时自动回退 Git smart HTTP `info/refs` 与 `git ls-remote` 解析 commit SHA，并细化错误原因；0.8.5 起修复 Router 桥接 finding/verify 空 intent 400、仪表盘快照/目标扫描锁竞争与写通道 5 秒超时、mproxy `tcp_hosts=` 空串导致 HTTPS 全量透传且流量不落账（改为 `^$`），并镜像 ASCII CA 路径兼容 Windows 中文用户名；0.8.6 起修复 Router 与面板放宽 scope 被 403 `SCOPE_CHANGE_NEEDS_GRANT` 拦截的审批链路（签发一次性 actionRef 并携带同一 payload 重试），插件默认请求超时真正生效为 15 秒，并支持回收本 dataDir 登记的遗留受管仪表盘进程树、在默认端口被外部占用时沿用上次受管端口，阻止插件重载后端口漂移与双实例。
+> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题；0.7.3 起项目删除前会自动停止该项目仍运行的 mproxy 录制器，解决 Windows 文件占用导致的删除失败；0.7.4 起修复旧目录重定向降级、PAUSED_CHANNEL 通道恢复死锁、多项目代理隔离与工具契约问题；0.7.5 起彻底移除 `probe.py` 直连出口，所有请求统一经 mproxy 并重构通道恢复；0.7.6 起修复 DSH `mission_update` 同步 `scope.json`/`constraints.json` 的方法授权链路；0.7.7 起挂载 `skill-filesystem`/`tool-skill` 修复 Worker 技能加载，禁用 Auto review 逐调用审查阻塞，并补齐 Worker 代理路径上下文与 mproxy 自动启动；0.7.8 起托管 Worker 可省略 `target`（自动绑定本次派单目标、跨目标显式传参 403 `TARGET_SCOPE_MISMATCH`），新增 `worker_prompt.js` 与 `docs/PROMPT_MAP.md`，`armament_worker_run` 支持 `skills` 必读技能参数；0.8.0 起新增 portable 执行层 `armament_exec`，Worker 统一用便携 POSIX bash 执行脚本，自动注入 mproxy 代理/CA/三个租约头，移除原生 `tool-pwsh`/`tool-bash`，修复 loopback `NO_PROXY` 绕过，并提供 `scripts/install-portable-runtime.ps1` 与 `docs/PORTABLE.md`；0.8.1 起加入受管浏览器会话票据、mproxy 真伪校验与启动锁、提示词单一事实源与运行时版本锁定，以及更新器 commit SHA 钉死/镜像同步/本地篡改保护；0.8.2 起修复 Windows 测试基架并清理非活跃旧 mitm-addon 快照；0.8.3 起新增 mproxy 空闲 10 分钟自动停（看门狗 + 审计）、插件退出收尾与只读「流量录制」徽标；0.8.4 起更新检查在 GitHub API 限流/不可用时自动回退 Git smart HTTP `info/refs` 与 `git ls-remote` 解析 commit SHA，并细化错误原因；0.8.5 起修复 Router 桥接 finding/verify 空 intent 400、仪表盘快照/目标扫描锁竞争与写通道 5 秒超时、mproxy `tcp_hosts=` 空串导致 HTTPS 全量透传且流量不落账（改为 `^$`），并镜像 ASCII CA 路径兼容 Windows 中文用户名；0.8.6 起修复 Router 与面板放宽 scope 被 403 `SCOPE_CHANGE_NEEDS_GRANT` 拦截的审批链路（签发一次性 actionRef 并携带同一 payload 重试），插件默认请求超时真正生效为 15 秒，并支持回收本 dataDir 登记的遗留受管仪表盘进程树、在默认端口被外部占用时沿用上次受管端口，阻止插件重载后端口漂移与双实例；0.8.7 起修复保存 scope 时 https 被降级为 http、占位派单 targetPath 为空导致 `TARGET_NOT_FOUND`、mproxy 无 key/旧 key 租约全 409、`bridge_key` 未透传到 mproxy 导致浏览器票据 `BRIDGE_KEY_INVALID`，新增 campaign 时间盒提前告警与 `mode=quarantined` 重派指引。
+
+## 0.8.7：现场五层故障修复、时间盒提前告警与 mproxy 租约自愈（2026-12-25）
+
+- **Scope 协议保留/切换**：`/api/mission/update` 改为基于当前 canonical endpoints 增量更新，不再把 v4 scope 交给 legacy 迁移（v4 无顶层 scheme，会静默降级成 http）。只改方法或端口时保留 https；无 scheme 的 host:port 沿用同 host:port 既有端点，新端点按端口推断（443→https、80→http）；显式 `http://`/`https://` 可切换协议，仍走 Grant/actionRef 审批。`actions.py::update_mission` 用 canonical 兼容视图生成合同 hosts/allow_methods；`app.js::normalizeScopeHost` 保留显式 URL scheme；`service.js` 的 `mission_update.hosts` 参数归一同步保留显式 scheme。
+- **Worker 占位派单 targetPath**：`dshAssign` 返回 `target_path`，`armament_worker_run` 用于占位 run/targetRuntime/最终 run；`dshExec` 在 targetPath 为空或不存在时按 `run.target` 重新解析回填，失败报错带 target 名、记录路径与重解析结果。
+- **mproxy 租约密钥自愈**：`/__ping` 返回 `lease_ready` 与 `lease_key_fp`（SHA-256 前 16 位）；`service.js::_verifyMproxyTarget` 校验是否匹配本实例 `leaseKey`，不匹配时 `capture.py stop` 后 `ensure` 重建，重建仍不匹配返回 `MPROXY_LEASE_KEY_MISMATCH`。`_ensureCaptureViaTool` 的 stdin JSON 同时传 `lease_key` 与 `bridge_key`，`capture.py --stdio-keys` 透传到 `autostart.ensure`/`recorder.start`，修复浏览器 `/__ticket` `BRIDGE_KEY_INVALID`。
+- **Campaign 时间盒提前告警**：剩余时间 ≤ 阈值（默认时间盒 15%，限制 60–600 秒；120 分钟即 600 秒；`APF_CAMPAIGN_TIMEBOX_WARN_SEC` 可覆盖）时写一次 `TIMEBOX_WARNING` action 与 tick/status payload 的 `timebox_warning`，`resume` 重置；到期 `CAMPAIGN_PAUSED_TIME` 硬闸不变。
+- **隔离重派指引**：`close_assignment` 缺 `assignment_id` 报错提示改用 `mode=requeue`。
+- **测试**：`tests/unit/bugfix_087.test.mjs`（6 项）、`tests/unit/test_campaign_timebox_warning.py`（3 项）、`tests/unit/test_grants_actionref.py::test_08`。
 
 ## 0.8.6：Scope Grant 放宽链路、15 秒超时生效与受管仪表盘端口回收（2026-12-25）
 
@@ -194,7 +203,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 1. 先**完全退出 DSH Desktop**，再在终端安装（或直接用 DSH 插件页安装本地路径 / tarball）：
    ```powershell
    dsh plugin --profile desktop add <npm 包名或本地绝对路径>
-   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.8.6.tgz
+   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.8.7.tgz
    ```
 2. （0.8.0+ Worker 执行层需要）在插件仓库根目录安装一次便携运行时（Git for Windows 便携 bash/curl + 带 PyYAML/mitmproxy 的 venv；不需要管理员权限，不改系统 PATH/PAC/证书）：
    ```powershell

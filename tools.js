@@ -723,6 +723,8 @@ export function apply(ctx, config = {}) {
         let assignmentId = ''
         let assignmentState = ''
         let assignmentAttemptId = ''
+        let assignedTargetPath = String(resolvedTarget?.path || '')
+        let assignedTargetHosts = Array.isArray(resolvedTarget?.hosts) ? resolvedTarget.hosts : []
         let pendingRunId = ''
         if (intentId) {
           const running = (svc.listDshWorkers?.(targetName, sessionId) || []).filter(w => w.status === 'running')
@@ -822,6 +824,8 @@ export function apply(ctx, config = {}) {
           assignmentId = assigned.assignment_id
           assignmentState = assigned.assignment_state || 'dispatching'
           assignmentAttemptId = assigned.attempt_id || ''
+          if (assigned.target_path) assignedTargetPath = String(assigned.target_path)
+          if (assigned.target) targetName = String(assigned.target)
           // P0-3：assign 成功立刻登记占位 run 并启动 attach watchdog，覆盖 spawn 挂起窗口。
           try {
             const reserved = svc.reserveDshAssignment?.({
@@ -830,8 +834,8 @@ export function apply(ctx, config = {}) {
               name: args.name || args.description || intentId,
               label: args.description,
               target: targetName || args.target || '',
-              targetPath: resolvedTarget?.path || '',
-              scopeHosts: Array.isArray(resolvedTarget?.hosts) ? resolvedTarget.hosts : [],
+              targetPath: assignedTargetPath,
+              scopeHosts: assignedTargetHosts,
               sessionId,
             })
             if (!reserved?.id) throw new Error('服务未返回占位 run id')
@@ -849,7 +853,7 @@ export function apply(ctx, config = {}) {
             return `未派发：意图 ${intentId} 已被占用（assignment_id=${assignmentId}），但本地派单登记失败（${errorText(error)}），派单已转隔离待确认；请确认后由 Planner 显式 requeue。`
           }
         }
-        const targetRuntime = targetRuntimePaths(resolvedTarget?.path, svc.frameworkDir)
+        const targetRuntime = targetRuntimePaths(assignedTargetPath, svc.frameworkDir)
         const prompt = buildWorkerTaskPrompt({
           taskPrompt: args.prompt,
           intentId,
@@ -947,8 +951,8 @@ export function apply(ctx, config = {}) {
               name: started.name || args.name || runId,
               label: args.description,
               target: targetName,
-              targetPath: resolvedTarget?.path || '',
-              scopeHosts: Array.isArray(resolvedTarget?.hosts) ? resolvedTarget.hosts : [],
+              targetPath: assignedTargetPath,
+              scopeHosts: assignedTargetHosts,
               intentId,
               assignmentId,
               assignmentState: assignmentState || 'dispatching',

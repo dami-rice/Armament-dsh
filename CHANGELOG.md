@@ -1,3 +1,15 @@
+## DSH 插件 0.8.7：现场五层故障修复、时间盒提前告警与 mproxy 租约自愈（2026-12-25）
+
+- **Scope 协议不再被静默降级**：`dashboard/server.py` `/api/mission/update` 改为以当前 canonical `endpoints` 为基线增量更新（保留既有 scheme/端口/路径/端点方法）；无 scheme 的 `host:port` 沿用同 host:port 既有端点，新端点按端口推断（443→https、80→http）；显式 `http://`/`https://` 可触发协议切换并照常走 Grant/actionRef 审批。`dashboard/actions.py::update_mission` 在 v4 scope 下用 `legacy_view_for_target_scope` 生成合同/事件字段，避免写空 hosts/allow_methods；`dashboard/static/app.js::normalizeScopeHost` 保留显式 URL 协议，面板提示“切协议写 http:// 或 https://”；`service.js::validateParams` 的 `mission_update.hosts` 同样保留显式 scheme。
+- **Worker 占位派单 targetPath 为空修复**：`service.js::dshAssign` 返回已解析的 `target_path`；`tools.js::armament_worker_run` 用该值登记占位 run、targetRuntime 与最终 run，不再因首轮解析失败或 `resolveTarget` 异常写出空 `targetPath`（之前导致 attach 前 `armament_exec` 必报 `TARGET_NOT_FOUND`）。`service.js::dshExec` 在 `targetPath` 为空/不存在时先按 `run.target` 重新解析并回填，仍失败时错误信息包含 target 名、记录路径与重新解析结果。
+- **mproxy 租约密钥识别与自愈**：`capture/mitm_addon.py` 的 `/__ping` 新增 `lease_ready` 与 `lease_key_fp`（当前进程 lease_key 的 SHA-256 前 16 位）；`service.js` 校验 mproxy 指纹与本实例 `dashboardHost.leaseKey`，不匹配时先 `capture.py stop` 再 `ensure` 重建，重建后仍不匹配报 `MPROXY_LEASE_KEY_MISMATCH`，解决旧的无 key/旧 key mproxy 让全部租约被 409 `LEASE_SIG_INVALID` 拒绝却要到约 2 分钟后才自愈的问题。
+- **`bridge_key` 透传到 mproxy**：`service.js::_ensureCaptureViaTool` 的 stdin 握手 JSON 同时携带 `lease_key` 与 `bridge_key`；`capture.py --stdio-keys` 读取并向 `autostart.ensure` / `recorder.start` 透传，修复浏览器 `/__ticket` 的 `BRIDGE_KEY_INVALID`。
+- **Campaign 时间盒提前告警**：`campaign.py` 在剩余时间进入阈值（默认时间盒的 15%，限制 60–600 秒；120 分钟→提前 10 分钟；可用 `APF_CAMPAIGN_TIMEBOX_WARN_SEC` 覆盖）时写 `timebox_warning_sent/timebox_warning` 并追加一次 `TIMEBOX_WARNING` action，tick/status 的 payload 附带 `timebox_warning`；`resume` 重置告警标记。到期 `403 CAMPAIGN_PAUSED_TIME` 硬闸保持原样。
+- **隔离重派指引**：`graph.py::close_assignment` 在 `mode=open/quarantined` 缺 `assignment_id` 的报错里补充“若意图已隔离要重新派发，请改用 mode=requeue（可省略 assignment_id）”。
+- **行为确认（未改安全闸）**：`PROXY_BYPASS_DENIED` 是 `outbound_policy.js` 的预期拦截；`flows.jsonl` 为空/`ruled_out` 观测计数为 0 须先确认 mproxy 为当前实例带 key 运行（本次租约校验与 bridge_key 透传覆盖了现场无 key 实例场景）。
+- **测试**：新增 `tests/unit/bugfix_087.test.mjs`（6 项：dshAssign target_path、dshExec target 自愈与 TARGET_NOT_FOUND 明细、lease 指纹校验、旧 key mproxy stop+ensure、Router mission_update 保留显式 scheme）与 `tests/unit/test_campaign_timebox_warning.py`（3 项）；`test_grants_actionref.py::test_08` 覆盖保存 hosts 不降级 https、方法放宽保留 https:443、显式 http:// 经 Grant 切换。
+- **生效提示**：运行中的旧 DSH 插件、旧仪表盘与旧 mproxy 进程仍加载旧代码，部署 0.8.7 后需重启 DSH 才会加载新版本；旧遗留独立仪表盘进程不会被新版自动回收。
+
 ## DSH 插件 0.8.6：Scope Grant 放宽链路、15 秒超时生效与受管仪表盘端口回收（2026-12-25）
 
 - **Router `mission_update` 放宽 scope 403 修复**：`service.js::executeActionRef` 对 `mission_update` 在 DSH 用户确认后，凭 bridge_key 调用 `/api/internal/actionref` 铸一次性 actionRef（payload `{kind:"scope_relax", hosts, allowed_methods}`），再携带同一 payload、`actionRef` 与 `confirm:true` 调 `/api/mission/update`；无 scope 字段的合同更新仍直接发送。

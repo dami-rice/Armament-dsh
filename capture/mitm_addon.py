@@ -860,9 +860,21 @@ async def request(flow):
                         "reason": "mproxy 脚本热重载后子模块版本不一致，需通过启动器整进程重启 mproxy 恢复",
                     })
                     return
+                _lk_hex_ping = ""
+                try:
+                    import lease_auth as _la_ping
+                    _lk_hex_ping = str(_la_ping.get_lease_key_hex() or "")
+                except Exception:
+                    _lk_hex_ping = ""
+                _lk_fp_ping = ""
+                if _lk_hex_ping:
+                    import hashlib as _hashlib_ping
+                    _lk_fp_ping = _hashlib_ping.sha256(_lk_hex_ping.encode("utf-8")).hexdigest()[:16]
                 _local_json_response(flow, 200, {
                     "ok": True, "apf_mproxy": True, "apf_ping": True,
                     "target_hash": _recorder.target_hash_for(target_dir),
+                    "lease_ready": bool(_lk_hex_ping),
+                    "lease_key_fp": _lk_fp_ping,
                 })
                 return
             if path_local == "/__ticket":

@@ -145,7 +145,9 @@
     if (!host) return '';
     if (host.indexOf(':') >= 0 && host.charAt(0) !== '[') host = '[' + host + ']';
     var port = u.port || (u.protocol === 'http:' ? '80' : '443');
-    return host + ':' + port;
+    // 显式写出的 URL 保留协议（要切换 http/https 时必须写 http:// 或 https://）；
+    // 纯 host:port 仍返回裸写法，后端会沿用既有端点协议。
+    return (hasScheme ? u.protocol + '//' : '') + host + ':' + port;
   }
 
   /* ---------- API ---------- */
@@ -1189,7 +1191,7 @@
     missionDraft.scope.hosts = missionDraft.scope.hosts || [];
     missionDraft.scope.allow_methods = missionDraft.scope.allow_methods || [];
     missionDraft.forbidden = missionDraft.forbidden || [];
-    tagEditor('mission-hosts', missionDraft.scope.hosts, 'host:port / 域名 / URL 回车添加', normalizeScopeHost);
+    tagEditor('mission-hosts', missionDraft.scope.hosts, 'host:port / 域名 / URL 回车添加（切协议写 http:// 或 https://）', normalizeScopeHost);
     var mbox = $('mission-methods'); clear(mbox);
     ['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'].forEach(function (m) {
       var active = missionDraft.scope.allow_methods.indexOf(m) >= 0;

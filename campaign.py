@@ -361,6 +361,8 @@ def resume(target, by="user", extend_minutes=0):
         data["stop_by"] = ""
         data["stop_at"] = ""          # v8.1.1 P5.1：resume 必须把停机时间一起清掉
         data["paused_reason"] = ""
+        data["timebox_warning_sent"] = False
+        data["timebox_warning"] = ""
         data["updated_at"] = now
         data["next_tick_at"] = now
         data["no_progress_rounds"] = 0
@@ -752,6 +754,52 @@ def _active_elapsed_seconds(data, now=None):
     return max(0.0, now_e - started - paused - current_pause)
 
 
+def _timebox_warning_threshold(max_minutes):
+    try:
+        max_min = int(max_minutes or 0)
+    except Exception:
+        max_min = 0
+    if max_min <= 0:
+        return 0
+    try:
+        env_sec = int(os.environ.get("APF_CAMPAIGN_TIMEBOX_WARN_SEC") or 0)
+    except Exception:
+        env_sec = 0
+    if env_sec > 0:
+        return env_sec
+    # 默认提前量：时间盒的 15%，限制在 60s ~ 600s 之间（120 分钟盒 → 提前 10 分钟）。
+    return min(600, max(60, int(max_min * 60 * 0.15)))
+
+
+def _timebox_warning(data, now=None):
+    """时间盒临近到期时给 Planner/User 的提前告警；到期拦截仍由 _time_paused 硬闸负责。"""
+    if not isinstance(data, dict):
+        return None
+    try:
+        max_min = int(data.get("max_minutes") or 0)
+    except Exception:
+        max_min = 0
+    if max_min <= 0:
+        return None
+    elapsed = _active_elapsed_seconds(data, now=now)
+    remaining = int(max_min * 60 - elapsed)
+    if remaining <= 0:
+        return None
+    threshold = _timebox_warning_threshold(max_min)
+    if threshold <= 0 or remaining > threshold:
+        return None
+    return {
+        "code": "CAMPAIGN_TIMEBOX_SOON",
+        "remaining_seconds": remaining,
+        "remaining_minutes": round(remaining / 60.0, 2),
+        "threshold_seconds": threshold,
+        "max_minutes": max_min,
+        "reason": ("时间盒剩余约 %.1f 分钟（%d 秒）即将到期；到期后 campaign 将进入 PAUSED_TIME "
+                   "并阻断全部目标请求，请提前收尾或由 Leader/user 执行 campaign resume 重开/延长时间盒"
+                   % (remaining / 60.0, remaining)),
+    }
+
+
 def _time_paused(data):
     if not data.get("max_minutes"):
         return False, ""
@@ -892,6 +940,14 @@ def tick(target, respect_next=False):
         unverified = _unverified(target)
         budget_stop, budget_reason = _budget_paused(target)
         time_stop, time_reason = _time_paused(data)
+        time_warn = _timebox_warning(data, now=time.time())
+        time_warn_action = None
+        if time_warn and not data.get("timebox_warning_sent"):
+            data["timebox_warning_sent"] = True
+            data["timebox_warning"] = time_warn
+            time_warn_action = {"type": "TIMEBOX_WARNING", "reason": time_warn["reason"],
+                                "remaining_seconds": time_warn["remaining_seconds"],
+                                "code": time_warn["code"]}
         # v8.1.2 P0-5：通道质量是独立停止条件——目标全挂时继续烧预算毫无意义。
         channel_stop, channel_reason = False, ""
         try:
@@ -967,6 +1023,8 @@ def tick(target, respect_next=False):
 
         def _emit(status, actions, extra=None):
             prev_st = str(data.get("status") or "")
+            if time_warn_action:
+                actions = list(actions or []) + [time_warn_action]
             if prev_st.startswith("PAUSED") and float(data.get("paused_at") or 0) > 0:
                 # 自动从暂停态恢复时，结算暂停时长并清 paused_at，避免时间盒被暂停时间吃掉。
                 data["paused_seconds"] = round(
@@ -986,6 +1044,8 @@ def tick(target, respect_next=False):
                        "pending_directives": len(pending),
                        "unverified": len(unverified),
                        "can_close": can, "facts": facts}
+            if time_warn:
+                payload["timebox_warning"] = time_warn
             payload.update(extra or {})
             return _result(data, actions, payload)
 
@@ -1348,13 +1408,18 @@ def status(target):
     try:
         _elapsed = _active_elapsed_seconds(data)
         _max_min = int(data.get("max_minutes") or 0)
+        _warn_threshold = _timebox_warning_threshold(_max_min)
+        _remaining = max(0, int(_max_min * 60 - _elapsed)) if _max_min > 0 else None
         data["timebox"] = {
             "max_minutes": _max_min,
             "elapsed_seconds": round(_elapsed, 1),
             "elapsed_minutes": round(_elapsed / 60.0, 2),
             "paused_seconds": round(float(data.get("paused_seconds") or 0), 1),
             "paused_at": data.get("paused_at") or 0,
-            "remaining_seconds": (max(0, int(_max_min * 60 - _elapsed)) if _max_min > 0 else None),
+            "remaining_seconds": _remaining,
+            "warning_threshold_seconds": _warn_threshold,
+            "warning": bool(_remaining is not None and _warn_threshold > 0
+                            and 0 < _remaining <= _warn_threshold),
         }
     except Exception:
         pass

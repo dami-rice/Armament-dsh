@@ -95,10 +95,12 @@ def main():
     sub.add_parser("doctor", help="旁路取证自检：代理/钩子/端口/捕获活性与直连绕过风险")
 
     args = ap.parse_args()
+    _bridge_key_stdin = ""
     if args.stdio_keys:
         import threading as _th_ks
         import lease_auth as lease_auth
         _buf_ks = {}
+        _obj_ks = {}
 
         def _read_key_line_ks():
             try:
@@ -114,6 +116,8 @@ def main():
             _obj_ks = json.loads(_line_ks) if _line_ks.strip() else {}
             if isinstance(_obj_ks, dict) and str(_obj_ks.get("lease_key") or "").strip():
                 lease_auth.set_lease_key(str(_obj_ks["lease_key"]).strip())
+            if isinstance(_obj_ks, dict) and str(_obj_ks.get("bridge_key") or "").strip():
+                _bridge_key_stdin = str(_obj_ks["bridge_key"]).strip()
         except Exception:
             pass
 
@@ -139,13 +143,15 @@ def main():
         out = autostart.ensure(args.target, host=args.host, port=args.port,
                                force_hooks=bool(getattr(args, "force_hooks", False)),
                                install_system=bool(getattr(args, "install_system", False)
-                                                   and not bool(getattr(args, "no_system_hooks", False))))
+                                                   and not bool(getattr(args, "no_system_hooks", False))),
+                               bridge_key=_bridge_key_stdin)
     elif args.cmd == "start":
-        out = recorder.start(args.target, host=args.host, port=args.port)
+        out = recorder.start(args.target, host=args.host, port=args.port,
+                             bridge_key=_bridge_key_stdin)
         if not args.no_hooks:
             out = {"recorder": out,
                    "hooks": autostart.ensure(args.target, host=args.host, port=args.port,
-                                             force_hooks=True)}
+                                             force_hooks=True, bridge_key=_bridge_key_stdin)}
     elif args.cmd == "stop":
         out = autostart.stop(args.target)
     elif args.cmd == "status":

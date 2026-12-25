@@ -790,7 +790,10 @@ function validateParams(action, rawParams) {
           // 统一成精确 host:port；URL 保留自带协议，裸域名按 Web 习惯 https，回环/内网按 http。
           const defaultScheme = (/^localhost(?::|$)/i.test(s) || /^(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(s)) ? 'http' : 'https'
           const parsed = parseScopeEntry(s, defaultScheme)
-          if (parsed && !out.includes(parsed.host)) out.push(parsed.host)
+          if (!parsed) continue
+          // 显式写出的 URL 保留 scheme（用于 http↔https 切换）；裸 host:port 仍交给后端按既有端点/端口推断。
+          const value = parsed.explicitScheme ? `${parsed.scheme}://${parsed.host}` : parsed.host
+          if (!out.includes(value)) out.push(value)
         }
         return out
       }
@@ -2209,12 +2212,16 @@ export class ArmamentService {
       capScript = capScript || join(this.frameworkDir || tooling.frameworkDir || '', 'capture.py')
     }
     const leaseKey = text(this.dashboardHost?.leaseKey || '', 200).trim()
+    const bridgeKey = this._bridgeKeyForMproxy()
     const args = [capScript, '--target', String(targetPath), '--stdio-keys', 'ensure', '--no-system-hooks']
+    const stdinKeys = {}
+    if (leaseKey) stdinKeys.lease_key = leaseKey
+    if (bridgeKey) stdinKeys.bridge_key = bridgeKey
     const opts = {
       cwd: cwd || targetPath,
       code: 'CAPTURE_AUTOSTART_FAILED',
       label: 'mproxy 自动启动失败',
-      stdinText: (leaseKey ? JSON.stringify({ lease_key: leaseKey }) : '{}') + '\n',
+      stdinText: JSON.stringify(stdinKeys) + '\n',
     }
     try {
       const run = await this._runTool(pyExe, args, this.projectTimeoutMs, opts)
@@ -2806,6 +2813,7 @@ export class ArmamentService {
     return {
       ok: result.ok !== false,
       target: resolved.name,
+      target_path: resolved.path,
       intent_id: text(result.intent_id ?? id, 120),
       assignment_id: text(result.assignment_id ?? '', 120),
       assignment_state: text(result.assignment_state ?? 'dispatching', 30),
@@ -2980,6 +2988,28 @@ export class ArmamentService {
     })
   }
 
+  _leaseKeyFingerprint() {
+    const leaseKey = text(this.dashboardHost?.leaseKey || '', 200).trim()
+    if (!leaseKey) return ''
+    return createHash('sha256').update(Buffer.from(leaseKey, 'utf8')).digest('hex').slice(0, 16)
+  }
+
+  async _mproxyPing(port) {
+    const p = Number(port || 0)
+    if (!(p > 0 && p < 65536)) return null
+    const r = await this._mproxyHttpRequest(p, 'GET', 'http://apf-control.internal/__ping', { Host: 'apf-control.internal' })
+    if (!r.reachable || r.status !== 200 || !r.json || typeof r.json !== 'object') return null
+    return r.json
+  }
+
+  _mproxyPingLooksLeaseMismatch(ping, targetDir) {
+    if (!ping || ping.apf_mproxy !== true) return false
+    if (String(ping.target_hash || '') !== this._targetHashFor(targetDir)) return false
+    const fp = this._leaseKeyFingerprint()
+    if (!fp) return false
+    return ping.lease_ready !== true || String(ping.lease_key_fp || '') !== fp
+  }
+
   async _verifyMproxyTarget(targetDir, portOrOpts) {
     let port = 0
     if (typeof portOrOpts === 'number') port = portOrOpts
@@ -2991,10 +3021,12 @@ export class ArmamentService {
     if (recorder && Number(recorder.port || 0) > 0 && Number(recorder.port) !== Number(port)) {
       return false
     }
-    const host = '127.0.0.1'
-    const r = await this._mproxyHttpRequest(port, 'GET', 'http://apf-control.internal/__ping', { Host: 'apf-control.internal' })
-    if (!r.reachable || r.status !== 200 || !r.json || typeof r.json !== 'object') return false
-    return r.json.apf_mproxy === true && String(r.json.target_hash || '') === this._targetHashFor(targetDir)
+    const ping = await this._mproxyPing(port)
+    if (!ping) return false
+    if (ping.apf_mproxy !== true || String(ping.target_hash || '') !== this._targetHashFor(targetDir)) return false
+    const fp = this._leaseKeyFingerprint()
+    if (fp && (ping.lease_ready !== true || String(ping.lease_key_fp || '') !== fp)) return false
+    return true
   }
 
   _bridgeKeyForMproxy() {
@@ -3207,9 +3239,31 @@ export class ArmamentService {
     if (run.assignmentClosed) {
       throw new BridgeError('ASSIGNMENT_STALE', '当前派单已关闭/隔离/重派（assignmentClosed），禁止继续使用旧派单执行脚本；请等待 Planner 重新 attach。', 409)
     }
-    if (!run.targetPath || !existsSync(run.targetPath)) {
-      throw new BridgeError('TARGET_NOT_FOUND', '当前派单目标目录不存在，无法执行 armament_exec。', 404)
+    let targetPath = text(run.targetPath, 1000).trim()
+    if (!targetPath || !existsSync(targetPath)) {
+      const triedPath = targetPath || '(空)'
+      let healNote = ''
+      try {
+        const resolved = run.target
+          ? await this.resolveTarget(run.target, { sessionId })
+          : await this.resolveCallerTarget(target || '', { sessionId, agent: worker })
+        if (resolved?.path && existsSync(resolved.path)) {
+          run.targetPath = resolved.path
+          if (!run.target && resolved.name) run.target = resolved.name
+          targetPath = resolved.path
+          void this._saveDshWorkers()
+        } else {
+          healNote = `；重新解析结果仍不存在：${resolved?.path || '(空)'}`
+        }
+      } catch (healErr) {
+        healNote = `；重新解析失败：${String(healErr?.message ?? healErr)}`
+      }
+      if (!targetPath || !existsSync(targetPath)) {
+        throw new BridgeError('TARGET_NOT_FOUND',
+          `当前派单目标目录不存在，无法执行 armament_exec（target=${run.target || '未知'}，记录路径=${triedPath}${healNote}）。`, 404)
+      }
     }
+    run.targetPath = targetPath
     if (String(target || '').trim()) {
       const resolved = await this.resolveCallerTarget(target, { sessionId, agent: worker })
       const same = process.platform === 'win32'
@@ -3258,9 +3312,25 @@ export class ArmamentService {
       const portMismatch = Boolean(recorder && Number(recorder.port || 0) > 0
         && verifyPort > 0 && Number(recorder.port) !== verifyPort)
       const portBusy = verifyPort > 0 && await this._tcpReachable('127.0.0.1', verifyPort, 600)
-      if (portMismatch || portBusy) {
+      let pingNow = null
+      try { pingNow = verifyPort > 0 ? await this._mproxyPing(verifyPort) : null } catch {}
+      const leaseMismatch = this._mproxyPingLooksLeaseMismatch(pingNow, run.targetPath)
+      if (leaseMismatch || portMismatch || portBusy) {
         let tooling = { python: '', captureScript: join(this.frameworkDir || PACKAGE_ROOT || '', 'capture.py') }
         try { tooling = await this._resolveTooling(this.workspaceDir) } catch {}
+        if (leaseMismatch) {
+          // 旧实例/无钥匙 mproxy 的 __ping 也会成功，但所有已签名租约会被它 409 拒掉；
+          // 先停掉该实例，再交给 ensure 用当前实例的 lease_key 重建。
+          try {
+            await this._runTool(tooling.python || '', [
+              tooling.captureScript || join(this.frameworkDir || PACKAGE_ROOT || '', 'capture.py'),
+              '--target', run.targetPath, 'stop',
+            ], this.projectTimeoutMs, {
+              cwd: run.targetPath, code: 'CAPTURE_RESTART_FAILED', label: '重启 mproxy 失败',
+            })
+          } catch {}
+          await new Promise(resolveP => setTimeout(resolveP, 200))
+        }
         try {
           await this._ensureCaptureViaTool(run.targetPath, {
             python: tooling.python || '', captureScript: tooling.captureScript || join(this.frameworkDir || PACKAGE_ROOT || '', 'capture.py'),
@@ -3272,6 +3342,12 @@ export class ArmamentService {
         const retryPort = Math.floor(Number(proxyInfo?.activeProxyPort || 0))
         verifiedMp = retryPort > 0 ? await this._verifyMproxyTarget(run.targetPath, retryPort) : false
         if (!verifiedMp) {
+          let pingRetry = null
+          try { pingRetry = retryPort > 0 ? await this._mproxyPing(retryPort) : null } catch {}
+          if (leaseMismatch || this._mproxyPingLooksLeaseMismatch(pingRetry, run.targetPath)) {
+            throw new BridgeError('MPROXY_LEASE_KEY_MISMATCH',
+              `当前 mproxy 进程未持有本实例的租约密钥（lease_ready=${pingRetry?.lease_ready === true}，重启后仍不匹配），所有已签名租约会被 409 拒绝；请确认没有其他进程占用端口 ${retryPort} 后重试。`, 503)
+          }
           throw new BridgeError('MPROXY_VERIFY_FAILED', '当前端口非本项目真实 mproxy（__ping/target_hash 校验失败），已拒绝下发执行脚本。', 503)
         }
       }

@@ -996,25 +996,116 @@ class DashboardHandler(BaseHTTPRequestHandler):
                             raw_gm = [raw_gm]
                         gm_new = [str(x).strip().upper() for x in (raw_gm or []) if str(x).strip()]
 
-                    legacy_in = {
-                        "version": cur_c.get("version", 1),
-                        "scheme": cur_c.get("default_scheme") or cur_c.get("scheme") or "http",
-                        "allowed_methods": gm_new,
-                        "host_policies": s_req.get("host_policies", scope_cur.get("host_policies") or {}),
-                        "hosts": s_req.get("hosts", []),
-                    }
-                    if "hosts" not in s_req:
-                        # 由当前 endpoints 还原 host:port 列表交给迁移器
-                        lview = _ss.legacy_view_for_target_scope(cur_c)
-                        legacy_in["hosts"] = lview.get("hosts") or []
-                        legacy_in["scheme_by_host"] = lview.get("scheme_by_host") or {}
-                    migrated = _ss.migrate_scope_to_v4(legacy_in)
                     if isinstance(s_req.get("endpoints"), list) and s_req["endpoints"]:
                         spec_in = {"endpoints": s_req["endpoints"], "allowed_methods": gm_new}
                         spec_norm = _ss.normalize_intent_scope_spec(spec_in, cur_c)
                         cand_eps = spec_norm["endpoints"]
                     else:
-                        cand_eps = migrated["endpoints"]
+                        # 以当前规范 endpoints 为基线做增量更新，保留未被改动端点的 scheme/路径/方法；
+                        # 旧实现把 hosts 交给 legacy 迁移，而 v4 scope 没有顶层 scheme 字段，导致
+                        # 只改方法或只改 hosts 时 https 被静默降级成 http（SCHEME 误杀）。
+                        cand_eps = _copy.deepcopy(cur_c["endpoints"])
+                        if "hosts" in s_req:
+                            raw_hosts = s_req.get("hosts")
+                            if isinstance(raw_hosts, str):
+                                raw_hosts = [raw_hosts]
+                            if not isinstance(raw_hosts, list) or not raw_hosts:
+                                return self._error_json(400, "SCOPE_INVALID", "hosts 必须是非空数组")
+                            default_scheme = str(
+                                cur_c["endpoints"][0]["scheme"] if cur_c["endpoints"] else "http")
+                            existing_by_hp = {}
+                            for _ep in cur_c["endpoints"]:
+                                _hp = (str(_ep.get("host") or "").lower(), int(_ep.get("port") or 0))
+                                existing_by_hp.setdefault(_hp, []).append(_ep)
+                            new_eps = []
+                            seen_ep = set()
+
+                            def _push_ep(_e):
+                                _key = (
+                                    str(_e.get("scheme") or ""), str(_e.get("host") or ""),
+                                    int(_e.get("port") or 0),
+                                    tuple(_e.get("include_paths") or []),
+                                    tuple(_e.get("exclude_paths") or []),
+                                )
+                                if _key not in seen_ep:
+                                    seen_ep.add(_key)
+                                    new_eps.append(_e)
+
+                            for _raw_h in raw_hosts:
+                                _hs = str(_raw_h or "").strip()
+                                if not _hs:
+                                    continue
+                                _explicit_scheme = "://" in _hs
+                                try:
+                                    _parsed = _ss._endpoint_from_string(_hs, default_scheme)
+                                except Exception as _exc:
+                                    return self._error_json(400, "SCOPE_INVALID",
+                                                            "hosts 条目无法解析：%s（%s）" % (_hs, _exc))
+                                _host = str(_parsed.get("host") or "").strip("[]").lower()
+                                _scheme = str(_parsed.get("scheme") or "").strip().lower()
+                                _port = _parsed.get("port")
+                                if _port is None:
+                                    if _scheme == "https":
+                                        _port = 443
+                                    elif _scheme == "http":
+                                        _port = 80
+                                    elif not _explicit_scheme:
+                                        _matches = [_ep for (_h, _p), _eps in existing_by_hp.items()
+                                                    if _h == _host for _ep in _eps]
+                                        if len({int(_ep.get("port") or 0) for _ep in _matches}) == 1:
+                                            _port = int(_matches[0].get("port"))
+                                        else:
+                                            _port = 443 if default_scheme == "https" else 80
+                                    else:
+                                        _port = 443 if default_scheme == "https" else 80
+                                _port = int(_port)
+                                if not _explicit_scheme:
+                                    # 未显式写 scheme：沿用既有同 host:port 端点（兼容同端口 http/https 双协议）；
+                                    # 新端点按端口约定/既有默认协议推断，避免把 :443 误写成 http。
+                                    _matches = existing_by_hp.get((_host, _port)) or []
+                                    if _matches:
+                                        for _ep in _matches:
+                                            _push_ep(_copy.deepcopy(_ep))
+                                        continue
+                                    if not _scheme or _scheme not in ("http", "https"):
+                                        if _port == 443:
+                                            _scheme = "https"
+                                        elif _port == 80:
+                                            _scheme = "http"
+                                        else:
+                                            _scheme = default_scheme if default_scheme in ("http", "https") else "http"
+                                _same_scheme = [_ep for _ep in (existing_by_hp.get((_host, _port)) or [])
+                                                if str(_ep.get("scheme") or "") == _scheme]
+                                if _same_scheme:
+                                    for _ep in _same_scheme:
+                                        _push_ep(_copy.deepcopy(_ep))
+                                else:
+                                    _ep_new = _copy.deepcopy(_parsed)
+                                    _ep_new["scheme"] = _scheme
+                                    _ep_new["host"] = _host
+                                    _ep_new["port"] = _port
+                                    _ep_new.setdefault("include_paths", ["/"])
+                                    _ep_new.setdefault("exclude_paths", [])
+                                    _push_ep(_ep_new)
+                            if not new_eps:
+                                return self._error_json(400, "SCOPE_INVALID", "范围至少保留 1 个 host:port")
+                            cand_eps = new_eps
+                        _hp_in = s_req.get("host_policies")
+                        if isinstance(_hp_in, dict) and _hp_in:
+                            for _ep in cand_eps:
+                                _ep_key = ("[%s]:%d" % (_ep["host"], int(_ep["port"]))) if ":" in _ep["host"] else ("%s:%d" % (_ep["host"], int(_ep["port"])))
+                                _pol = _hp_in.get(_ep_key)
+                                if not isinstance(_pol, dict):
+                                    _pol = _hp_in.get(_ep["host"])
+                                if not isinstance(_pol, dict):
+                                    continue
+                                if isinstance(_pol.get("include_paths"), list) and _pol["include_paths"]:
+                                    _ep["include_paths"] = list(_pol["include_paths"])
+                                if isinstance(_pol.get("exclude_paths"), list):
+                                    _ep["exclude_paths"] = list(_pol["exclude_paths"])
+                                _pm = _pol.get("methods") or _pol.get("allowed_methods")
+                                if isinstance(_pm, list) and _pm:
+                                    _ep["allowed_methods"] = [str(x).strip().upper() for x in _pm if str(x).strip()]
                         if "allowed_methods" in s_req or "allow_methods" in s_req:
                             # 端点未显式指定 allowed_methods 时随全局 allowed_methods 继承调整
                             for _e in cand_eps:

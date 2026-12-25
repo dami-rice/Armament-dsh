@@ -866,7 +866,9 @@ def close_assignment(target, node_id, mode="quarantined", assignment_id="", reas
     if mode in ("open", "quarantined") and not aid:
         # 审计加固：关闭 running 派单必须带 assignment_id，防止空 id 误关刚被其他
         # Planner/Worker 接手的活跃派单（requeue 仍可省略，按 last_assignment_id 校验）。
-        raise ValueError("关闭派单失败：mode=%s 必须提供 assignment_id" % mode)
+        raise ValueError(
+            "关闭派单失败：mode=%s 必须提供 assignment_id；"
+            "若意图已隔离要重新派发，请改用 mode=requeue（显式重派，可省略 assignment_id）" % mode)
     why = str(reason or "").strip()[:500]
     by = str(actor or "").strip()[:130] or "dsh-armament"
     with ledger_mod.exclusive(target, "graph"):

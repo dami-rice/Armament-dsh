@@ -137,7 +137,9 @@ npm pack --dry-run --json
 
 `dashboard_host.js` 生成的 `leaseKey` 原先只经 stdin 传给 dashboard 进程，而 `service.js` 用独立子进程 `capture.py ensure` 拉起 mproxy，导致 mproxy 进程内 `lease_auth` 为空（无 key mproxy 会拒死已签名租约，且无法校验 `scope_mac`）。现修复为：
 
-- `service.js` 统一通过 `_ensureCaptureViaTool` 调用 `capture.py --target <t> --stdio-keys ensure --no-system-hooks`，并通过 `_runTool` 的 `options.stdinText` 把 `{"lease_key": ...}` 写入子进程 stdin；**钥匙绝不放入 argv 或环境变量**。
+- `service.js` 统一通过 `_ensureCaptureViaTool` 调用 `capture.py --target <t> --stdio-keys ensure --no-system-hooks`，并通过 `_runTool` 的 `options.stdinText` 把 `{"lease_key": ..., "bridge_key": ...}` 写入子进程 stdin；**钥匙绝不放入 argv 或环境变量**。
+- `0.8.7` 起 `/__ping` 额外返回 `lease_ready` 与 `lease_key_fp`（当前 mproxy 进程 lease_key 的 SHA-256 前 16 位）；`service.js::_verifyMproxyTarget` 校验其与本实例 `dashboardHost.leaseKey` 一致。若端口上是不带 key 或带旧 key 的遗留 mproxy（其 `__ping` 也会 200 但会 409 拒掉全部已签名租约），`dshExec` 会先调用 `capture.py stop` 再 `ensure` 用当前钥匙重建；重建后仍不匹配抛 `MPROXY_LEASE_KEY_MISMATCH`，避免 `LEASE_SIG_INVALID (no_key_in_process)` 长时间不愈。
+- `0.8.7` 起 `capture.py --stdio-keys` 同时读取 `bridge_key` 并传给 `autostart.ensure` / `recorder.start`（再经 stdin 交给 mitmdump），覆盖 `_ensureCaptureViaTool` 自动拉起 mproxy 的路径，避免浏览器 `/__ticket` 报 `BRIDGE_KEY_INVALID`。
 - `capture.py --stdio-keys` 在拉起 mproxy 前：① 守护线程读 stdin 首行 JSON 调 `lease_auth.set_lease_key`；② 若磁盘 `scope.json` 为 v4 且**完全无** `_integrity.scope_mac`，调 `scope_schema.sign_and_write_scope` 补签（已有 MAC 但校验不一致绝不自动重签，防洗白篡改）；随后同进程调 `autostart.ensure` → `recorder.start` 把 `lease_key` 写入 mitmdump stdin。
 - `recorder.py` 把布尔标记写入 `inventory/proxy-logs/recorder.json` **顶层字段 `has_lease_key`**（非 `.state` 子对象）。`autostart.ensure` 检测该字段：若为 `false` 而当前进程 `lease_auth.has_lease_key()` 为真，先停止该无钥匙实例并等端口释放，再重起带钥匙的 mproxy（仅操作该目标 `recorder.json` 记录的 PID，不碰系统钩子或其它项目进程）。
 

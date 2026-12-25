@@ -510,6 +510,76 @@ class GrantsActionRefTests(unittest.TestCase):
         self.assertEqual(st4, 200)
         self.assertFalse(js4.get("actionRef") or js4.get("action_ref"))
 
+    def test_08_mission_update_preserves_https_scheme_and_supports_explicit_http_grant(self):
+        """v0.8.7：保存 mission hosts 不能把 https 降级成 http；显式 URL scheme 可经 Grant 切换。"""
+        t = self._mk_target("g8")
+        d = self._start(t)
+
+        # 1) 同 host:port 原样保存（不带 scheme）不应被误判为放宽，也不能把 https:443 改成 http:80
+        st0, js0 = self._post(
+            d, "/api/mission/update",
+            {"target": str(t), "mission": {"hosts": ["example.com"]}, "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st0, 200, f"同范围保存应 200：{st0} {js0}")
+        scope0 = json.loads((Path(t) / "scope.json").read_text(encoding="utf-8"))
+        import scope_schema as _ss_t
+        canon0 = _ss_t.as_canonical_scope(scope0)
+        eps0 = canon0.get("endpoints") or []
+        self.assertEqual(len(eps0), 1)
+        self.assertEqual((eps0[0]["scheme"], eps0[0]["host"], eps0[0]["port"]), ("https", "example.com", 443))
+
+        # 2) 仅追加 POST（不传 hosts）也要保留 https scheme
+        payload_m = {"kind": "scope_relax", "hosts": ["example.com:443"],
+                     "allowed_methods": ["GET", "HEAD", "OPTIONS", "POST"]}
+        st1, js1 = self._post(
+            d, "/api/grant/approve",
+            {"target": str(t), "payload": payload_m, "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st1, 200, f"签发方法放宽 Grant 失败：{st1} {js1}")
+        ref_m = self._ref_from(js1)
+        st2, js2 = self._post(
+            d, "/api/mission/update",
+            {"target": str(t),
+             "mission": {"allow_methods": ["GET", "HEAD", "OPTIONS", "POST"]},
+             "actionRef": ref_m, "payload": payload_m, "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st2, 200, f"仅放宽方法应 200：{st2} {js2}")
+        scope1 = json.loads((Path(t) / "scope.json").read_text(encoding="utf-8"))
+        eps1 = scope1.get("endpoints") or []
+        self.assertEqual(len(eps1), 1)
+        self.assertEqual((eps1[0]["scheme"], eps1[0]["host"], eps1[0]["port"]), ("https", "example.com", 443),
+                         "仅放宽方法后必须仍是 https:443")
+        self.assertIn("POST", scope1.get("allowed_methods") or [])
+
+        # 3) 显式 http:// URL：无 actionRef 拒绝；签发 Grant 后切换为 http:80
+        payload_http = {"kind": "scope_relax", "hosts": ["http://example.com:80"],
+                        "allowed_methods": ["GET", "HEAD", "OPTIONS"]}
+        st3, js3 = self._post(
+            d, "/api/mission/update",
+            {"target": str(t),
+             "mission": {"hosts": ["http://example.com"], "allow_methods": ["GET", "HEAD", "OPTIONS"]},
+             "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st3, 403)
+        self.assertEqual(js3.get("code"), "SCOPE_CHANGE_NEEDS_GRANT")
+        st4, js4 = self._post(
+            d, "/api/grant/approve",
+            {"target": str(t), "payload": payload_http, "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st4, 200, f"签发切 http Grant 失败：{st4} {js4}")
+        ref_h = self._ref_from(js4)
+        st5, js5 = self._post(
+            d, "/api/mission/update",
+            {"target": str(t),
+             "mission": {"hosts": ["http://example.com"], "allow_methods": ["GET", "HEAD", "OPTIONS"]},
+             "actionRef": ref_h, "payload": payload_http, "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st5, 200, f"带 Grant 切换 http 应 200：{st5} {js5}")
+        scope2 = json.loads((Path(t) / "scope.json").read_text(encoding="utf-8"))
+        eps2 = scope2.get("endpoints") or []
+        self.assertEqual(len(eps2), 1)
+        self.assertEqual((eps2[0]["scheme"], eps2[0]["host"], eps2[0]["port"]), ("http", "example.com", 80))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

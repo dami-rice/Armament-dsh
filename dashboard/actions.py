@@ -507,8 +507,16 @@ def update_mission(target, payload, by="dashboard-user"):
         contract["notes"] = notes
     contract["goals"] = [{"id": g.get("id"), "text": g.get("text"), "metric": g.get("metric") or ""}
                          for g in (goals_doc.get("goals") or [])]
-    contract["scope"] = {"hosts": list(scope.get("hosts") or []),
-                         "allow_methods": list(scope.get("allowed_methods") or [])}
+    if scope.get("schema_version") == "scope/v4":
+        import scope_schema as _ss_contract
+        _lv_contract = _ss_contract.legacy_view_for_target_scope(scope)
+        _contract_hosts = list(_lv_contract.get("hosts") or [])
+        _contract_methods = list(_lv_contract.get("allowed_methods") or [])
+    else:
+        _contract_hosts = list(scope.get("hosts") or [])
+        _contract_methods = list(scope.get("allowed_methods") or [])
+    contract["scope"] = {"hosts": _contract_hosts,
+                         "allow_methods": _contract_methods}
     contract["forbidden"] = forbidden
     try:
         old_ver = int(mission.get("version") or 1)
@@ -525,13 +533,13 @@ def update_mission(target, payload, by="dashboard-user"):
         _atomic_json(scope_p, scope)
         _atomic_json(goals_p, goals_doc)
     events.append(target, "mission_updated",
-                  {"version": mission["version"], "hosts": scope.get("hosts") or [],
-                   "allow_methods": scope.get("allowed_methods") or [],
+                  {"version": mission["version"], "hosts": _contract_hosts,
+                   "allow_methods": _contract_methods,
                    "forbidden": forbidden},
                   actor=by)
     _audit(target, "update_mission", {"version": mission["version"],
-                                      "hosts": scope.get("hosts") or [],
-                                      "methods": scope.get("allowed_methods") or []})
+                                      "hosts": _contract_hosts,
+                                      "methods": _contract_methods})
     return {"schema": "dashboard-action/v1", "ok": True, "action": "update_mission",
             "version": mission["version"],
             "hosts": list(scope.get("hosts") or []),
