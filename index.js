@@ -22,7 +22,7 @@ export function apply(ctx, config = {}) {
     dashboardStartTimeoutMs: config.dashboardStartTimeoutMs,
     workspace: config.workspace ?? config.workspaceDir,
     dataDir,
-    requestTimeoutMs: config.requestTimeoutMs ?? 5000,
+    requestTimeoutMs: config.requestTimeoutMs ?? 15000,
     cacheMs: config.cacheMs ?? 1200,
     allowControl: config.allowControl !== false,
     auditFile: config.auditFile,

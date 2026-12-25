@@ -3987,6 +3987,26 @@ export class ArmamentService {
         const gid = issued?.grant_id || issued?.grant?.id || ''
         if (!gid) throw new BridgeError('GRANT_ISSUE_FAILED', '预算 Grant 签发失败（未返回 grant_id）', 502)
         sendBody = { ...record.body, grant_id: gid, confirm: true }
+      } else if (record.action === 'mission_update') {
+        // 用户在 DSH 确认弹窗批准 mission_update 后，桥接侧用 bridge_key 铸一次性 actionRef；
+        // 放宽 scope hosts/方法时 /api/mission/update 必须携带该 actionRef 与同一 payload。
+        const mission = (record.body?.mission && typeof record.body.mission === 'object')
+          ? record.body.mission : {}
+        const hasScopeFields = Array.isArray(mission.hosts) || Array.isArray(mission.allow_methods)
+        if (hasScopeFields) {
+          const scopePayload = {
+            kind: 'scope_relax',
+            hosts: Array.isArray(mission.hosts) ? mission.hosts.slice() : [],
+            allowed_methods: Array.isArray(mission.allow_methods) ? mission.allow_methods.slice() : [],
+          }
+          const mint = await this._requestJson('/api/internal/actionref', {
+            method: 'POST', bridge: true,
+            body: { target: record.body.target, payload: scopePayload, ttl: 120 },
+          })
+          const mintRef = mint?.actionRef || mint?.action_ref
+          if (!mintRef) throw new BridgeError('ACTION_REF_ISSUE_FAILED', '任务合同 Scope Grant 签发失败（未返回 actionRef）', 502)
+          sendBody = { ...record.body, actionRef: mintRef, payload: scopePayload, confirm: true }
+        }
       }
       const result = await this._requestJson(record.endpoint, { method: 'POST', body: sendBody })
       this._snapshotCache.delete(record.target_path)

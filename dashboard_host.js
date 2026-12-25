@@ -3,13 +3,14 @@
  *
  * 设计边界：
  *  - 只探测/启动本机回环地址；
- *  - 已有健康仪表盘时直接复用，绝不杀掉外部进程；
- *  - 只有本模块自己 spawn 的子进程才会在 dispose 时停止；
+ *  - 已有外部健康仪表盘时绝不复用、绝不杀掉（端口占用时另选空闲端口）；
+ *  - 仅回收本 dataDir 登记且命令行带同一 instance-tag 的遗留受管实例（防插件重载后端口漂移/双实例）；
+ *  - 只有本模块自己 spawn 的子进程才会在 dispose 时按进程树停止（兼容 Windows venv 启动器父子进程）；
  *  - 不依赖当前工作目录：框架根目录由 import.meta.url 定位到包根。
  */
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -145,6 +146,68 @@ function isPortFree(port, host = '127.0.0.1') {
   })
 }
 
+async function waitPortFree(port, timeoutMs = 3000, host = '127.0.0.1') {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await isPortFree(port, host)) return true
+    await sleep(120)
+  }
+  return await isPortFree(port, host)
+}
+
+function processAlive(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return false
+  try {
+    process.kill(n, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+async function processCommandLine(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return ''
+  try {
+    if (process.platform === 'linux') {
+      return readFileSync(`/proc/${n}/cmdline`, 'utf8').replace(/\0/g, ' ').trim()
+    }
+    if (process.platform === 'win32') {
+      const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${n}"; if ($p) { $p.CommandLine }`
+      for (const exe of ['powershell.exe', 'pwsh.exe']) {
+        try {
+          const { stdout } = await execFileAsync(exe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+            timeout: 5000, windowsHide: true, encoding: 'utf8',
+          })
+          return String(stdout || '').trim()
+        } catch {}
+      }
+      return ''
+    }
+    const { stdout } = await execFileAsync('ps', ['-p', String(n), '-o', 'command='], {
+      timeout: 3000, windowsHide: true, encoding: 'utf8',
+    })
+    return String(stdout || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+async function killProcessTree(pid) {
+  const n = Number(pid)
+  if (!Number.isInteger(n) || n <= 0) return
+  if (process.platform === 'win32') {
+    try {
+      await execFileAsync('taskkill', ['/PID', String(n), '/T', '/F'], { timeout: 5000, windowsHide: true })
+    } catch {}
+    return
+  }
+  try { process.kill(n, 'SIGTERM') } catch { return }
+  await sleep(150)
+  try { process.kill(n, 'SIGKILL') } catch {}
+}
+
 function getEphemeralPort(host = '127.0.0.1') {
   return new Promise((resolvePromise, rejectPromise) => {
     const tester = net.createServer()
@@ -157,10 +220,10 @@ function getEphemeralPort(host = '127.0.0.1') {
   })
 }
 
-export async function probeDashboard(baseUrl, timeoutMs = 1200) {
+export async function probeDashboard(baseUrl, timeoutMs = 1200, extraHeaders = {}) {
   try {
     const response = await fetch(`${stripTrailingSlash(baseUrl)}/api/health`, {
-      headers: { accept: 'application/json' },
+      headers: { accept: 'application/json', ...(extraHeaders || {}) },
       signal: AbortSignal.timeout(timeoutMs),
     })
     if (!response.ok) return { ok: false, error: `HTTP ${response.status}` }
@@ -198,6 +261,7 @@ export class DashboardHost {
     this._starting = null
     this._disposed = false
     this._pid = 0
+    this._instanceTag = ''
     this._spawnError = null
     this._output = ''
     // 本进程持有的三层控制面密钥：bridgeKey 仅内存握手给受管子进程，绝不落盘；
@@ -236,6 +300,87 @@ export class DashboardHost {
     }
   }
 
+  _instanceFilePath() {
+    const dir = this.dataDir || defaultArmamentDataDir(this.env)
+    return join(dir, 'control', 'dashboard-instance.json')
+  }
+
+  _readInstanceRecord() {
+    try {
+      const raw = readFileSync(this._instanceFilePath(), 'utf8')
+      const rec = JSON.parse(raw)
+      return rec && typeof rec === 'object' && !Array.isArray(rec) ? rec : null
+    } catch {
+      return null
+    }
+  }
+
+  _writeInstanceRecord(rec) {
+    try {
+      const file = this._instanceFilePath()
+      mkdirSync(dirname(file), { recursive: true })
+      const tmp = `${file}.tmp.${process.pid}.${Date.now()}`
+      writeFileSync(tmp, `${JSON.stringify(rec, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+      renameSync(tmp, file)
+    } catch {}
+  }
+
+  _removeInstanceRecord(predicate = null) {
+    const rec = this._readInstanceRecord()
+    if (!rec) return
+    if (typeof predicate === 'function' && !predicate(rec)) return
+    try { rmSync(this._instanceFilePath(), { force: true }) } catch {}
+  }
+
+  async _reclaimManagedRecord(rec) {
+    if (!rec || typeof rec !== 'object') return false
+    const recPort = Number(rec.port)
+    if (!Number.isInteger(recPort) || recPort <= 0 || recPort > 65535) return false
+    const recWsRaw = String(rec.workspace || '').trim()
+    if (!recWsRaw) return false
+    let recWs = ''
+    try { recWs = resolve(recWsRaw) } catch { return false }
+    const sameWs = process.platform === 'win32'
+      ? recWs.toLowerCase() === this.workspace.toLowerCase()
+      : recWs === this.workspace
+    if (!sameWs) return false
+    const tag = String(rec.instance_tag || '').trim()
+    if (!/^[0-9a-f]{8,64}$/i.test(tag)) return false
+    const pids = [...new Set([rec.server_pid, rec.launcher_pid]
+      .map(v => Number(v)).filter(n => Number.isInteger(n) && n > 0))]
+    let verified = false
+    let anyAlive = false
+    for (const pid of pids) {
+      if (!processAlive(pid)) continue
+      anyAlive = true
+      const cmd = await processCommandLine(pid)
+      if (cmd && cmd.includes('dashboard.server') && cmd.includes(`--instance-tag ${tag}`)) {
+        verified = true
+        break
+      }
+    }
+    if (!verified) {
+      // 登记的进程已全部不存在：视为陈旧登记，清理并在端口空闲时沿用上次端口。
+      if (!anyAlive && pids.length) {
+        this._removeInstanceRecord(r => String(r.instance_tag || '') === tag)
+        return true
+      }
+      return false
+    }
+    for (const pid of pids) {
+      if (processAlive(pid)) await killProcessTree(pid)
+    }
+    await waitPortFree(recPort, 3000)
+    this._removeInstanceRecord(r => String(r.instance_tag || '') === tag)
+    return true
+  }
+
+  async _reclaimManagedInstance(port) {
+    const rec = this._readInstanceRecord()
+    if (!rec || Number(rec.port) !== Number(port)) return false
+    return await this._reclaimManagedRecord(rec).catch(() => false)
+  }
+
   get managed() {
     return Boolean(this._owned && this._child && this._child.exitCode === null)
   }
@@ -250,6 +395,7 @@ export class DashboardHost {
       this._child = null
       this._owned = false
       this._pid = 0
+      this._instanceTag = ''
     }
   }
 
@@ -270,7 +416,7 @@ export class DashboardHost {
     }
     // 若本进程已持有仍存活的受管子进程，直接复用（invalidate 不重置 _owned/bridgeKey）
     if (this._child && this._child.exitCode === null && this._owned) {
-      const ownProbe = await probeDashboard(this.baseUrl, 1200)
+      const ownProbe = await probeDashboard(this.baseUrl, 1200, this.getAuthHeaders())
       if (ownProbe.ok && Number(ownProbe.data?.auth_protocol) === 1) {
         this._ready = true
         return this.baseUrl
@@ -301,22 +447,43 @@ export class DashboardHost {
       throw new DashboardHostError('DASHBOARD_WORKSPACE_FAILED', `无法创建 Armament 数据目录 ${this.workspace}：${error?.message ?? error}`, 500)
     }
 
-    // 端口选择：优先沿用配置/默认端口；被占用时自动选一个空闲本地端口，避免误杀其它进程。
-    let port = this.requestedPort || urlPort(this.baseUrl)
-    if (!port || !(await isPortFree(port))) {
+    // 端口选择：
+    // 1) 先回收本 dataDir 上次登记的受管实例（校验 workspace + 命令行 instance-tag），避免双实例；
+    // 2) 优先用配置/默认端口（若被外部进程占用则绝不触碰）；
+    // 3) 配置/默认端口不可用时，优先沿用上次登记的受管端口（新版重载后可保持端口稳定），最后才选临时端口。
+    let previousPort = 0
+    const staleRec = this._readInstanceRecord()
+    if (staleRec) {
       try {
-        port = await getEphemeralPort()
-      } catch (error) {
-        throw new DashboardHostError('DASHBOARD_PORT_FAILED', `找不到可用的本地端口：${error?.message ?? error}`, 500)
+        if (await this._reclaimManagedRecord(staleRec)) previousPort = Number(staleRec.port) || 0
+      } catch {}
+    }
+    let port = this.requestedPort || urlPort(this.baseUrl)
+    if (port && !(await isPortFree(port))) {
+      try {
+        if (await this._reclaimManagedInstance(port)) previousPort = Number(port) || previousPort
+      } catch {}
+    }
+    if (!port || !(await isPortFree(port))) {
+      if (previousPort && previousPort !== port && (await isPortFree(previousPort))) {
+        port = previousPort
+      } else {
+        try {
+          port = await getEphemeralPort()
+        } catch (error) {
+          throw new DashboardHostError('DASHBOARD_PORT_FAILED', `找不到可用的本地端口：${error?.message ?? error}`, 500)
+        }
       }
     }
     const managedUrl = `http://127.0.0.1:${port}`
+    const instanceTag = randomBytes(8).toString('hex')
     const childEnv = { ...this.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' }
     // 显式工作区模式不能继承宿主里可能存在的旧项目环境变量。
     delete childEnv.APF_TARGET
     delete childEnv.APF_PROJECT
 
-    const args = ['-m', 'dashboard.server', '--workspace', this.workspace, '--port', String(port)]
+    const args = ['-m', 'dashboard.server', '--workspace', this.workspace, '--port', String(port),
+      '--instance-tag', instanceTag]
     this._output = ''
     this._spawnError = null
     let child
@@ -365,7 +532,9 @@ export class DashboardHost {
         this._owned = false
         this._ready = false
         this._pid = 0
+        this._instanceTag = ''
       }
+      this._removeInstanceRecord(rec => Number(rec.launcher_pid) === Number(child.pid))
       if (!this._disposed && this.logger?.warn) {
         const tail = this._output.trim().split(/\r?\n/).slice(-5).join(' | ')
         this.logger.warn(`dsh-armament: 本地仪表盘已退出（code=${code ?? '-'}, signal=${signal ?? '-'}）${tail ? `：${tail}` : ''}`)
@@ -375,6 +544,7 @@ export class DashboardHost {
     this._owned = true
     this.baseUrl = managedUrl
     this._pid = child.pid || 0
+    this._instanceTag = instanceTag
 
     const deadline = Date.now() + this.startTimeoutMs
     while (Date.now() < deadline) {
@@ -384,24 +554,38 @@ export class DashboardHost {
       if (child.exitCode !== null) {
         break
       }
-      const probe = await probeDashboard(this.baseUrl, 700)
+      const probe = await probeDashboard(this.baseUrl, 700, this.getAuthHeaders())
       if (probe.ok && Number(probe.data?.auth_protocol) === 1) {
         this._ready = true
         this._pid = Number(probe.data?.pid || child.pid || 0)
+        this._writeInstanceRecord({
+          schema: 'dashboard-instance/v1',
+          instance_tag: instanceTag,
+          port,
+          workspace: this.workspace,
+          launcher_pid: Number(child.pid || 0),
+          server_pid: this._pid,
+          version: String(probe.data?.version || ''),
+          started_at: new Date().toISOString(),
+        })
         return this.baseUrl
       }
       await sleep(180)
     }
 
-    // 启动失败：清理已拉起的子进程，并把 stderr/stdout 尾部作为诊断信息抛出。
+    // 启动失败：清理已拉起的子进程（按进程树），并把 stderr/stdout 尾部作为诊断信息抛出。
     let tail = this._output.trim().split(/\r?\n/).slice(-6).join(' | ')
     if (this._spawnError) tail = `${this._spawnError.message || this._spawnError}${tail ? ` | ${tail}` : ''}`
-    try { if (child.exitCode === null) child.kill() } catch {}
+    for (const pid of new Set([child.pid, this._pid].map(Number).filter(n => Number.isInteger(n) && n > 0))) {
+      await killProcessTree(pid)
+    }
+    this._removeInstanceRecord(rec => String(rec.instance_tag || '') === instanceTag)
     if (this._child === child) {
       this._child = null
       this._owned = false
       this._ready = false
       this._pid = 0
+      this._instanceTag = ''
     }
     const reason = tail ? `：${tail}` : ''
     throw new DashboardHostError('DASHBOARD_START_FAILED', `本地 Armament 仪表盘启动失败（python=${pythonInfo.python}，端口=${port}）${reason}`, 502)
@@ -411,25 +595,36 @@ export class DashboardHost {
     if (this._disposed) return
     this._disposed = true
     const child = this._child
+    const serverPid = this._pid
+    const instanceTag = this._instanceTag
     this._child = null
     this._ready = false
     this._owned = false
     this._pid = 0
-    if (!child || child.exitCode !== null) return
-    await new Promise(resolvePromise => {
-      let settled = false
-      const finish = () => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolvePromise()
-      }
-      const timer = setTimeout(() => {
-        try { child.kill('SIGKILL') } catch {}
-        finish()
-      }, 1800)
-      child.once('exit', finish)
-      try { child.kill() } catch { finish() }
-    })
+    this._instanceTag = ''
+    if (!child && !serverPid) return
+    const pids = [...new Set([child?.pid, serverPid]
+      .map(v => Number(v)).filter(n => Number.isInteger(n) && n > 0))]
+    const waitExit = (child && child.exitCode === null)
+      ? new Promise(resolvePromise => {
+        let settled = false
+        const finish = () => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          resolvePromise()
+        }
+        const timer = setTimeout(() => {
+          try { child.kill('SIGKILL') } catch {}
+          finish()
+        }, 2500)
+        child.once('exit', finish)
+      })
+      : Promise.resolve()
+    for (const pid of pids) await killProcessTree(pid)
+    await waitExit
+    this._removeInstanceRecord(rec =>
+      (instanceTag && String(rec.instance_tag || '') === instanceTag)
+      || (child && Number(rec.launcher_pid) === Number(child.pid)))
   }
 }

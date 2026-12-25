@@ -1,3 +1,12 @@
+## DSH 插件 0.8.6：Scope Grant 放宽链路、15 秒超时生效与受管仪表盘端口回收（2026-12-25）
+
+- **Router `mission_update` 放宽 scope 403 修复**：`service.js::executeActionRef` 对 `mission_update` 在 DSH 用户确认后，凭 bridge_key 调用 `/api/internal/actionref` 铸一次性 actionRef（payload `{kind:"scope_relax", hosts, allowed_methods}`），再携带同一 payload、`actionRef` 与 `confirm:true` 调 `/api/mission/update`；无 scope 字段的合同更新仍直接发送。
+- **面板保存任务合同放宽 scope**：`dashboard/static/app.js` 的 `fetchJSON` 给错误附加 `status/code`，仅鉴权类 401/403 提示重新输入 UI token，不再把业务 403 `SCOPE_CHANGE_NEEDS_GRANT` 误判为登录失效；`confirm-save` 首次 `/mission/update` 遇 `SCOPE_CHANGE_NEEDS_GRANT` 时，先调 `/api/grant/approve`（`payload: scope_relax`, `confirm:true`）签发 Scope Grant，`dashboard/server.py` 对 `kind=scope_relax` 返回 60 秒一次性 `actionRef`，随后用同一 payload 重试 `/api/mission/update` 完成签名 scope 更新；其它 kind 不返还 actionRef，无 actionRef 直接放宽仍 403。
+- **15 秒默认请求超时真正生效**：`index.js` 原先显式传 `requestTimeoutMs: config.requestTimeoutMs ?? 5000`，覆盖了 0.8.5 在 `service.js` 设为 15000ms 的默认值；现改为 `?? 15000`。
+- **受管仪表盘端口漂移/双实例修复**：`dashboard_host.js` 持久化本 dataDir 受管实例登记 `<dataDir>/control/dashboard-instance.json`（`instance_tag`/`launcher_pid`/`server_pid`/`port`/`workspace`/`version`）；启动时先校验本 dataDir 登记记录（同 workspace、命令行含 `dashboard.server --instance-tag <tag>`）并回收旧受管实例进程树（Windows `taskkill /PID <pid> /T /F`，POSIX signal），再优先使用配置/默认端口；若默认端口被**外部服务**（如旧独立实例）占用则绝不触碰外部进程，并优先沿用上次登记的受管端口，避免每次插件重载都换随机端口与累积双实例；外部/非本插件登记的旧服务始终不被杀。若登记进程已全部退出则清理陈旧登记并沿用其端口。`server.py` 新增 `--instance-tag` 仅用于进程识别；`dispose()` 同时清理 launcher 与 venv 实际解释器子进程并移除登记；`probeDashboard` 支持透传鉴权头以在启动探测中取得实际服务 PID/version。
+- **测试**：新增 `tests/unit/router_mission_scope_ui.test.mjs`（`index.js` 15s 透传、Router actionRef 绑定 payload、遗留受管实例同端口回收）与 `tests/unit/test_grants_actionref.py::test_07_ui_scope_grant_approve_returns_one_time_actionref_and_updates_scope`；认证、版本、控制面锁与既有 `test_05` 全部回归通过。
+- **生效提示**：旧版 0.8.5 启动且未登记 `dashboard-instance.json` 的历史残留实例不会被新版自动识别回收，需在部署 0.8.6 时一次性清理旧进程；新版启动后的插件重载可由本机制自动回收并保持端口不变。
+
 ## DSH 插件 0.8.5：Router 桥接回写、仪表盘锁竞争与 mproxy HTTPS 记账修复（2026-12-25）
 
 - **Router 桥接 finding/verify 400 修复**：`tools.js` 的 `armament_finding_record` 与 `armament_finding_verify` 复核证据回写显式携带 `routerWrite: true`；`service.js::dshRecord` 仅在该显式开关下允许空 `intent_id`（Worker 无 intent 仍在本地 400 `INTENT_REQUIRED`）；`dashboard/server.py` `/api/dsh/record` 仅接受显式布尔 `router_write: true` 且限定为 `kind=finding`、带 `evidence_for` 的 Verifier 证据或带 `related_intent_id` 的归因回写，保留 Worker owner 锁与既有安全边界。

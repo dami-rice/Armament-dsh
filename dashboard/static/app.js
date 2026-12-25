@@ -161,13 +161,20 @@
     return fetch(url, options).then(function (res) {
       return res.json().then(function (data) {
         if (!res.ok || data.ok === false) {
+          var err = new Error((data && (data.error || data.code)) || ('HTTP ' + res.status));
+          err.status = res.status;
+          err.code = data && data.code;
           if (res.status === 401 || res.status === 403) {
             if (res.status === 401 && UI_TOKEN) {
               try { sessionStorage.removeItem('apf.ui.token'); } catch (e0) {}
             }
-            promptForTokenOnce();
+            // 仅鉴权类 403 提示重新输入 token；业务拒绝（如 SCOPE_CHANGE_NEEDS_GRANT）交由调用方处理
+            var authCode = String(err.code || '');
+            if (res.status === 401 || /^(AUTH_|UI_TOKEN_|BRIDGE_KEY_|HOST_|ORIGIN_|SESSION_|TOKEN_)/.test(authCode)) {
+              promptForTokenOnce();
+            }
           }
-          throw new Error((data && (data.error || data.code)) || ('HTTP ' + res.status));
+          throw err;
         }
         return data;
       });
@@ -1532,7 +1539,30 @@
         forbidden: missionDraft.forbidden || [],
         notes: missionDraft.notes || ''
       };
-      postAction('/mission/update', { mission: payload }).then(function (r) {
+      var scopePayload = {
+        kind: 'scope_relax',
+        hosts: (payload.hosts || []).slice(),
+        allowed_methods: (payload.allow_methods || []).slice()
+      };
+      function submitMission(extra) {
+        return postAction('/mission/update', Object.assign({ mission: payload, confirm: true }, extra || {}));
+      }
+      submitMission().catch(function (e) {
+        var code = String((e && e.code) || '');
+        var msg = String((e && e.message) || '');
+        if (code !== 'SCOPE_CHANGE_NEEDS_GRANT' && msg.indexOf('放宽授权范围') < 0) throw e;
+        // 放宽 scope：先由同源人工确认签发 Scope Grant 并取得一次性 actionRef，再重试保存
+        return postAction('/grant/approve', { payload: scopePayload, confirm: true }).then(function (g) {
+          var ref = (g && (g.actionRef || g.action_ref)) || '';
+          if (!ref) throw new Error('Scope Grant 签发失败：未返回一次性 actionRef');
+          return submitMission({
+            actionRef: ref,
+            payload: scopePayload,
+            confirm: true,
+            reason: '用户从面板确认修改授权范围（Scope Grant）'
+          });
+        });
+      }).then(function (r) {
         closeAllModals();
         toast(r.message || '任务合同已保存');
         refresh();

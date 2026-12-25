@@ -925,7 +925,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                        "error": cr.get("message") or ""}, 403)
                 g = _grants.issue_grant(target, pl, source="ui_confirm", via_action_ref=ref,
                                         ttl=body.get("ttl", 900))
-                return self._json({"ok": True, "grant_id": g["id"], "grant": g})
+                out = {"ok": True, "grant_id": g["id"], "grant": g}
+                # 人工确认放宽 scope 时，返回一张与该 payload 绑定的一次性 actionRef，
+                # 供前端紧接着调用 /api/mission/update（放宽必须携带 actionRef）。
+                # 注意：仅 scope_relax 类型返还，避免把仅批准预算的 Grant 变成任意范围放宽凭据。
+                if str(pl.get("kind") or "").strip() == "scope_relax":
+                    next_ref = _grants.create_action_ref(pl, role="ui", ttl=60, target=target)
+                    out.update({"actionRef": next_ref, "action_ref": next_ref, "exp_in": 60})
+                return self._json(out)
             elif path == "/api/grant/revoke":
                 import grants as _grants
                 gid_rev = body.get("grant_id") or body.get("id") or ""
@@ -1737,6 +1744,8 @@ def main(argv=None):
                     help="可选：回收站目录（必须在 workspace 内；默认 <workspace>/_trash）")
     ap.add_argument("--port", type=int, default=(
         runtime_env.dashboard_port() if runtime_env else 8799), help="本地端口（默认 8799）")
+    ap.add_argument("--instance-tag", default="",
+                    help="受管实例标识（仅用于父进程安全识别/回收遗留实例，不参与鉴权）")
     ap.add_argument("--open", action="store_true", help="启动后自动打开默认浏览器")
     ap.add_argument("--stdio-keys", action="store_true",
                     help="从 stdin 首行读取 {bridge_key, ui_token, lease_key} 握手 JSON（兼容显式开关）")
@@ -1791,6 +1800,7 @@ def main(argv=None):
     # 先完成 stdin 钥匙握手（5s 超时保护，超时/EOF 降级独立模式），再开始监听端口
     _handshake = _read_stdin_handshake(timeout=5.0)
     configure_auth(_handshake)
+    _AUTH["instance_tag"] = str(getattr(args, "instance_tag", "") or "")
 
     httpd = ThreadingHTTPServer(("127.0.0.1", int(args.port)), DashboardHandler)
     httpd.daemon_threads = True

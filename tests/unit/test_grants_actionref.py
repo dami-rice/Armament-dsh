@@ -448,6 +448,68 @@ class GrantsActionRefTests(unittest.TestCase):
         self.assertIn(st_use3, (400, 403))
         self.assertEqual(self._quota_of(t, iid), 250)
 
+    def test_07_ui_scope_grant_approve_returns_one_time_actionref_and_updates_scope(self):
+        """面板保存任务合同放宽 scope：/grant/approve 签发 Scope Grant + 一次性 actionRef，再带同一 payload 调 /mission/update。"""
+        t = self._mk_target("g7")
+        d = self._start(t)
+        scope_payload = {
+            "kind": "scope_relax",
+            "hosts": ["example.com"],
+            "allowed_methods": ["GET", "HEAD", "OPTIONS", "POST"],
+        }
+        # 1) 未带 actionRef 的放宽仍必须 403（门槛不能被绕过）
+        st0, js0 = self._post(
+            d, "/api/mission/update",
+            {"target": str(t),
+             "mission": {"hosts": ["example.com"], "allow_methods": ["GET", "HEAD", "OPTIONS", "POST"]},
+             "reason": "面板无 actionRef 放宽", "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st0, 403, f"无 actionRef 放宽仍应 403：{st0} {js0}")
+        self.assertEqual(js0.get("code"), "SCOPE_CHANGE_NEEDS_GRANT")
+
+        # 2) 面板确认后调用 /grant/approve：返回 Grant 和绑定同一 payload 的一次性 actionRef
+        st1, js1 = self._post(
+            d, "/api/grant/approve",
+            {"target": str(t), "payload": scope_payload, "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st1, 200, f"/grant/approve scope_relax 应 200：{st1} {js1}")
+        self.assertTrue(str(js1.get("grant_id") or "").startswith("G-"))
+        ref = self._ref_from(js1)
+        self.assertEqual(len(ref), 32, f"scope_relax 审批应返回 32 位一次性 actionRef：{js1}")
+        int(ref, 16)
+
+        # 3) 带同一 payload + actionRef 调 /mission/update 成功放宽
+        st2, js2 = self._post(
+            d, "/api/mission/update",
+            {"target": str(t),
+             "mission": {"hosts": ["example.com"], "allow_methods": ["GET", "HEAD", "OPTIONS", "POST"]},
+             "actionRef": ref, "payload": scope_payload,
+             "reason": "用户点击面板确认放宽", "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st2, 200, f"带 UI 签发 actionRef 放宽应成功：{st2} {js2}")
+        s_after = json.loads((Path(t) / "scope.json").read_text(encoding="utf-8"))
+        self.assertIn("POST", s_after.get("allowed_methods") or [])
+
+        # 4) 同一 actionRef 重放被拒
+        st3, js3 = self._post(
+            d, "/api/mission/update",
+            {"target": str(t),
+             "mission": {"hosts": ["example.com"], "allow_methods": ["GET", "HEAD", "OPTIONS", "POST", "PUT"]},
+             "actionRef": ref, "payload": scope_payload,
+             "reason": "重放 UI actionRef", "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st3, 403)
+        self.assertEqual(js3.get("code"), "ACTION_REF_USED")
+
+        # 5) 预算等其它 kind 的 Grant 审批不返还 actionRef（避免被挪用于范围放宽）
+        st4, js4 = self._post(
+            d, "/api/grant/approve",
+            {"target": str(t), "payload": {"kind": "budget_extend", "intent_id": "i-x", "amount": 10},
+             "confirm": True},
+            self._h_ui(d))
+        self.assertEqual(st4, 200)
+        self.assertFalse(js4.get("actionRef") or js4.get("action_ref"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
