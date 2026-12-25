@@ -1,3 +1,9 @@
+## DSH 插件 0.8.4：更新检查 commit SHA 解析限流回退与错误明细（2026-12-25）
+
+- **修复 `UPDATE_COMMIT_UNRESOLVED`**：GitHub API 未认证请求限流（HTTP 403 `x-ratelimit-remaining: 0`）或不可用时，`updater.js::_resolveCommitSha` 不再直接失败，依次回退到两类不占 GitHub API 限额的方式解析 40 位 commit SHA：① Git smart HTTP `info/refs?service=git-upload-pack` 广告解析（纯 fetch，不依赖本机 git 与 GitHub API）；② 本机 `git ls-remote`（PATH 或 `gitPath` 可用时）。仍只接受目标引用的精确匹配（`refs/heads/<ref>`、`refs/tags/<ref>` 或显式 `refs/...`），不放宽为浮动分支下载，解析结果继续钉死 commit SHA。
+- **错误信息更明确**：API 限流、info/refs 与 git ls-remote 各自的失败原因会拼入 `UPDATE_COMMIT_UNRESOLVED` 报错文本并写 warn 日志，不再只显示笼统的“无法解析”。
+- **测试**：新增 `tests/unit/updater_ref_fallback.test.mjs`（4 项：pkt-line / ls-remote 精确引用解析、API 403 限流回退 info/refs、全部失败时错误明细、无目标引用不得误取其他分支 SHA）。
+
 ## DSH 插件 0.8.3：mproxy 空闲自动停、退出收尾与只读录制状态（2026-12-25）
 
 - **mproxy 空闲自动停（看门狗）**：新增 `capture/idle_stop.py`；`dashboard/server.py` 启动后台线程（默认每 60 秒检查，`APF_MPROXY_IDLE_CHECK_SEC` 可调）扫描各目标 `inventory/proxy-logs/recorder.json`，当运行中的 mproxy 连续 `APF_MPROXY_IDLE_STOP_SEC` 秒（默认 600，设 `0/off` 关闭）无任何活动时调用 `recorder.stop` 正常收尾并写 `inventory/proxy-logs/idle-stop.jsonl` 审计记录；下次 `armament_exec`/`capture.py ensure` 会自动重新拉起。活动信号包括：`activity.json` 的 `exec_inflight` / `browser_sessions` / `exec_last_at`、`flows.jsonl` / `url_index.jsonl` / `failed_index.jsonl` 的 mtime、`recorder.json` 的 `started_at`；在途 `armament_exec` 与活跃受管浏览器会话期间不会停（陈旧计数分别 1 小时 / 2 小时后失效，防崩溃残留永久阻塞）。

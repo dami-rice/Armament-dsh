@@ -1,6 +1,6 @@
 {
   "name": "dsh-armament",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "type": "module",
   "description": "DeepSeek Harness (DSH) 专用 Armament 插件：会话级项目隔离、Router/Worker 子代理、Worker 回写、自动派单、单包内置框架、实时控制台、更新摘要弹窗与面板一键更新。仅限已获授权的安全测试。",
   "repository": {

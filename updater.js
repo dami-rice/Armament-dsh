@@ -177,6 +177,31 @@ export function parseGitCredentialOutput(output) {
   return ''
 }
 
+/**
+ * 从 Git smart HTTP 的 info/refs 广告（pkt-line 文本）或 `git ls-remote` 输出中解析引用对应的 40 位 commit SHA。
+ * 仅接受目标引用精确匹配（refs/heads/<ref>、refs/tags/<ref> 或 refs/... 全名），不接受任意 SHA。
+ */
+export function parseGitRefAdvertisement(text, ref) {
+  const raw = String(text || '')
+  const target = String(ref || '').trim()
+  if (!raw || !target) return ''
+  const wanted = target.startsWith('refs/')
+    ? [target]
+    : [`refs/heads/${target}`, `refs/tags/${target}`]
+  for (const full of wanted) {
+    const escaped = full.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const match = raw.match(new RegExp(`([0-9a-fA-F]{40}) ${escaped}(?=[\\x00\\s]|$)`))
+    if (match) return match[1].toLowerCase()
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/)
+    if (parts.length >= 2 && /^[0-9a-fA-F]{40}$/.test(parts[0]) && wanted.includes(parts[1])) {
+      return parts[0].toLowerCase()
+    }
+  }
+  return ''
+}
+
 function stripMarkdownInline(text) {
   return String(text || '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
@@ -608,6 +633,7 @@ export class PluginUpdater {
 
   async _resolveCommitSha(repo, token) {
     if (/^[0-9a-f]{40}$/i.test(this.ref)) return this.ref.toLowerCase()
+    const failures = []
     const apiUrl = `https://api.github.com/repos/${repo.slug}/commits/${encodeURIComponent(this.ref)}`
     try {
       const response = await this._request(apiUrl, {
@@ -619,11 +645,59 @@ export class PluginUpdater {
         const data = JSON.parse(await response.text())
         const sha = String(data?.sha || data?.object?.sha || '').trim().toLowerCase()
         if (/^[0-9a-f]{40}$/.test(sha)) return sha
+        failures.push('GitHub API 响应缺少合法 commit SHA')
+      } else {
+        const remaining = String(response.headers?.get?.('x-ratelimit-remaining') ?? '').trim()
+        if ((response.status === 403 || response.status === 429) && remaining === '0') {
+          failures.push(`GitHub API 限流（HTTP ${response.status}，未认证额度已用尽，可稍后重试或配置 githubToken）`)
+        } else {
+          failures.push(`GitHub API HTTP ${response.status}`)
+        }
       }
     } catch (error) {
-      this.logger?.warn?.(`dsh-armament: 解析远端 commit SHA 失败：${this._errorText(error)}`)
+      this.logger?.warn?.(`dsh-armament: 解析远端 commit SHA（GitHub API）失败：${this._errorText(error)}`)
+      failures.push(`GitHub API：${this._errorText(error)}`)
     }
-    throw new UpdaterError('UPDATE_COMMIT_UNRESOLVED', `无法将远端引用 ${this.ref} 解析为 40 位 commit SHA，拒绝按浮动分支下载`)
+
+    // 回退 1：Git smart HTTP 的 info/refs 广告不占 GitHub API 限流额度，也不依赖本机 git。
+    try {
+      const infoUrl = `${repo.webUrl}.git/info/refs?service=git-upload-pack`
+      const response = await this._request(infoUrl, {
+        timeoutMs: 15000,
+        headers: { 'user-agent': 'git/2.45.0', accept: '*/*' },
+      })
+      if (response.ok) {
+        const sha = parseGitRefAdvertisement(await response.text(), this.ref)
+        if (sha) return sha
+        failures.push(`info/refs 未找到 ${this.ref}`)
+      } else {
+        failures.push(`info/refs HTTP ${response.status}`)
+      }
+    } catch (error) {
+      failures.push(`info/refs：${this._errorText(error)}`)
+    }
+
+    // 回退 2：本机 git ls-remote（需 PATH 或 gitPath 中可用 git；同样不受 API 限流影响）。
+    const git = await this._resolveGit()
+    if (git) {
+      const targets = this.ref.startsWith('refs/') ? [this.ref] : [`refs/heads/${this.ref}`, `refs/tags/${this.ref}`]
+      try {
+        const { stdout } = await runCollect(git, ['ls-remote', repo.webUrl, ...targets], {
+          timeoutMs: 15000,
+          env: { ...this.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' },
+        })
+        const sha = parseGitRefAdvertisement(stdout, this.ref)
+        if (sha) return sha
+        failures.push(`git ls-remote 未找到 ${this.ref}`)
+      } catch (error) {
+        failures.push(`git ls-remote：${this._errorText(error)}`)
+      }
+    } else {
+      failures.push('未找到可用的本机 git')
+    }
+
+    this.logger?.warn?.(`dsh-armament: 解析远端 commit SHA 失败：${failures.join('；')}`)
+    throw new UpdaterError('UPDATE_COMMIT_UNRESOLVED', `无法将远端引用 ${this.ref} 解析为 40 位 commit SHA，拒绝按浮动分支下载（${failures.join('；').slice(0, 240)}）`)
   }
 
   async _fetchLatestVersion(repo, token, commitSha = '') {
