@@ -5,7 +5,7 @@
 <h1 align="center">dsh-armament · DSH 插件</h1>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.8.0-7C3AED?style=flat-square">
+  <img alt="version" src="https://img.shields.io/badge/version-0.8.4-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <a href="../README.md"><b>← 返回 Armament 主文档</b></a>
@@ -15,9 +15,33 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 
 > **免责声明**：本项目（含插件与内置 Armament 框架）仅允许用于已获得明确授权的安全测试、漏洞复现、防御研究与教学靶场；严禁任何未授权扫描、探测、入侵、攻击、数据窃取或破坏行为。使用者应自行确认测试授权与行为合规，因违规或滥用造成的一切后果由使用者自行承担（违规后果自负），项目作者与贡献者不承担任何责任。
 
-> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题；0.7.3 起项目删除前会自动停止该项目仍运行的 mproxy 录制器，解决 Windows 文件占用导致的删除失败；0.7.4 起修复旧目录重定向降级、PAUSED_CHANNEL 通道恢复死锁、多项目代理隔离与工具契约问题；0.7.5 起彻底移除 `probe.py` 直连出口，所有请求统一经 mproxy 并重构通道恢复；0.7.6 起修复 DSH `mission_update` 同步 `scope.json`/`constraints.json` 的方法授权链路；0.7.7 起挂载 `skill-filesystem`/`tool-skill` 修复 Worker 技能加载，禁用 Auto review 逐调用审查阻塞，并补齐 Worker 代理路径上下文与 mproxy 自动启动；0.7.8 起托管 Worker 可省略 `target`（自动绑定本次派单目标、跨目标显式传参 403 `TARGET_SCOPE_MISMATCH`），新增 `worker_prompt.js` 与 `docs/PROMPT_MAP.md`，`armament_worker_run` 支持 `skills` 必读技能参数；0.8.0 起新增 portable 执行层 `armament_exec`，Worker 统一用便携 POSIX bash 执行脚本，自动注入 mproxy 代理/CA/三个租约头，移除原生 `tool-pwsh`/`tool-bash`，修复 loopback `NO_PROXY` 绕过，并提供 `scripts/install-portable-runtime.ps1` 与 `docs/PORTABLE.md`。
+> 自 0.5.0 起，本插件所在仓库 `Armament-dsh` 直接合并了 Armament Python 框架，`package.json` 位于仓库根目录。npm 安装包里同时包含 JS 插件文件与运行所需的 Python 框架，不再需要单独 clone 第二个仓库或手写本机路径。0.6.0 起支持在面板内检查最新版本并一键更新；0.6.1 起仓库公开，公开状态下无需 Token 即可检查与更新；0.6.2 起更新通道优先走 GitHub API 并在不可用时回退 raw / codeload；0.7.0 起发现新版本后先弹出升级确认弹窗，展示更新摘要与升级说明，由用户确认后再生效；0.7.1 起更新缓存绑定当前安装版本，修复本机升级后旧缓存导致的“最新版本低于当前版本”显示问题；0.7.2 起合入纯净版清理、控制台项目删除、Planner 单写者派单、预算双轨与审计加固，并修复远端版本未提升导致检查更新始终显示已是最新的问题；0.7.3 起项目删除前会自动停止该项目仍运行的 mproxy 录制器，解决 Windows 文件占用导致的删除失败；0.7.4 起修复旧目录重定向降级、PAUSED_CHANNEL 通道恢复死锁、多项目代理隔离与工具契约问题；0.7.5 起彻底移除 `probe.py` 直连出口，所有请求统一经 mproxy 并重构通道恢复；0.7.6 起修复 DSH `mission_update` 同步 `scope.json`/`constraints.json` 的方法授权链路；0.7.7 起挂载 `skill-filesystem`/`tool-skill` 修复 Worker 技能加载，禁用 Auto review 逐调用审查阻塞，并补齐 Worker 代理路径上下文与 mproxy 自动启动；0.7.8 起托管 Worker 可省略 `target`（自动绑定本次派单目标、跨目标显式传参 403 `TARGET_SCOPE_MISMATCH`），新增 `worker_prompt.js` 与 `docs/PROMPT_MAP.md`，`armament_worker_run` 支持 `skills` 必读技能参数；0.8.0 起新增 portable 执行层 `armament_exec`，Worker 统一用便携 POSIX bash 执行脚本，自动注入 mproxy 代理/CA/三个租约头，移除原生 `tool-pwsh`/`tool-bash`，修复 loopback `NO_PROXY` 绕过，并提供 `scripts/install-portable-runtime.ps1` 与 `docs/PORTABLE.md`；0.8.1 起加入受管浏览器会话票据、mproxy 真伪校验与启动锁、提示词单一事实源与运行时版本锁定，以及更新器 commit SHA 钉死/镜像同步/本地篡改保护；0.8.2 起修复 Windows 测试基架并清理非活跃旧 mitm-addon 快照；0.8.3 起新增 mproxy 空闲 10 分钟自动停（看门狗 + 审计）、插件退出收尾与只读「流量录制」徽标；0.8.4 起更新检查在 GitHub API 限流/不可用时自动回退 Git smart HTTP `info/refs` 与 `git ls-remote` 解析 commit SHA，并细化错误原因。
 
-## 0.8.0：Portable 执行层 armament_exec（2026-12-23）
+## 0.8.4：更新检查 commit SHA 解析回退与错误明细（2026-12-25）
+
+- **修复 `UPDATE_COMMIT_UNRESOLVED`**：GitHub API 未认证限流（HTTP 403 `x-ratelimit-remaining: 0`）或不可用时，`updater.js::_resolveCommitSha` 依次回退到 Git smart HTTP `info/refs?service=git-upload-pack`（纯 fetch，不占 API 限额、不依赖本机 git）与本机 `git ls-remote`（PATH 或 `gitPath` 可用时）。只接受目标引用的精确匹配，结果仍钉死 40 位 commit SHA，不放宽为浮动分支下载。
+- **错误明细**：全部通道失败时把 API 限流、info/refs、git ls-remote 各自原因拼入 `UPDATE_COMMIT_UNRESOLVED` 报错并写 warn 日志。
+- **测试**：新增 `tests/unit/updater_ref_fallback.test.mjs`（4 项）。
+
+## 0.8.3：mproxy 空闲自动停、退出收尾与只读录制状态（2026-12-25）
+
+- **空闲看门狗**：`capture/idle_stop.py` + `dashboard/server.py` 后台线程每 60 秒检查（`APF_MPROXY_IDLE_CHECK_SEC`），运行中 mproxy 连续 `APF_MPROXY_IDLE_STOP_SEC`（默认 600，`0/off` 关闭）无活动则正常停止并写 `inventory/proxy-logs/idle-stop.jsonl`；活动信号含 `activity.json`（在途执行/浏览器会话/最近执行）、`flows.jsonl`/`url_index.jsonl`/`failed_index.jsonl` mtime 与 `recorder.json` 启动时间。
+- **活动标记与退出收尾**：`service.js` 维护 `activity.json`（`armament_exec` 在途计数、受管浏览器会话数），`dispose()` 遍历目标清单与 workspace 兜底停止运行中的录制器；仪表盘 `main()` 的 `finally` 尽力收尾。
+- **只读状态**：`dal.py` 快照新增 `idle_timeout_sec` / `last_activity_at` / `busy` / `busy_reason`；`client.js` 顶部只读徽标「流量录制 开/关 · :端口」，不新增写入口。
+- **测试**：新增 `test_mproxy_idle_stop.py`（15 项）与 `mproxy_idle_activity.test.mjs`（3 项）。
+
+## 0.8.2：Windows 测试基架修复与非活跃旧快照清理（2026-12-25）
+
+- **测试基架**：`runNpm` 按大小写无关合并 `PATH`/`Path`，修复 Windows 双键导致内层 npm 取不到 `pwsh`/`powershell`；测试探针增加 `agent: false` / `Connection: close` 修复 keep-alive 半关闭连接 `ECONNRESET`。
+- **旧快照清理**：`capture/recorder.py::cleanup_inactive_addon_snapshots()` 在启动时尽力清理不被当前 `recorder.json` 引用的超龄 `mitm-addon-snapshot/` 目录（默认保留 1 小时，失败不影响启动）；新增 `test_recorder_snapshot_cleanup.py`（12 项）。
+
+## 0.8.1：浏览器票据、mproxy 真伪与卫生、提示词单源与运行时锁定（2026-12-24）
+
+- **受管浏览器票据**：`createBrowserSession` 签发绑定 `(intent_id, attempt_id, fencing_token)` 的限时票据（`X-APF-Session-Ticket`），限定 `127.0.0.1` 代理（SPKI 固定）；mproxy 本地验证票据并覆盖权威租约头，关闭会话或租约后票据即刻失效，票据请求不写流量账本。
+- **mproxy 真伪与卫生**：`recorder.status` 校验 `__ping`/`__selfcheck` magic 与 `target_hash`；`recorder.start` 支持 `bridge_key` 经 stdin 传递；跨进程启动锁与 JSON/env 原子写；敏感头脱敏补全 `x-apf-session-ticket` / `x-apf-bridge-key` / `x-apf-fencing`。
+- **提示词单源**：`prompts/source/` 唯一真源 + `scripts/build_prompts.py`（`--check` 哈希防篡改）+ `scripts/sync_armament_skill.ps1`；统一默认只读 GET/HEAD/OPTIONS 与 Scope Grant 口径。
+- **更新器与运行时加固**：commit SHA 钉死下载与 `applied_commit_sha` 记录、精确镜像同步、原子备份/回滚、本地篡改检测拒绝（`UPDATE_LOCAL_MODIFIED`）、同版本新提交提示；`requirements-lock.txt` 锁定 PyYAML/mitmproxy；版本单源对齐；`armament_exec` 子进程私有 `TMPDIR` 与 JSON 写跨进程文件锁。
+- **测试**：`updater_mirror.test.mjs` 等 B3 回归套件。
 
 - **统一执行入口**：新增 `armament_exec(script, cwd?, timeout_ms?, target?)`，底层用便携 Git Bash/MSYS bash 执行 POSIX 脚本；`service.js::dshExec` 自动绑定当前 Worker 派单目标、拒绝 `--noproxy`/清空代理等绕过、必要时 `capture.py ensure --no-system-hooks` 拉起项目 mproxy，并自动注入代理、CA 与 `X-APF-Intent`/`X-APF-Attempt`/`X-APF-Fencing`（curl 临时 curlrc，Python requests 临时 sitecustomize）。Worker 不再需要手工 `source proxy-env` 或写 `-H`。
 - **Worker preset 收口**：`cordis.patch.yml` 移除 Worker 的 `tool-pwsh`/`tool-bash`，`worker_prompt.js` 与工具说明统一要求先 `armament_exec` 本地自检 → `armament_preflight` → `armament_attach` → `armament_exec` 执行所有命令 → `armament_finish`。
@@ -132,7 +156,7 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 ## 0.6.0：面板内版本检查与一键更新（2026-12-21）
 
 - **面板入口**：Armament 控制台标题右侧上方新增版本区域，显示「当前 vX → 最新 vY」；有更新时按钮为「一键更新」，已是最新时为「检查更新」，检查/更新中显示进度并禁用按钮；检查结果缓存默认 6 小时，过期后打开面板自动检查一次。
-- **更新来源**：从仓库 `package.json` 的 `repository`（或 `updateRepo`）解析 GitHub 仓库，通过 GitHub API / raw 读取 `updateRef`（默认 `main`）上的 `package.json` 版本并比较 semver；公开仓库无需 Token，私有 fork 或 API 限流场景优先用插件配置 `githubToken` / 环境变量 `ARMAMENT_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN`，未配置时调用本机 `git credential fill` 读取已保存的 GitHub 凭据。Token 只在内存中使用，不写入状态文件、日志或 API 响应。
+- **更新来源**：从仓库 `package.json` 的 `repository`（或 `updateRepo`）解析 GitHub 仓库；先把 `updateRef`（默认 `main`）解析并钉死为 40 位 commit SHA（GitHub API `commits/<ref>`，未认证限流/不可用时自动回退 Git smart HTTP `info/refs` 与 `git ls-remote`，不放宽为浮动分支下载），再按该 commit SHA 读取 `package.json` 版本（API contents，失败回退 raw）并比较 semver；公开仓库无需 Token，私有 fork 或 API 限流场景优先用插件配置 `githubToken` / 环境变量 `ARMAMENT_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN`，未配置时调用本机 `git credential fill` 读取已保存的 GitHub 凭据。Token 只在内存中使用，不写入状态文件、日志或 API 响应。
 - **下载与安装**：点击「一键更新」后异步下载 GitHub tarball 到临时目录，用系统 `tar` 解压并校验包名/版本/必要文件；将当前插件目录备份到 `~/.dsh/armament/updates/backup`，再覆盖安装插件目录（跳过 `tests/`、`__pycache__/`、`.git`、`.gitignore` 等开发文件）；安装失败时尝试从备份回滚并返回中文错误；完成后提示「重启 DSH 后生效」。
 - **开发目录保护**：如果插件目录存在 `.git`（运行自 Git 源码仓库），拒绝在线覆盖更新，避免破坏开发工作树。
 - **新增路由**：`GET /api/armament/update` 返回当前更新状态；`POST /api/armament/update` 接收 `{action:"check"|"apply"}`，异步执行，客户端轮询 `/api/armament/update` 获取进度。更新状态缓存在 `~/.dsh/armament/plugin-update.json`（只含版本号/检查时间/来源/仓库，不含 Token）。
@@ -154,12 +178,17 @@ DeepSeek Harness（DSH）专用插件：把内置的 Armament Python 框架与�
 1. 先**完全退出 DSH Desktop**，再在终端安装（或直接用 DSH 插件页安装本地路径 / tarball）：
    ```powershell
    dsh plugin --profile desktop add <npm 包名或本地绝对路径>
-   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.7.8.tgz
+   dsh plugin --profile desktop add D:\path\to\dsh-armament-0.8.4.tgz
    ```
-2. 重启 DSH Desktop，进入「Armament 指挥台」会话或打开 Armament 页签。
-3. 首次调用工具/页签时，插件自动复用已有仪表盘或拉起内置仪表盘；无需配置 `frameworkDir` / `pythonPath`。
+2. （0.8.0+ Worker 执行层需要）在插件仓库根目录安装一次便携运行时（Git for Windows 便携 bash/curl + 带 PyYAML/mitmproxy 的 venv；不需要管理员权限，不改系统 PATH/PAC/证书）：
+   ```powershell
+   pwsh -NoProfile -File .\scripts\install-portable-runtime.ps1
+   ```
+   默认安装到 `%USERPROFILE%\.dsh\armament\runtime\win32-x64`；详见 [PORTABLE.md](PORTABLE.md)。
+3. 重启 DSH Desktop，进入「Armament 指挥台」会话或打开 Armament 页签。
+4. 首次调用工具/页签时，插件自动复用已有仪表盘或拉起内置仪表盘；无需配置 `frameworkDir` / `pythonPath`。
 
-要求：本机有 Python 3.8+（或通过 `pythonPath` / 环境变量 `ARMAMENT_PYTHON` 指定）。核心框架仅用标准库；`PyYAML` 仅在夹具/基线功能中可选使用，缺失时不影响启动。
+要求：控制面与仪表盘需要本机 Python 3.8+（或通过 `pythonPath` / 环境变量 `ARMAMENT_PYTHON` 指定）；Worker 的 `armament_exec` 需要已安装便携运行时；mproxy 空闲自动停默认 600 秒，可用 `APF_MPROXY_IDLE_STOP_SEC` 调整（`0/off` 关闭）。
 
 ## 组成
 
