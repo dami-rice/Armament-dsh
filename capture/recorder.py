@@ -523,6 +523,43 @@ def start(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, allow_ho
     return state
 
 
+def _ascii_ca_mirror(ca_cert) -> str:
+    """Windows 用户名含非 ASCII 时，Git Bash 自带 curl 的 OpenSSL 读 CA 路径会失败（curl 77）。
+
+    把同一份 PEM 证书镜像到纯 ASCII 公共路径并返回该路径；非 Windows、路径已是 ASCII
+    或镜像失败时回退原路径。
+    """
+    ca = str(ca_cert or "")
+    if not ca:
+        return ""
+    if sys.platform != "win32" or all(ord(ch) < 128 for ch in ca):
+        return ca
+    try:
+        src = Path(ca)
+        if not src.is_file():
+            return ca
+        data = src.read_bytes()
+        tag = hashlib.sha256(str(src.resolve()).encode("utf-8")).hexdigest()[:16]
+        for key in ("PROGRAMDATA", "PUBLIC"):
+            base = os.environ.get(key) or ""
+            if not base or any(ord(ch) >= 128 for ch in base):
+                continue
+            try:
+                d = Path(base) / "Armament" / "ca"
+                d.mkdir(parents=True, exist_ok=True)
+                dest = d / ("mitm-ca-%s.pem" % tag)
+                if not dest.is_file() or dest.read_bytes() != data:
+                    tmp = dest.with_name(dest.name + ".tmp-%d" % os.getpid())
+                    tmp.write_bytes(data)
+                    os.replace(tmp, dest)
+                return str(dest)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ca
+
+
 def _start_impl(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, allow_hosts=None,
                 system_pac=False, bridge_key=""):
     root = _target_dir(target)
@@ -540,9 +577,11 @@ def _start_impl(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, al
     confdir.mkdir(parents=True, exist_ok=True)
     snapshot_addon = prepare_addon_snapshot(root)
     log = root / LOG
+    # tcp_hosts 必须是「永不匹配」的正则 ^$：空字符串会被 mitmproxy 解析成 ['']，
+    # 而空正则匹配所有主机，导致全部 HTTPS 走原始 TCP 透传、addon 记账完全失效。
     cmd = [mitm, "-s", str(snapshot_addon), "--listen-host", str(host), "-p", str(int(port)),
            "--set", "confdir=%s" % confdir,
-           "--set", "rawtcp=false", "--set", "tcp_hosts="]
+           "--set", "rawtcp=false", "--set", "tcp_hosts=^$"]
     _skip_next = False
     for x in (extra_args or []):
         sx = str(x)
@@ -552,7 +591,7 @@ def _start_impl(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, al
         if sx == "--set":
             _skip_next = True
             continue
-        if "allow_hosts" in sx:
+        if "allow_hosts" in sx or "tcp_hosts" in sx or sx == "--rawtcp" or sx.startswith("--rawtcp="):
             continue
         cmd.append(sx)
     # 系统 PAC 服务默认关闭（pac_port=0、env 置空）；仅显式 system_pac=True 才分配 PAC 端口。
@@ -619,6 +658,8 @@ def _start_impl(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, al
                 pass
         fh.close()
         raise RuntimeError("mitmdump 启动失败 rc=%s：%s" % (rc, _tail(log)))
+    raw_ca = confdir / "mitmproxy-ca-cert.pem"
+    ca_compat = _ascii_ca_mirror(raw_ca)
     state = {
         "schema": "capture-recorder/v2", "status": "running", "pid": proc.pid,
         "listen": "%s:%s" % (host, port), "host": str(host), "port": int(port),
@@ -631,7 +672,8 @@ def _start_impl(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, al
         "has_bridge_key": bool(bridge_key),
         "pac_port": pac_port, "pac_file": pac_file,
         "pac_url": ("http://%s:%d/proxy.pac" % (host, pac_port)) if pac_port else "",
-        "ca_cert": str(confdir / "mitmproxy-ca-cert.pem"),
+        "ca_cert": str(raw_ca),
+        "ca_cert_compat": ca_compat,
         "ca_cer": str(confdir / "mitmproxy-ca-cert.cer"),
         "note": "录制流量只作侦察输入，不是正式 finding 证据；正式证据用 record-exchange/verify",
     }

@@ -76,3 +76,52 @@ test('armament_status forwards session and agent to snapshot', async () => {
   assert.equal(calls[0][1].sessionId, 'router-session')
   assert.equal(calls[0][1].agent, 'dsh:worker-aa-12345678')
 })
+
+test('router finding_record / finding_verify pass empty intentId + routerWrite=true', async () => {
+  const recordCalls = []
+  const verifyCalls = []
+  const svc = {
+    noteTools() {},
+    async dshRecord(args) {
+      recordCalls.push(args)
+      if (args.kind === 'finding') {
+        return { finding_id: 'BR-router-1', merged: false, related_intent_id: args.relatedIntentId || '' }
+      }
+      return { evidence_ref: 'evidence/body/E-router-ev.json', evidence_id: 'E-router-ev' }
+    },
+    async dshVerifyFinding(args) {
+      verifyCalls.push(args)
+      return { finding_id: args.findingId, result: args.result, db_status: 'confirmed', verification_proof: 'independent_verifier' }
+    },
+  }
+  const { ctx, tools } = makeCtx(svc)
+  apply(ctx, { role: 'router' })
+  const exec = { agent: { id: 'router-main-12345678', sessionId: 'sess-router' } }
+
+  const recOut = await tools.get('armament_finding_record').execute({
+    title: '教师登录口令旁路',
+    summary: 'loginType=0 跳过验证码',
+    related_intent_id: 'intent-source-1',
+  }, exec)
+  assert.match(recOut, /BR-router-1/)
+  assert.equal(recordCalls[0].intentId, '')
+  assert.equal(recordCalls[0].relatedIntentId, 'intent-source-1')
+  assert.equal(recordCalls[0].routerWrite, true, 'Router finding_record 必须显式声明走无 intent 写通道')
+
+  const verOut = await tools.get('armament_finding_verify').execute({
+    finding_id: 'BR-router-1',
+    result: 'confirm',
+    repro_summary: '独立复测 loginType=0 返回 200 并携带 Set-Cookie',
+    related_intent_id: 'intent-source-1',
+  }, exec)
+  assert.match(verOut, /已确认/)
+  assert.equal(recordCalls[1].kind, 'evidence')
+  assert.equal(recordCalls[1].intentId, '')
+  assert.equal(recordCalls[1].relatedIntentId, 'intent-source-1')
+  assert.equal(recordCalls[1].routerWrite, true, 'Router finding_verify 复核证据必须显式声明 routerWrite')
+  assert.equal(recordCalls[1].payload.role, 'Verifier')
+  assert.equal(recordCalls[1].payload.evidence_for, 'BR-router-1')
+  assert.equal(verifyCalls.length, 1)
+  assert.equal(verifyCalls[0].relatedIntentId, 'intent-source-1')
+  assert.deepEqual(verifyCalls[0].evidence, ['evidence/body/E-router-ev.json'])
+})

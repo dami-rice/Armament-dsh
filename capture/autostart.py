@@ -138,7 +138,8 @@ def ensure(target, host="127.0.0.1", port=recorder.DEFAULT_PORT,
             return {"ok": True, "started": True, "pid": state.get("pid"),
                     "listen": state.get("listen"), "hosts": hosts, "state": state,
                     "hooks": _hook_summary(hooks),
-                    "ca_cert": state.get("ca_cert"), "target": str(root),
+                    "ca_cert": state.get("ca_cert"), "ca_cert_compat": state.get("ca_cert_compat"),
+                    "target": str(root),
                     "note": "显式 install_system=True：已安装系统钩子，流量自动落 inventory/proxy-logs/"}
         if hasattr(proxy_hooks, "register_process"):
             proxy_hooks.register_process(root, state)
@@ -149,7 +150,8 @@ def ensure(target, host="127.0.0.1", port=recorder.DEFAULT_PORT,
         return {"ok": True, "started": True, "pid": state.get("pid"),
                 "listen": state.get("listen"), "hosts": hosts, "state": state,
                 "hooks": {"skipped": "install_system_false"},
-                "ca_cert": state.get("ca_cert"), "target": str(root),
+                "ca_cert": state.get("ca_cert"), "ca_cert_compat": state.get("ca_cert_compat"),
+                "target": str(root),
                 "note": "已拉起 mproxy（未改系统 PAC/钩子）；加载项目 inventory/proxy-logs/proxy.env 或设 HTTP_PROXY 即可"}
     except Exception as exc:
         return {"ok": False, "error": str(exc), "target": str(root)}

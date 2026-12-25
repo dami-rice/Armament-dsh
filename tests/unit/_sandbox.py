@@ -547,7 +547,7 @@ def start_mitmdump_direct(target_dir, sandbox: Sandbox, host="127.0.0.1", port=N
         mitmdump_path(), "-s", str(ROOT / "capture" / "mitm_addon.py"),
         "--listen-host", host, "-p", str(port),
         "--set", f"confdir={confdir}",
-        "--set", "rawtcp=false", "--set", "tcp_hosts=",
+        "--set", "rawtcp=false", "--set", "tcp_hosts=^$",
     ] + list(extra_mitm_args or [])
     env = sandbox.env(target=t, extra={
         "APF_TARGET": str(t),

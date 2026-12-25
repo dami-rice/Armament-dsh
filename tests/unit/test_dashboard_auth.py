@@ -224,6 +224,56 @@ class DashboardAuthTests(unittest.TestCase):
         self.assertEqual(st_bad, 400, f"record intent_id='' 必须 400，实得 {st_bad}")
         self.assertEqual(len(findings_after), len(findings_before))
 
+        # Router 工具显式 router_write=true 且 intent_id 为空：允许落 finding（无 owner 锁，但仍归因可选）
+        st_rw, _, js_rw, _ = self._post(
+            d, "/api/dsh/record",
+            {"target": str(t), "intent_id": "", "router_write": True,
+             "related_intent_id": iid, "agent": "dsh:router-session",
+             "kind": "finding", "payload": {"title": "router-finding", "summary": "router write ok"}},
+            headers=bh)
+        self.assertEqual(st_rw, 200, f"Router finding_record 空 intent 应被 router_write 放行：{js_rw}")
+        self.assertEqual(str(js_rw.get("origin") or ""), "dsh-bridge")
+        self.assertTrue(str(js_rw.get("finding_id") or ""), f"应返回 finding_id：{js_rw}")
+        nodes_now = graph.load(str(t))
+        rw_fid = str(js_rw.get("finding_id") or "")
+        self.assertTrue(any(
+            str((n.get("payload") or {}).get("finding_id") or (n.get("payload") or {}).get("find_id")
+                or n.get("id") or "") == rw_fid
+            for n in nodes_now.values()), "Router 桥接回写的 finding 必须落进 graph.jsonl")
+
+        # router_write 必须是显式布尔 true；字符串 "true" 仍按原规则 400
+        findings_before2 = [n for n in graph.load(str(t)).values()
+                            if isinstance(n, dict) and n.get("kind") in ("finding", "find")]
+        st_rw_str, _, _, _ = self._post(
+            d, "/api/dsh/record",
+            {"target": str(t), "intent_id": "", "router_write": "true",
+             "agent": "dsh:worker-sec", "kind": "finding",
+             "payload": {"title": "string-flag", "summary": "should fail"}},
+            headers=bh)
+        self.assertEqual(st_rw_str, 400, "router_write 字符串不得视为显式开启")
+        findings_after2 = [n for n in graph.load(str(t)).values()
+                           if isinstance(n, dict) and n.get("kind") in ("finding", "find")]
+        self.assertEqual(len(findings_after2), len(findings_before2))
+
+        # Router 无 intent 写通道不允许裸写普通 evidence；但 Verifier 独立复核证据（带 evidence_for）允许
+        st_bare_ev, _, _, _ = self._post(
+            d, "/api/dsh/record",
+            {"target": str(t), "intent_id": "", "router_write": True,
+             "agent": "dsh:router-session", "kind": "evidence",
+             "payload": {"title": "bare", "summary": "no evidence_for"}},
+            headers=bh)
+        self.assertEqual(st_bare_ev, 400, "router_write 裸写 evidence 必须拒绝")
+        finding_id = str(js_rw.get("finding_id") or "")
+        st_ver, _, js_ver, _ = self._post(
+            d, "/api/dsh/record",
+            {"target": str(t), "intent_id": "", "router_write": True,
+             "related_intent_id": iid, "agent": "dsh:router-session", "kind": "evidence",
+             "payload": {"title": "独立复核证据", "summary": "verified", "role": "Verifier",
+                         "evidence_for": finding_id, "verdict": "confirmed"}},
+            headers=bh)
+        self.assertEqual(st_ver, 200, f"Router Verifier 复核证据应放行：{js_ver}")
+        self.assertEqual(str(js_ver.get("origin") or ""), "dsh-bridge")
+
     # 6) managed=False 独立模式下 /api/dsh/* 一律非 2xx（409/403）且状态不变
     def test_06_standalone_mode_blocks_dsh_bridge_even_with_forged_headers(self):
         t, iid = self._mk_target("p6")

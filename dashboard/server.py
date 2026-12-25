@@ -66,10 +66,28 @@ except Exception:  # 允许直接 `python dashboard/server.py` 运行
     from dashboard import dal
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-_BUILD_LOCK = threading.Lock()
+_BUILD_LOCK = threading.Lock()  # 仅序列化项目目录级管理动作；绝不覆盖只读快照构建 / 目标列表扫描
+_CACHE_LOCK = threading.Lock()  # 只保护内存缓存与代数计数，持锁时间为微秒级
+_SNAP_GEN = 0
+_TARGETS_GEN = 0
 _CONFIG = {"target": "", "workspace": "", "trash_dir": "", "extra_roots": []}
 _SHUTDOWN = threading.Event()
 _SNAP_CACHE = {}
+_SNAP_BUILD_LOCKS = {}
+_TARGETS_BUILD_LOCK = threading.Lock()
+_TARGETS_CACHE = {"at": 0.0, "items": None, "gen": -1}
+_TARGETS_CACHE_TTL = 5.0
+
+
+def _invalidate_caches(include_targets: bool = False):
+    """写操作完成后递增快照代数并清缓存；不等待任何正在进行的快照构建。"""
+    global _SNAP_GEN, _TARGETS_GEN
+    with _CACHE_LOCK:
+        _SNAP_GEN += 1
+        _SNAP_CACHE.clear()
+        if include_targets:
+            _TARGETS_GEN += 1
+            _TARGETS_CACHE.update({"at": 0.0, "items": None, "gen": -1})
 
 AUTH_PROTOCOL = 1
 _AUTH = {"ui_token": None, "bridge_key": None, "lease_key": None, "managed": False}
@@ -445,12 +463,28 @@ def _project_display_name(project_dir: Path, manifest: dict | None = None) -> st
 
 
 def _get_snapshot(target: str, max_age: float = 2.0) -> dict:
-    """同一 target 的 SSE/轮询共享短时缓存，避免多个连接重复构建快照造成锁竞争。"""
-    with _BUILD_LOCK:
-        now = time.monotonic()
+    """同一 target 的 SSE/轮询共享短时缓存；只按 target 串行构建，不占用全局 _BUILD_LOCK。
+
+    /api/targets 慢扫描或项目移动期间，读快照与 /api/dsh/* 写回不再互相阻塞。
+    写操作通过 _invalidate_caches() 递增代数；构建期间发生过写入的结果不写回缓存。
+    """
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        gen = _SNAP_GEN
         entry = _SNAP_CACHE.get(target)
-        if entry and (now - entry["ts"]) < max_age:
+        if entry and entry.get("gen") == gen and (now - entry["ts"]) < max_age:
             return entry["snap"]
+        build_lock = _SNAP_BUILD_LOCKS.get(target)
+        if build_lock is None:
+            build_lock = threading.Lock()
+            _SNAP_BUILD_LOCKS[target] = build_lock
+    with build_lock:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            gen = _SNAP_GEN
+            entry = _SNAP_CACHE.get(target)
+            if entry and entry.get("gen") == gen and (now - entry["ts"]) < max_age:
+                return entry["snap"]
         snap = dal.build_snapshot(target)
         try:
             from dashboard import v2 as dal_v2
@@ -458,8 +492,32 @@ def _get_snapshot(target: str, max_age: float = 2.0) -> dict:
         except Exception:
             # 适配层失败时退回 v1，保证快照接口可用
             pass
-        _SNAP_CACHE[target] = {"ts": time.monotonic(), "snap": snap}
+        with _CACHE_LOCK:
+            if _SNAP_GEN == gen:
+                _SNAP_CACHE[target] = {"ts": time.monotonic(), "gen": gen, "snap": snap}
         return snap
+
+
+def _get_targets_cached(max_age: float = _TARGETS_CACHE_TTL):
+    """项目卡片列表短时缓存：避免前端轮询/工具调用每次都全量扫目录大小与账本。"""
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        gen = _TARGETS_GEN
+        entry = _TARGETS_CACHE
+        if entry.get("items") is not None and entry.get("gen") == gen and (now - float(entry.get("at") or 0.0)) < max_age:
+            return entry["items"]
+    with _TARGETS_BUILD_LOCK:
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            gen = _TARGETS_GEN
+            entry = _TARGETS_CACHE
+            if entry.get("items") is not None and entry.get("gen") == gen and (now - float(entry.get("at") or 0.0)) < max_age:
+                return entry["items"]
+        items = _list_targets(include_stats=True)
+        with _CACHE_LOCK:
+            if _TARGETS_GEN == gen:
+                _TARGETS_CACHE.update({"at": time.monotonic(), "items": items, "gen": gen})
+        return items
 
 
 _FP_DROP_KEYS = {
@@ -1046,15 +1104,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     attempt_id=body.get("attempt_id") or "")
             elif path == "/api/dsh/record":
                 iid_rec = str(body.get("intent_id") or "").strip()
-                if not iid_rec:
+                router_write = body.get("router_write") is True
+                if not iid_rec and not router_write:
                     return self._error_json(400, "INTENT_REQUIRED", "桥接回写 record 必须携带非空 intent_id")
-                try:
-                    import graph as _graph_mod
-                    _nodes = _graph_mod.load(target)
-                    if not isinstance(_nodes, dict) or iid_rec not in _nodes or (_nodes[iid_rec] or {}).get("kind") != "intent":
-                        return self._error_json(400, "INTENT_NOT_FOUND", "record 的 intent_id 不存在或不是 intent 节点")
-                except Exception as exc:  # noqa: BLE001
-                    return self._error_json(400, "INTENT_VALIDATE_FAILED", "校验 intent_id 失败：%s" % exc)
+                if iid_rec:
+                    try:
+                        import graph as _graph_mod
+                        _nodes = _graph_mod.load(target)
+                        if not isinstance(_nodes, dict) or iid_rec not in _nodes or (_nodes[iid_rec] or {}).get("kind") != "intent":
+                            return self._error_json(400, "INTENT_NOT_FOUND", "record 的 intent_id 不存在或不是 intent 节点")
+                    except Exception as exc:  # noqa: BLE001
+                        return self._error_json(400, "INTENT_VALIDATE_FAILED", "校验 intent_id 失败：%s" % exc)
+                else:
+                    kind_rec = str(body.get("kind") or "evidence").strip().lower()
+                    payload_rec = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                    verifier_repro = (
+                        kind_rec == "evidence"
+                        and str(payload_rec.get("role") or "").strip().lower() == "verifier"
+                        and bool(str(payload_rec.get("evidence_for") or "").strip())
+                    )
+                    if not (kind_rec == "finding" or verifier_repro
+                            or str(body.get("related_intent_id") or "").strip()):
+                        # Router 无 intent 写通道只接受 finding 候选或 Verifier 独立复核证据；
+                        # 显式拒绝裸写 evidence/fact，避免把显式开关误用成匿名写入口。
+                        return self._error_json(400, "INTENT_REQUIRED",
+                                                "Router 无 intent 回写仅允许 kind=finding 或 Verifier 复核证据（evidence_for）")
                 out = actions.dsh_record(
                     target, iid_rec, body.get("agent"),
                     kind=body.get("kind") or "evidence",
@@ -1087,8 +1161,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     reason=body.get("reason") or "")
             else:
                 return self._error_json(404, "NOT_FOUND", "unknown action path")
-            with _BUILD_LOCK:
-                _SNAP_CACHE.clear()
+            _invalidate_caches()
             return self._json(out)
         except ValueError as exc:
             exc_code = str(getattr(exc, "code", "") or "")
@@ -1157,8 +1230,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _api_targets(self):
         try:
-            with _BUILD_LOCK:
-                items = _list_targets(include_stats=True)
+            items = _get_targets_cached()
             workspace = str(_CONFIG.get("workspace") or "")
             td = _get_trash_dir()
             return self._json({
@@ -1368,7 +1440,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 _append_audit(td, record)
             except Exception as exc:  # noqa: BLE001
                 return self._error_json(500, "AUDIT_ERROR", str(exc))
-            _SNAP_CACHE.clear()
+            _invalidate_caches(include_targets=True)
 
         return self._json({"ok": True, "from": str(src), "to": str(dest),
                            "name": name, "bytes": nbytes, "trashed_at": now})
@@ -1460,7 +1532,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 _append_audit(td, record)
             except Exception as exc:  # noqa: BLE001
                 return self._error_json(500, "AUDIT_ERROR", str(exc))
-            _SNAP_CACHE.clear()
+            _invalidate_caches(include_targets=True)
 
         return self._json({"ok": True, "from": str(p), "to": str(origin),
                            "name": name, "bytes": nbytes})
@@ -1514,7 +1586,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                    "path": str(p), "bytes": nbytes, "by": _MANAGE_BY})
             except Exception as exc:  # noqa: BLE001
                 audit_error = str(exc)
-            _SNAP_CACHE.clear()
+            _invalidate_caches(include_targets=True)
 
         out = {"ok": True, "path": str(p), "name": name, "bytes": nbytes,
                "purged_at": now}
@@ -1579,7 +1651,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                        "bytes": total_bytes, "by": _MANAGE_BY})
                 except Exception:
                     pass
-            _SNAP_CACHE.clear()
+            _invalidate_caches(include_targets=True)
         return self._json({"ok": True, "removed": len(removed), "bytes": total_bytes,
                            "failed": failed, "items": removed, "emptied_at": now})
 
@@ -1636,7 +1708,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                        "by": _MANAGE_BY})
                 except Exception:
                     pass
-            _SNAP_CACHE.clear()
+            _invalidate_caches(include_targets=True)
 
         return self._json({"ok": True, "path": str(src), "name": name,
                            "base_name": base_name,
@@ -1714,7 +1786,7 @@ def main(argv=None):
     _CONFIG["trash_dir"] = str(trash_dir)
     _CONFIG["extra_roots"] = []
     _SHUTDOWN.clear()
-    _SNAP_CACHE.clear()
+    _invalidate_caches(include_targets=True)
 
     # 先完成 stdin 钥匙握手（5s 超时保护，超时/EOF 降级独立模式），再开始监听端口
     _handshake = _read_stdin_handshake(timeout=5.0)

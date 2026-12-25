@@ -1,3 +1,12 @@
+## DSH 插件 0.8.5：Router 桥接回写、仪表盘锁竞争与 mproxy HTTPS 记账修复（2026-12-25）
+
+- **Router 桥接 finding/verify 400 修复**：`tools.js` 的 `armament_finding_record` 与 `armament_finding_verify` 复核证据回写显式携带 `routerWrite: true`；`service.js::dshRecord` 仅在该显式开关下允许空 `intent_id`（Worker 无 intent 仍在本地 400 `INTENT_REQUIRED`）；`dashboard/server.py` `/api/dsh/record` 仅接受显式布尔 `router_write: true` 且限定为 `kind=finding`、带 `evidence_for` 的 Verifier 证据或带 `related_intent_id` 的归因回写，保留 Worker owner 锁与既有安全边界。
+- **仪表盘锁竞争与写通道超时**：`_BUILD_LOCK` 收回为只保护项目目录级管理动作；快照改为按 target 构建锁 + 代数失效，构建期间的写操作不排队，旧代次结果不回填缓存；`/api/targets` 增加 5 秒 TTL 与单飞构建缓存；`service.js` 默认请求超时由 5 秒提升至 15 秒，修复读路径正常而写通道偶发 `DASHBOARD_UNREACHABLE`。
+- **mproxy HTTPS 全量透传与账本为空**：根因是 `capture/recorder.py` 传入 `--set tcp_hosts=`，mitmproxy 将空串解析为 `['']`（空正则匹配全部主机），所有 HTTPS 走原始 TCP 透传，addon 的 guard/HTTP 记账完全不触发；改为 `--set tcp_hosts=^$` 并过滤 `extra_args` 中可能覆盖 `tcp_hosts`/`allow_hosts`/`rawtcp` 的参数。HTTPS 流量恢复写入 `flows.jsonl` 与 `probe-ledger.jsonl`（`usage_kind=actual`），意图 `used_actual` 预算恢复累计；测试夹具同步改为 `^$`，新增真实 mitmdump + 自签 TLS 上游端到端回归。
+- **Windows 中文路径 CA 兼容**：`recorder.py` 在 CA 路径含非 ASCII 字符时镜像一份纯 ASCII 证书到 `%PROGRAMDATA%\Armament\ca\mitm-ca-<hash>.pem`（优先 `PROGRAMDATA`，其次 `PUBLIC`，失败回退原路径）并写入 `recorder.json.ca_cert_compat`；`proxy_hooks.py`（环境变量/curlrc/系统钩子/激活状态）、`skills/_shared/http_lease.py` 与 `service.js` 的 `armament_exec` CA 传递优先使用兼容路径，浏览器 SPKI 仍使用原 `ca_cert` 路径。
+- **测试**：新增 `test_dashboard_cache_concurrency.py`、`router_write_service.test.mjs`、`test_mproxy_https_ledger_e2e.py`、`test_recorder_ca_compat.py`，并扩展 `test_dashboard_auth.py`、`tools_roles.test.mjs`、`test_pac_and_restore.py`；定向 Node/Python 回归通过。
+- **生效提示**：已在运行的旧 mproxy 进程（启动参数含 `tcp_hosts=`）与旧 DSH 插件进程需重启/重载后才加载本版本修复。
+
 ## DSH 插件 0.8.4：更新检查 commit SHA 解析限流回退与错误明细（2026-12-25）
 
 - **修复 `UPDATE_COMMIT_UNRESOLVED`**：GitHub API 未认证请求限流（HTTP 403 `x-ratelimit-remaining: 0`）或不可用时，`updater.js::_resolveCommitSha` 不再直接失败，依次回退到两类不占 GitHub API 限额的方式解析 40 位 commit SHA：① Git smart HTTP `info/refs?service=git-upload-pack` 广告解析（纯 fetch，不依赖本机 git 与 GitHub API）；② 本机 `git ls-remote`（PATH 或 `gitPath` 可用时）。仍只接受目标引用的精确匹配（`refs/heads/<ref>`、`refs/tags/<ref>` 或显式 `refs/...`），不放宽为浮动分支下载，解析结果继续钉死 commit SHA。

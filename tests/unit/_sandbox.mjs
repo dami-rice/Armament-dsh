@@ -291,7 +291,7 @@ export function startMitmdumpDirect(targetDir, sandbox, { host = '127.0.0.1', po
       '-s', join(REPO_ROOT, 'capture', 'mitm_addon.py'),
       '--listen-host', host, '-p', String(chosenPort),
       '--set', `confdir=${confdir}`,
-      '--set', 'rawtcp=false', '--set', 'tcp_hosts=',
+      '--set', 'rawtcp=false', '--set', 'tcp_hosts=^$',
     ], {
       cwd: REPO_ROOT,
       env: sandbox.env({

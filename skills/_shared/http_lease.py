@@ -150,7 +150,7 @@ def proxy_config(target, env=None):
             ca_cert = v
             break
     if not ca_cert:
-        rc = str(rec.get("ca_cert") or "").strip()
+        rc = str(rec.get("ca_cert_compat") or rec.get("ca_cert") or "").strip()
         if rc:
             ca_cert = rc
     return proxy, ca_cert

@@ -37,7 +37,7 @@ export const PLUGIN_VERSION = _readPluginVersion()
 export const NORMALIZED_SCHEMA = 'dsh-armament/v1'
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
-const DEFAULT_TIMEOUT_MS = 5000
+const DEFAULT_TIMEOUT_MS = 15000
 const DEFAULT_CACHE_MS = 1200
 const ACTION_REF_TTL_MS = 600_000
 const MAX_TEXT = 2000
@@ -3283,7 +3283,9 @@ export class ArmamentService {
     }
 
     const activeProxyUrl = `http://${recorder.host || '127.0.0.1'}:${Math.floor(Number(recorder.port))}`
-    const caCert = recorder.ca_cert && existsSync(recorder.ca_cert) ? recorder.ca_cert : ''
+    const caCert = (recorder.ca_cert_compat && existsSync(recorder.ca_cert_compat))
+      ? recorder.ca_cert_compat
+      : (recorder.ca_cert && existsSync(recorder.ca_cert) ? recorder.ca_cert : '')
     const headers = attached
       ? {
           'X-APF-Intent': run.intentId,
@@ -3578,11 +3580,16 @@ export class ArmamentService {
     return result
   }
 
-  async dshRecord({ target, intentId, relatedIntentId, forceNewFinding, agent, kind, payload, sessionId } = {}) {
+  async dshRecord({ target, intentId, relatedIntentId, forceNewFinding, agent, kind, payload, sessionId, routerWrite = false } = {}) {
     const rawId = text(intentId ?? '', 120).trim()
     const id = rawId ? this.cleanDshIntent(rawId) : ''
     const rawRel = text(relatedIntentId ?? '', 120).trim()
     const relId = rawRel ? this.cleanDshIntent(rawRel) : ''
+    // Worker 回写必须携带自己的 intent_id（服务端仍做 owner 校验）；只有 Router 的
+    // finding_record / finding_verify 工具会显式带 routerWrite=true 走无 intent 归因写通道。
+    if (!id && !routerWrite) {
+      throw new BridgeError('INTENT_REQUIRED', '缺少 intent_id：Worker 回写必须携带已绑定的意图 id', 400)
+    }
     const worker = this.cleanDshAgent(agent)
     let k = text(kind ?? 'evidence', 20).trim().toLowerCase()
     if (k === 'find') k = 'finding'
@@ -3610,6 +3617,7 @@ export class ArmamentService {
     const resolved = await this.resolveCallerTarget(target, { sessionId, agent: worker })
     const result = await this._dshWrite(resolved.path, '/api/dsh/record', {
       target: resolved.path, intent_id: id, related_intent_id: relId,
+      ...(routerWrite && !id ? { router_write: true } : {}),
       force_new_finding: Boolean(forceNewFinding),
       agent: worker, agent_pid: process.pid, kind: k, payload: cleanPayload,
     }, { target: resolved.name, action: 'dsh_record', intent_id: id, related_intent_id: relId, agent: worker, kind: k })

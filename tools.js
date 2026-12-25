@@ -1309,6 +1309,7 @@ export function apply(ctx, config = {}) {
             target: args.target,
             intentId: '',
             relatedIntentId: relatedId,
+            routerWrite: true,
             forceNewFinding: Boolean(args.force_new_finding),
             agent,
             kind: 'finding',
@@ -1351,6 +1352,8 @@ export function apply(ctx, config = {}) {
             const ev = await svc.dshRecord({
               target: args.target,
               intentId: '',
+              relatedIntentId: args.related_intent_id || '',
+              routerWrite: true,
               agent,
               kind: 'evidence',
               payload: {

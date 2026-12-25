@@ -208,7 +208,10 @@ class PacAndSystemHooksTests(unittest.TestCase):
         self.assertNotIn("allow_hosts", joined,
                          "recorder.start 不得再传 --set allow_hosts=...（会让 mitmproxy 静默丢弃越界请求而非 403）")
         self.assertIn("rawtcp=false", cmd, "cmd 必须显式含 --set rawtcp=false")
-        self.assertIn("tcp_hosts=", cmd, "cmd 必须显式含 --set tcp_hosts=")
+        self.assertIn("tcp_hosts=^$", cmd,
+                      "cmd 必须显式含 --set tcp_hosts=^$（空 tcp_hosts 会被 mitmproxy 当成全量 TCP 透传）")
+        self.assertNotIn("tcp_hosts=", cmd,
+                         "不得保留空值 tcp_hosts=，否则 HTTPS 全部绕过 HTTP addon 记账")
         self.assertEqual(str(captured["env"].get("APF_PAC_PORT") or ""), "",
                          f"默认 system_pac=False 时 APF_PAC_PORT 必须为空，实得 {captured['env'].get('APF_PAC_PORT')}")
         self.assertEqual(str(captured["env"].get("APF_PAC_FILE") or ""), "",

@@ -125,7 +125,7 @@ def _apf_apply():
         no_proxy = ",".join(kept)
         _apf_os.environ["NO_PROXY"] = no_proxy
         _apf_os.environ["no_proxy"] = no_proxy
-        ca = state.get("ca_cert") or ""
+        ca = state.get("ca_cert_compat") or state.get("ca_cert") or ""
         if ca and _apf_Path(ca).exists():
             for k in ("REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"):
                 _apf_os.environ[k] = ca
@@ -243,7 +243,7 @@ def proxy_env_map(state):
     host = state.get("host") or "127.0.0.1"
     port = int(state.get("port") or 0)
     proxy = state.get("proxy_url") or ("http://%s:%d" % (host, port))
-    ca = _posix(state.get("ca_cert") or "")
+    ca = _posix(state.get("ca_cert_compat") or state.get("ca_cert") or "")
     env = {
         "APF_CAPTURE_PROXY_FIXED": "1",
         "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "ALL_PROXY": proxy,
@@ -289,7 +289,7 @@ def _curlrc_path():
 def _curl_block(state):
     host = state.get("host") or "127.0.0.1"
     port = int(state.get("port") or 0)
-    ca = _posix(state.get("ca_cert") or "")
+    ca = _posix(state.get("ca_cert_compat") or state.get("ca_cert") or "")
     lines = [CURL_BEGIN,
              'proxy = "http://%s:%d"' % (host, port),
              'noproxy = ""']
@@ -404,7 +404,7 @@ def _curl_rc_project_text(state):
     """项目级 curl 配置文件（放在目标目录内，不写全局 ~/_curlrc）。"""
     host = state.get("host") or "127.0.0.1"
     port = int(state.get("port") or 0)
-    ca = _posix(state.get("ca_cert") or "")
+    ca = _posix(state.get("ca_cert_compat") or state.get("ca_cert") or "")
     lines = ["# APF capture proxy for this target (managed by capture.py)",
              'proxy = "http://%s:%d"' % (host, port),
              'noproxy = ""']
@@ -828,7 +828,7 @@ def install_windows_proxy(state, hosts):
         out["pac_uri"] = pac_uri
         # CA 导入当前用户 Root（仅 Windows 有 certutil）
         cer = Path(state.get("ca_cer") or (Path(state.get("confdir") or "") / "mitmproxy-ca-cert.cer"))
-        pem = Path(state.get("ca_cert") or "")
+        pem = Path(state.get("ca_cert_compat") or state.get("ca_cert") or "")
         cert_file = cer if cer.exists() else pem
         thumb = _cert_thumbprint(pem if pem.exists() else cer)
         out["ca_thumbprint"] = thumb
@@ -1101,7 +1101,7 @@ def active_state_for(root):
                 "host": host, "port": port,
                 "proxy_url": "http://%s:%d" % (host, port),
                 "hosts": list(rec.get("hosts") or []),
-                "ca_cert": _posix(rec.get("ca_cert") or ""),
+                "ca_cert": _posix(rec.get("ca_cert_compat") or rec.get("ca_cert") or ""),
                 "pid": rec.get("pid"), "pac_port": rec.get("pac_port"),
                 "pac_url": rec.get("pac_url") or "",
                 "updated_at": rec.get("started_at") or "",
@@ -1139,7 +1139,7 @@ def activate(root, state, hosts=None, install_system=True):
     active = {
         "schema": "apf-active-proxy/v1", "target": str(root), "host": host,
         "port": port, "proxy_url": proxy_url, "hosts": hosts,
-        "ca_cert": _posix(state.get("ca_cert") or ""), "pid": state.get("pid"),
+        "ca_cert": _posix(state.get("ca_cert_compat") or state.get("ca_cert") or ""), "pid": state.get("pid"),
         "pac_port": state.get("pac_port"), "pac_url": state.get("pac_url") or "",
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
