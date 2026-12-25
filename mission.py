@@ -774,6 +774,17 @@ def ensure_quick_mission(target, objective=""):
             text = str(h or "").strip()
             if text and text not in hosts:
                 hosts.append(text)
+        if not hosts and isinstance(data.get("endpoints"), list):
+            # B2 兼容 scope/v4 规范落盘文件（顶层只有 endpoints 没有 legacy hosts）
+            try:
+                import scope_schema as _ss_qm
+                _derived = (_ss_qm.legacy_view_for_target_scope(data) or {}).get("hosts") or []
+            except Exception:
+                _derived = []
+            for _k in _derived:
+                _t = str(_k or "").strip()
+                if _t and _t not in hosts:
+                    hosts.append(_t)
         if hosts:
             break
     if not hosts:
@@ -784,7 +795,7 @@ def ensure_quick_mission(target, objective=""):
 ## 任务描述
 
 - 资产范围：%s
-- 允许行为：默认只读方法（GET/HEAD/OPTIONS）按 scope 与 constraints 执行；写/上传/删除/状态变更需用户明确授权
+- 允许行为：默认只读方法（GET/HEAD/OPTIONS）按 scope 与 constraints 执行；写/上传/删除与扩大 hosts 需 Scope Grant 授权（获批后在 scope.allowed_methods 或对应 Grant 中显式放行）
 - 禁止行为：不跨 scope、不访问未授权 host、不执行未授权的破坏性操作
 - 注意事项：按 scope、constraints 与速率限制执行；遇拦截换编码/参数/方法/入口继续验证
 - 预算 / 时间窗：每个 intent 100 起步（默认配额 200，按需追加/暂停），min_gap 1.0，2 小时

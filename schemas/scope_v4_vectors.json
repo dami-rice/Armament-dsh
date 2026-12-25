@@ -1,0 +1,4219 @@
+{
+  "schema": "scope-v4-vectors/v1",
+  "conventions": {
+    "url_vectors_item": "[scope_doc, url, method, expected_allowed, expected_code]",
+    "codes": {
+      "ALLOW": "在范围内且方法允许",
+      "SCOPE": "scheme/host/port/path/编码/遍历不在范围（scope 先于 method）",
+      "METHOD": "端点范围匹配但方法不被全局或该端点 allowed_methods 允许"
+    }
+  },
+  "url_vectors": [
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com:80/path",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com:443/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com:443/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com:443/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com:80/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "host",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://host:443/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "host",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://host:443/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "host",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://host/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com:8080/a",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com:80/a",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "127.0.0.1",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://127.0.0.1:8080/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "127.0.0.1",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://localhost:8080/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "localhost",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://localhost:8080/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "localhost",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://127.0.0.1:8080/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "::1",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://[::1]:8080/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "::1",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://[::1]:8080/a",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "::1",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://localhost:8080/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "::1",
+            "port": 8080,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://[::1]:8081/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "[::1]",
+            "port": 9000,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://[::1]:9000/x",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "[::1]",
+            "port": 9000,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://[::1]/x",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://www.example.com/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://badexample.com/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://EXAMPLE.COM./path",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://www.example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://a.b.example.com/x",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://badexample.com/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com.evil.com/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://*.example.com/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "a.example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://b.a.example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "a.example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://a.example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "a.example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/users?page=2",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/application",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/ap",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/%61pp/users",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app%2fusers",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app//users/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/%2e%2e/admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/../admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/./users",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/%252e%252e/admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/%2F..%2Fadmin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app\\admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app\t/admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app\r\n/admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/%09admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/%zz",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/%E0%A4%A",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/anything/here",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin",
+              "/app/private"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/public",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin",
+              "/app/private"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin",
+              "/app/private"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/admin/users",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin",
+              "/app/private"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/private/x",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin",
+              "/app/private"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/administrator",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin",
+              "/app/private"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app/%61dmin/panel",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [
+              "/logout",
+              "/admin",
+              "/admin/panel"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/index",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [
+              "/logout",
+              "/admin",
+              "/admin/panel"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/logout",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [
+              "/logout",
+              "/admin",
+              "/admin/panel"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/admin/panel",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [
+              "/logout",
+              "/admin",
+              "/admin/panel"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/api"
+            ],
+            "exclude_paths": []
+          },
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/public"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com/api/v1",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/api"
+            ],
+            "exclude_paths": []
+          },
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/public"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/public/doc",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/api"
+            ],
+            "exclude_paths": []
+          },
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/public"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com/public/doc",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/api"
+            ],
+            "exclude_paths": []
+          },
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/public"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/api/v1",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "HEAD",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "OPTIONS",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "get",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "POST",
+      false,
+      "METHOD"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "PUT",
+      false,
+      "METHOD"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "DELETE",
+      false,
+      "METHOD"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "TRACE",
+      false,
+      "METHOD"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/a",
+      "CONNECT",
+      false,
+      "METHOD"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://evil.example.org/",
+      "POST",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET"
+            ]
+          },
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/write"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "http://example.com/read",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET"
+            ]
+          },
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/write"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "http://example.com/read",
+      "POST",
+      false,
+      "METHOD"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET"
+            ]
+          },
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/write"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "http://example.com/write",
+      "POST",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET"
+            ]
+          },
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/write"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "http://example.com/write",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "http://example.com/x",
+      "POST",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "http://example.com/x",
+      "DELETE",
+      false,
+      "METHOD"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "ftp://example.com/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "ws://example.com/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "not-a-url",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ],
+        "version": 5
+      },
+      "http://example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com:0/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com:65536/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com:abc/app",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://user:pass@example.com/app",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [
+              "/admin/"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/admin",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [
+              "/admin/"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/admin/x",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [
+              "/admin/"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/admin2",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "sub.example.com",
+            "port": 8443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://a.sub.example.com:8443/x",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "sub.example.com",
+            "port": 8443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://a.sub.example.com:443/x",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/anything",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/app",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "Example.COM",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com/",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://example.com./",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://127.0.0.1:80/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "0.0.0.0",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "http://127.0.0.1:80/",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://example.com/%2F%2Fevil.com",
+      "GET",
+      false,
+      "SCOPE"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "http://example.com/submit",
+      "POST",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "http://example.com/submit",
+      "PUT",
+      false,
+      "METHOD"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "api.example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/v1"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://api.example.com/v1/users",
+      "GET",
+      true,
+      "ALLOW"
+    ],
+    [
+      {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "api.example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/v1"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "https://api.example.com/v2/users",
+      "GET",
+      false,
+      "SCOPE"
+    ]
+  ],
+  "subset_vectors": [
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET",
+              "POST"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "expected": true,
+      "note": "路径与方法均收窄"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "POST"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "POST"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [],
+            "allowed_methods": [
+              "GET"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET"
+        ]
+      },
+      "expected": false,
+      "note": "子方法 POST 超出父方法 GET"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET"
+        ]
+      },
+      "expected": false,
+      "note": "端口与协议不同不等价子集"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET"
+        ]
+      },
+      "expected": false,
+      "note": "https 默认 443 不等于显式 http:80/443 混淆（此处 parent 是 https:80）"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "127.0.0.1",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "localhost",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": false,
+      "note": "127.0.0.1 不是 localhost 的子集"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "sub.example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": true,
+      "note": "父允许全部子域覆盖单子域"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": false,
+      "note": "子开子域通配超出父仅精确主机"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "sub.example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "example.com",
+            "port": 443,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": true,
+      "note": "父 *.example.com 覆盖子 *.sub.example.com（含基点 sub.example.com）"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": true,
+      "note": "完全相同集合是子集"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": false,
+      "note": "子删掉 exclude /app/admin 属于放宽"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app/public"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": true,
+      "note": "子 include 完全避开父 exclude 时无需带 exclude"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": false,
+      "note": "/ 大于 /app"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/a",
+              "/b"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/a"
+            ],
+            "exclude_paths": [
+              "/a/secret"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": false,
+      "note": "/b 不在父 include 中"
+    },
+    {
+      "child": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/application"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "parent": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "expected": false,
+      "note": "段边界：/application 不是 /app 子前缀"
+    }
+  ],
+  "normalize_invalid": [
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 0,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "port=0"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": -1,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "port 负数"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 65536,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "port 超上限"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": "abc",
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "port 非数字字符串"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": true,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "port 布尔值"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 1.5,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "port 小数"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "https",
+            "host": "*.example.com",
+            "port": 443,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "host 字面通配符 *"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "host 为空"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "ftp",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "非法 scheme"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/../secret"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "路径含 .."
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/%2e%2e/secret"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "编码 .."
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/a/./b"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "路径含 . 段"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "relative/no/slash"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "相对路径不以 / 开头"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "127.0.0.1",
+            "port": 80,
+            "subdomains": true,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "HEAD",
+          "OPTIONS"
+        ]
+      },
+      "note": "IP 字面地址不能开子域"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "GET",
+          "BREW"
+        ]
+      },
+      "note": "未知 HTTP 方法"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "scheme": "http",
+            "host": "example.com",
+            "port": 80,
+            "subdomains": false,
+            "include_paths": [
+              "/"
+            ],
+            "exclude_paths": []
+          }
+        ],
+        "allowed_methods": [
+          "TRACE"
+        ]
+      },
+      "note": "TRACE 禁止入 allowed_methods"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v4",
+        "endpoints": [
+          {
+            "host": "example.com",
+            "port": 80,
+            "allowed_methods": [
+              "POST"
+            ]
+          }
+        ],
+        "allowed_methods": [
+          "GET"
+        ]
+      },
+      "note": "endpoint allowed_methods 超出全局"
+    },
+    {
+      "doc": {
+        "schema_version": "scope/v3",
+        "endpoints": [
+          {
+            "host": "example.com",
+            "port": 80
+          }
+        ]
+      },
+      "note": "非 scope/v4 schema_version 拒绝 normalize_scope"
+    }
+  ],
+  "migrate_vectors": [
+    {
+      "old": {
+        "schema": "apf-scope/v1",
+        "hosts": [
+          "example.com:80",
+          "example.com:8080"
+        ],
+        "scheme": "http"
+      },
+      "checks": [
+        [
+          "http://example.com:80/a",
+          "GET",
+          true
+        ],
+        [
+          "http://example.com:8080/a",
+          "GET",
+          true
+        ],
+        [
+          "http://example.com:9090/a",
+          "GET",
+          false
+        ],
+        [
+          "https://example.com:443/a",
+          "GET",
+          false
+        ]
+      ]
+    },
+    {
+      "old": {
+        "schema": "scope/v3",
+        "hosts": [
+          "example.com:443"
+        ],
+        "scheme_by_host": {
+          "example.com:443": "https"
+        },
+        "allowed_methods": [
+          "GET"
+        ],
+        "host_policies": {
+          "example.com:443": {
+            "include_paths": [
+              "/app"
+            ],
+            "exclude_paths": [
+              "/app/admin"
+            ]
+          }
+        }
+      },
+      "checks": [
+        [
+          "https://example.com/app/x",
+          "GET",
+          true
+        ],
+        [
+          "https://example.com/app/admin",
+          "GET",
+          false
+        ],
+        [
+          "https://example.com/other",
+          "GET",
+          false
+        ],
+        [
+          "https://example.com/app/x",
+          "POST",
+          false
+        ]
+      ]
+    },
+    {
+      "old": {
+        "schema": "apf-scope/v1",
+        "hosts": [
+          "[::1]:18080"
+        ],
+        "scheme": "http",
+        "allowed_methods": [
+          "GET",
+          "POST"
+        ]
+      },
+      "checks": [
+        [
+          "http://[::1]:18080/x",
+          "POST",
+          true
+        ],
+        [
+          "http://localhost:18080/x",
+          "GET",
+          false
+        ]
+      ]
+    }
+  ]
+}

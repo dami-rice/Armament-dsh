@@ -23,6 +23,44 @@
   var trashItems = [];
   var purgeState = null;
 
+  /* ---------- 控制面访问令牌（#token= fragment 读取 → sessionStorage，绝不写 localStorage） ---------- */
+  var UI_TOKEN = '';
+  var UI_TOKEN_PROMPTED = false;
+  var connectSeq = 0;
+  (function initUiToken() {
+    try {
+      var rawHash = String(location.hash || '').replace(/^#/, '');
+      var tokenFromHash = '';
+      if (rawHash) {
+        if (rawHash.indexOf('=') >= 0) {
+          var hp = new URLSearchParams(rawHash);
+          tokenFromHash = String(hp.get('token') || '').trim();
+        } else {
+          tokenFromHash = rawHash.trim();
+        }
+      }
+      if (tokenFromHash) {
+        UI_TOKEN = tokenFromHash;
+        try { sessionStorage.setItem('apf.ui.token', UI_TOKEN); } catch (e1) {}
+        try { history.replaceState(null, '', location.pathname + location.search); } catch (e2) {}
+      } else {
+        UI_TOKEN = String(sessionStorage.getItem('apf.ui.token') || '').trim();
+      }
+    } catch (e) {}
+  })();
+
+  function promptForTokenOnce() {
+    if (UI_TOKEN_PROMPTED) return;
+    UI_TOKEN_PROMPTED = true;
+    try {
+      var entered = window.prompt('请输入控制面访问令牌（位于启动器提示的 ui-token 文件，或通过 #token=... 打开）：');
+      if (entered && entered.trim()) {
+        UI_TOKEN = entered.trim();
+        try { sessionStorage.setItem('apf.ui.token', UI_TOKEN); } catch (e) {}
+      }
+    } catch (e) {}
+  }
+
   var SEV_CN = { critical: '严重', high: '高危', medium: '中危', low: '低危', info: '提示', unknown: '未知' };
   var ACTION_LABELS = {
     WAKE_PLANNER: '唤醒 Planner 派单',
@@ -116,9 +154,19 @@
     return path + (TARGET ? sep + 't=' + encodeURIComponent(TARGET) : '');
   }
   function fetchJSON(url, opts) {
-    return fetch(url, opts || { cache: 'no-store' }).then(function (res) {
+    var options = Object.assign({ cache: 'no-store' }, opts || {});
+    var headers = Object.assign({}, options.headers || {});
+    if (UI_TOKEN) headers['X-APF-Dashboard-Token'] = UI_TOKEN;
+    options.headers = headers;
+    return fetch(url, options).then(function (res) {
       return res.json().then(function (data) {
         if (!res.ok || data.ok === false) {
+          if (res.status === 401 || res.status === 403) {
+            if (res.status === 401 && UI_TOKEN) {
+              try { sessionStorage.removeItem('apf.ui.token'); } catch (e0) {}
+            }
+            promptForTokenOnce();
+          }
           throw new Error((data && (data.error || data.code)) || ('HTTP ' + res.status));
         }
         return data;
@@ -315,38 +363,58 @@
     return null;
   }
   function reconnect() {
+    connectSeq += 1;
+    var mySeq = connectSeq;
     if (sse) { try { sse.close(); } catch (e) {} sse = null; }
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     if (!TARGET) return;
     var targetAtConnect = TARGET;
     refresh();
     var url = apiUrl('/api/stream');
-    if (window.EventSource) {
-      try {
-        sse = new EventSource(url);
-        sse.onopen = function () {
-          if (TARGET !== targetAtConnect) return;
-          sseOk = true;
-        };
-        sse.onmessage = function (ev) {
-          if (TARGET !== targetAtConnect) return;
-          try {
-            var msg = JSON.parse(ev.data);
-            if (msg && msg.snapshot) applySnapshot(msg.snapshot);
-            else if (msg && msg.schema === 'apf-dashboard/v2') applySnapshot(msg);
-          } catch (e) {}
-        };
-        sse.onerror = function () {
-          if (TARGET !== targetAtConnect) return;
-          sseOk = false;
-          if (sse) { try { sse.close(); } catch (e) {} sse = null; }
-          if (!pollTimer) pollTimer = setInterval(function () { refresh(); }, 4000);
-          if (S) renderBannerWithSSE();
-        };
-        return;
-      } catch (e) { sse = null; }
+    function startPollingFallback() {
+      if (mySeq !== connectSeq) return;
+      if (!pollTimer) pollTimer = setInterval(function () { refresh(); }, 4000);
     }
-    pollTimer = setInterval(function () { refresh(); }, 4000);
+    if (window.EventSource) {
+      // EventSource 不能自定义请求头：先用 fetch 调 /api/auth/session 换 HttpOnly SameSite=Strict Cookie
+      var openStream = function () {
+        if (mySeq !== connectSeq || TARGET !== targetAtConnect) return;
+        try {
+          var es = new EventSource(url);
+          sse = es;
+          es.onopen = function () {
+            if (TARGET !== targetAtConnect || mySeq !== connectSeq) return;
+            sseOk = true;
+          };
+          es.onmessage = function (ev) {
+            if (TARGET !== targetAtConnect || mySeq !== connectSeq) return;
+            try {
+              var msg = JSON.parse(ev.data);
+              if (msg && msg.snapshot) applySnapshot(msg.snapshot);
+              else if (msg && msg.schema === 'apf-dashboard/v2') applySnapshot(msg);
+            } catch (e) {}
+          };
+          es.onerror = function () {
+            if (TARGET !== targetAtConnect || mySeq !== connectSeq) return;
+            sseOk = false;
+            try { es.close(); } catch (e) {}
+            if (sse === es) sse = null;
+            startPollingFallback();
+            if (S) renderBannerWithSSE();
+          };
+        } catch (e) {
+          sse = null;
+          startPollingFallback();
+        }
+      };
+      fetchJSON('/api/auth/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      }).then(openStream, function () { openStream(); });
+      return;
+    }
+    startPollingFallback();
   }
   function renderBannerWithSSE() {
     if (!S || sseOk) return;
@@ -1264,7 +1332,7 @@
     var btn = $('purge-confirm');
     btn.disabled = true;
     var url = st.mode === 'empty' ? '/api/trash/empty' : '/api/project/purge';
-    var payload = st.mode === 'empty' ? {} : { path: st.path };
+    var payload = st.mode === 'empty' ? { confirm: 'EMPTY_TRASH' } : { path: st.path };
     fetchJSON(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1426,7 +1494,13 @@
       if (!selectedBudgetIntent) { toast('当前没有可追加预算的意图'); return; }
       if (budgetExtend < 100 || budgetExtend % 100 !== 0) { toast('追加数量必须为 ≥100 的 100 的整数倍'); return; }
       var reason = $('budget-reason').value.trim() || '用户从控制台追加';
-      postAction('/intent/budget', { intent_id: selectedBudgetIntent, extend: budgetExtend, reason: reason }).then(function (r) {
+      postAction('/grant/approve', {
+        payload: { kind: 'budget_extend', intent_id: selectedBudgetIntent, amount: budgetExtend },
+        confirm: true
+      }).then(function (g) {
+        var gid = g.grant_id || (g.grant && g.grant.id) || '';
+        return postAction('/intent/budget', { intent_id: selectedBudgetIntent, extend: budgetExtend, reason: reason, confirm: true, grant_id: gid });
+      }).then(function (r) {
         closeAllModals();
         toast('已追加 ' + budgetExtend + ' 次，新配额 ' + (r.quota !== undefined ? r.quota : '已更新'));
         refresh();

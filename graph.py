@@ -16,6 +16,7 @@ import json
 import fastjson
 import secrets
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 import goals  # noqa: E402
+import lease_auth  # noqa: E402
 import ledger as ledger_mod  # noqa: E402
 import read_context  # noqa: E402
 import target_paths  # noqa: E402
@@ -111,22 +113,101 @@ def _new_id(kind, payload, business_key=None):
 GRAPH_SCHEMA = "graph/v1"
 
 
+class GraphIntegrityError(ValueError):
+    """graph.jsonl 完整性异常：非空坏 JSON 行、非对象行或 _seq 单调回退。"""
+
+
+def _invalidate_load_cache(target):
+    try:
+        target_real = str(path(target).resolve())
+    except Exception:
+        return
+    for k in list(_LOAD_CACHE.keys()):
+        if isinstance(k, tuple) and k and k[0] == target_real:
+            _LOAD_CACHE.pop(k, None)
+    try:
+        pstr = str(path(target))
+        for k in list(_EVENTS_CACHE.keys()):
+            if isinstance(k, tuple) and k and k[0] == pstr:
+                _EVENTS_CACHE.pop(k, None)
+    except Exception:
+        pass
+
+
+_SEQ_LOCK = threading.Lock()
+_SEQ_CACHE = {}
+
+
+def _scan_last_seq(p):
+    """首次或外部改动文件后扫描现有 _seq 最大值（无 _seq 的旧行按数据行计数兜底）。调用前不得持有 _FileLock。"""
+    try:
+        raw = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    last_s = 0
+    has_seq = False
+    data_n = 0
+    for ln in raw:
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            r = fastjson.loads(s)
+        except Exception:
+            continue
+        if not isinstance(r, dict) or (r.get("kind") == "header" and not r.get("id")):
+            continue
+        data_n += 1
+        if r.get("_seq") is not None:
+            try:
+                last_s = max(last_s, int(r["_seq"]))
+                has_seq = True
+            except Exception:
+                pass
+    return last_s if has_seq else data_n
+
+
 def _append_raw(target, row):
     p = path(target)
     p.parent.mkdir(parents=True, exist_ok=True)
-    data = fastjson.dumps(row, ensure_ascii=False) + "\n"
-    with p.open("a", encoding="utf-8") as f:
-        with ledger_mod._FileLock(f):
-            # v8.3.3 R5 SO-4：新文件首行写 schema 头；旧读端无 id 行自动忽略。
-            try:
-                need_header = f.tell() == 0
-            except Exception:
-                need_header = p.stat().st_size == 0
-            if need_header:
-                header = {"schema": GRAPH_SCHEMA, "kind": "header", "ts": _now()}
-                f.write(fastjson.dumps(header, ensure_ascii=False) + "\n")
-            f.write(data)
-            f.flush()
+    # 单调行序号 _seq：所有业务写调用均持有 graph 排他锁，此处再叠进程内锁防同进程线程竞态
+    with _SEQ_LOCK:
+        pkey = str(p.resolve())
+        try:
+            st0 = p.stat()
+            sig0 = (st0.st_mtime_ns, st0.st_size)
+        except OSError:
+            sig0 = (0, 0)
+        ent = _SEQ_CACHE.get(pkey)
+        if ent is not None and ent.get("sig") == sig0:
+            seq = int(ent["seq"]) + 1
+        else:
+            seq = _scan_last_seq(p) + 1
+        row["_seq"] = seq
+        data = fastjson.dumps(row, ensure_ascii=False) + "\n"
+        with p.open("a", encoding="utf-8") as f:
+            with ledger_mod._FileLock(f):
+                # v8.3.3 R5 SO-4：新文件首行写 schema 头；旧读端无 id 行自动忽略。
+                try:
+                    need_header = f.tell() == 0
+                except Exception:
+                    need_header = p.stat().st_size == 0
+                if need_header:
+                    header = {"schema": GRAPH_SCHEMA, "kind": "header", "ts": _now()}
+                    f.write(fastjson.dumps(header, ensure_ascii=False) + "\n")
+                f.write(data)
+                f.flush()
+                try:
+                    import os as _os
+                    _os.fsync(f.fileno())
+                except OSError:
+                    pass
+        try:
+            st1 = p.stat()
+            _SEQ_CACHE[pkey] = {"sig": (st1.st_mtime_ns, st1.st_size), "seq": seq}
+        except OSError:
+            _SEQ_CACHE.pop(pkey, None)
+    _invalidate_load_cache(target)
 
 
 def _validate(kind, state):
@@ -212,11 +293,20 @@ def _append_node_locked(target, kind, payload, state, priority, origin, owner,
         "verification": dict(verification or {}),
         "event": "create",
     }
+    if kind == "intent" and lease_auth.has_lease_key():
+        pl_init = dict(payload or {})
+        try:
+            pl_init["lease_epoch"] = max(1, int(pl_init.get("lease_epoch") or 1))
+        except Exception:
+            pl_init["lease_epoch"] = 1
+        node["payload"] = pl_init
+        lease_auth.sign_node_inplace(node)
     _append_raw(target, node)
     return node
 
 
 _EVENTS_CACHE = {}
+_LOAD_CACHE = {}
 
 
 def read_events(target):
@@ -228,18 +318,44 @@ def read_events(target):
         key = (str(p), st.st_mtime_ns, st.st_size)
         cached = _EVENTS_CACHE.get(key)
         if cached is not None:
-            return cached
+            return list(cached)
     except OSError:
         key = None
+    raw_bytes = p.read_bytes()
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GraphIntegrityError("graph.jsonl 含非法 UTF-8 字节（疑似损坏）: %s" % exc) from exc
     rows = []
-    for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if not line.strip():
+    last_seq = None
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        s = line.strip()
+        if not s:
             continue
         try:
-            row = fastjson.loads(line)
-        except Exception:
-            continue
-        if isinstance(row, dict) and row.get("id"):
+            row = fastjson.loads(s)
+        except Exception as exc:
+            raise GraphIntegrityError(
+                "graph.jsonl 第 %d 行 JSON 损坏（非空坏行拒绝静默跳过）" % lineno) from exc
+        if not isinstance(row, dict):
+            raise GraphIntegrityError("graph.jsonl 第 %d 行不是 JSON 对象" % lineno)
+        if row.get("id"):
+            # _seq 单调序号：早期无 _seq 的旧行前缀允许；一旦启用 _seq，后续数据行必须严格递增且不得缺失
+            if row.get("_seq") is not None:
+                if isinstance(row["_seq"], bool):
+                    raise GraphIntegrityError("graph.jsonl 第 %d 行 _seq 不能为布尔值" % lineno)
+                try:
+                    seq_v = int(row["_seq"])
+                except Exception as exc:
+                    raise GraphIntegrityError(
+                        "graph.jsonl 第 %d 行 _seq 非整数: %r" % (lineno, row.get("_seq"))) from exc
+                if last_seq is not None and seq_v <= last_seq:
+                    raise GraphIntegrityError(
+                        "graph.jsonl _seq 非严格递增（%s → %s，第 %d 行，疑似截断/重放）" % (last_seq, seq_v, lineno))
+                last_seq = seq_v
+            elif last_seq is not None:
+                raise GraphIntegrityError(
+                    "graph.jsonl 第 %d 行缺失 _seq（文件已启用单调序号，疑似伪造注入行）" % lineno)
             # v7.7.0：历史 graph.jsonl 里的 kind=fact 在读取时统一映射为 find，
             # 下游只认 find；文件本身不改写，保证老目标目录可回滚。
             if row.get("kind") == "fact":
@@ -248,23 +364,36 @@ def read_events(target):
     if key is not None:
         if len(_EVENTS_CACHE) >= 16:
             _EVENTS_CACHE.clear()
-        _EVENTS_CACHE[key] = rows
+        _EVENTS_CACHE[key] = list(rows)
     return rows
 
 
 def load(target, downgrade_unproven=True):
-    """按 id 取最后一条快照；返回 {id: node}。
+    """按 id 取最后一条快照；返回 {id: node} 的浅拷贝（修改返回顶层 key 不污染缓存）。
 
     P7：confirmed find/finding 若既没有 evidence，也没有 verification_report_id，
     这个 confirmed 是记录态而不是结论态。读时降级为 pending，避免下游把“只写了
     一条标题”的空壳当已确认漏洞；不修改磁盘事件，保留原始写入可审计。
     """
-    # 读上下文内复用：一次快照/can_close 里同一 target 会被 graph.load 十几次，
-    # 每次都重扫 1MB+ 的 graph.jsonl 并重建字典。只读范围外仍有进程级 _EVENTS_CACHE。
+    p = path(target)
+    try:
+        st = p.stat() if p.exists() else None
+        fsig = (st.st_mtime_ns, st.st_size) if st is not None else None
+    except OSError:
+        fsig = None
+    lkey = (str(p.resolve()), bool(downgrade_unproven))
+    lhit = _LOAD_CACHE.get(lkey)
+    if lhit is not None and lhit.get("sig") == fsig:
+        return dict(lhit["nodes"])
+
     key = ("graph.load", read_context.target_key(target), bool(downgrade_unproven))
     hit = read_context.lookup(key)
     if hit is not read_context._MISSING:
-        return hit
+        out_cached = dict(hit)
+        _LOAD_CACHE[lkey] = {"sig": fsig, "nodes": out_cached}
+        if len(_LOAD_CACHE) > 64:
+            _LOAD_CACHE.clear()
+        return dict(out_cached)
     out = {}
     downgrades = {}
     events = read_events(target)
@@ -311,7 +440,10 @@ def load(target, downgrade_unproven=True):
                     row["payload"] = p
         out[str(row["id"])] = row
     read_context.put(key, out)
-    return out
+    _LOAD_CACHE[lkey] = {"sig": fsig, "nodes": dict(out)}
+    if len(_LOAD_CACHE) > 64:
+        _LOAD_CACHE.clear()
+    return dict(out)
 
 
 def get(target, node_id):
@@ -347,6 +479,7 @@ def _update_node_locked(target, node_id, state=None, owner=None, payload_merge=N
                 actual or "-", expect_owner))
     kind = node.get("kind")
     old_state = node.get("state")
+    old_node = node
     new_state = state or old_state
     _validate(kind, new_state)
     if kind == "intent" and new_state != old_state:
@@ -381,6 +514,37 @@ def _update_node_locked(target, node_id, state=None, owner=None, payload_merge=N
     if completed or new_state in TERMINAL.get(kind, set()):
         node["completed_at"] = node.get("completed_at") or now
     node["event"] = "update"
+    if kind == "intent":
+        old_pl = old_node.get("payload") or {}
+        new_pl = node.get("payload") or {}
+        has_old_sig = bool(old_pl.get("lease_sig"))
+        try:
+            old_epoch = int(old_pl.get("lease_epoch") or 0)
+        except Exception:
+            old_epoch = 0
+        crit_changed = lease_auth.critical_fields_changed(old_node, node)
+        sig_fields_changed = (lease_auth.canonical_lease_fields(old_node) !=
+                              lease_auth.canonical_lease_fields(node))
+        if has_old_sig and not lease_auth.has_lease_key():
+            if sig_fields_changed or crit_changed:
+                raise lease_auth.LeaseKeyError(
+                    "租约受 lease_key 完整性保护，未持有 lease_key 的进程禁止修改 state/owner/"
+                    "fencing/quota/attempt/lease_ts 等关键字段（intent=%s）" % node_id)
+        elif lease_auth.has_lease_key():
+            if has_old_sig:
+                ok_old, why_old = lease_auth.verify_lease(old_node)
+                if not ok_old:
+                    raise lease_auth.LeaseKeyError(
+                        "intent %s 原租约 lease_sig 校验失败（%s），拒绝在损坏快照上继续重签" % (
+                            node_id, why_old))
+            pl2 = dict(new_pl)
+            try:
+                cand_epoch = int(new_pl.get("lease_epoch") or old_epoch)
+            except Exception:
+                cand_epoch = old_epoch
+            pl2["lease_epoch"] = (old_epoch + 1) if crit_changed else max(old_epoch, cand_epoch)
+            node["payload"] = pl2
+            lease_auth.sign_node_inplace(node)
     _append_raw(target, node)
     return node
 
@@ -501,13 +665,8 @@ def claim_intent(target, node_id, owner, ttl=None):
                            "fencing_epoch": attempts, "fencing_issued_at": issued_at})
 
 
-def assign_intent(target, node_id, planner, request_id="", worker_hint=""):
-    """Planner 单写者派单：open → running(dispatching)，原子占用并生成派单凭证。
-
-    与 claim_intent 的区别：调用者是 Planner，不依赖 Worker 抢单；占用后该 intent
-    不再出现在 open/可领取池。Worker 启动后必须用 assignment_id 调用 attach_intent
-    绑定身份；失联/超时不会自动回 open，而是显式 quarantined/requeue。
-    """
+def assign_intent(target, node_id, planner, request_id="", worker_hint="", intent_scope=None):
+    """Planner 单写者派单：open → running(dispatching)，原子占用并生成派单凭证；intent_scope 强制子集校验。"""
     planner = str(planner or "").strip()
     if not planner:
         raise ValueError("intent assign 需要 planner")
@@ -540,37 +699,69 @@ def assign_intent(target, node_id, planner, request_id="", worker_hint=""):
                                 payload.get("assignment_state") or "-"))
         if st != "open":
             raise ValueError("intent 状态 %s 不可派发（需 open）" % (st or "unknown"))
+
+        norm_intent_scope = None
+        eff_is = intent_scope if intent_scope is not None else payload.get("intent_scope")
+        if eff_is is not None and eff_is != "" and eff_is != {}:
+            import scope_schema as _scope_schema
+            from pathlib import Path as _Path
+            try:
+                _proj_scope = json.loads((_Path(target) / "scope.json").read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError("SCOPE_UNAVAILABLE: 无法读取项目 scope.json 以校验 intent_scope 子集：%s" % exc)
+            norm_intent_scope = _scope_schema.normalize_intent_scope_spec(eff_is, _proj_scope)
+            _viol = _scope_schema.subset_violations(norm_intent_scope, _proj_scope)
+            if _viol:
+                raise _scope_schema.ScopeSubsetError(
+                    "INTENT_SCOPE_NOT_SUBSET: intent_scope 超出项目授权 scope（越界 %d 处）" % len(_viol),
+                    offending=_viol)
+
         attempts = int(payload.get("attempts") or 0) + 1
         issued_at = _now()
         assignment_id = "asg-%s-%d-%s" % (str(node_id)[-8:], attempts, secrets.token_hex(4))
         attempt_id = "att-%s-%d-%s" % (str(node_id)[-8:], attempts, secrets.token_hex(4))
         fencing_token = "fence-" + secrets.token_hex(12)
-        # 占位 owner 以 dsh: 开头：attach 前若误发目标请求会被 capture guard 以
-        # FENCING_REQUIRED / STALE_LEASE 拒绝；attach 成功后 owner 替换为真实 Worker。
         placeholder_owner = "dsh:assigned-%s" % assignment_id[-12:]
+        pm = {
+            "attempts": attempts,
+            "planner_assignment": True,
+            "assignment_mode": "planner",
+            "assignment_state": "dispatching",
+            "assignment_id": assignment_id,
+            "assigned_by": planner[:130],
+            "assigned_at": issued_at,
+            "request_id": req,
+            "worker_hint": hint,
+            "worker_owner": "",
+            "attached_at": "",
+            "lease_ts": 0,
+            "lease_until": "",
+            "heartbeat_at": issued_at,
+            "attempt_id": attempt_id,
+            "fencing_token": fencing_token,
+            "fencing_epoch": attempts,
+            "fencing_issued_at": issued_at,
+        }
+        if norm_intent_scope is not None:
+            pm["intent_scope"] = norm_intent_scope
         return _update_node_locked(
             target, node_id, state="running", owner=placeholder_owner,
-            origin="planner:%s" % planner[:80],
-            payload_merge={
-                "attempts": attempts,
-                "planner_assignment": True,
-                "assignment_mode": "planner",
-                "assignment_state": "dispatching",
-                "assignment_id": assignment_id,
-                "assigned_by": planner[:130],
-                "assigned_at": issued_at,
-                "request_id": req,
-                "worker_hint": hint,
-                "worker_owner": "",
-                "attached_at": "",
-                "lease_ts": 0,
-                "lease_until": "",
-                "heartbeat_at": issued_at,
-                "attempt_id": attempt_id,
-                "fencing_token": fencing_token,
-                "fencing_epoch": attempts,
-                "fencing_issued_at": issued_at,
-            })
+            origin="planner:%s" % planner[:80], payload_merge=pm)
+
+
+_LEASE_KEY = None
+
+
+def set_lease_key(key):
+    """设置本进程租约派生密钥（bytes 或 hex 字符串）；None/空串清空。同步写入 lease_auth。"""
+    global _LEASE_KEY
+    lease_auth.set_lease_key(key)
+    _LEASE_KEY = lease_auth.get_lease_key()
+    return True
+
+
+def has_lease_key():
+    return lease_auth.has_lease_key()
 
 
 def attach_intent(target, node_id, assignment_id, worker):
@@ -592,8 +783,8 @@ def attach_intent(target, node_id, assignment_id, worker):
             raise ValueError("ASSIGNMENT_STALE: intent 当前状态为 %s，派单已失效"
                              % (node.get("state") or "unknown"))
         if str(payload.get("assignment_id") or "") != aid:
-            raise ValueError("ASSIGNMENT_MISMATCH: assignment_id 不匹配（当前 %s，请求 %s）"
-                             % (payload.get("assignment_id") or "-", aid))
+            aid_fp = hashlib.sha256(aid.encode("utf-8")).hexdigest()[:8]
+            raise ValueError("ASSIGNMENT_MISMATCH: assignment_id 不匹配（aid_sha256=%s）" % aid_fp)
         # worker_hint 一般只是展示标签（真实 DSH Worker 身份 dsh:<UUID> 在 spawn 后才产生），
         # 但如果调用方显式写成了 dsh:<身份>，就把它当作预期 Worker 身份强校验，不允许其他人冒绑。
         hint = str(payload.get("worker_hint") or "").strip()
@@ -609,6 +800,11 @@ def attach_intent(target, node_id, assignment_id, worker):
                              % (current_owner or "-", worker))
         if astate != "dispatching":
             raise ValueError("ASSIGNMENT_STALE: 派单状态为 %s，不可 attach" % astate)
+        # dispatching 期间若 owner 已被改为非占位真实 Worker（非 dsh:assigned-* 占位），禁止改绑他人。
+        if (current_owner and not current_owner.startswith("dsh:assigned-")
+                and current_owner != worker):
+            aid_fp = hashlib.sha256(aid.encode("utf-8")).hexdigest()[:8]
+            raise ValueError("ASSIGNMENT_ALREADY_BOUND: 派单已绑定其它真实 Worker，拒绝改绑（aid_sha256=%s）" % aid_fp)
         return _update_node_locked(
             target, node_id, state="running", owner=worker, origin=worker,
             payload_merge={

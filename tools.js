@@ -8,6 +8,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { formatAutoDispatchText } from './autodispatch.js'
 import { evaluateOutboundToolCall } from './outbound_policy.js'
 import { buildWorkerTaskPrompt, targetRuntimePaths } from './worker_prompt.js'
+import { guidanceForGuardBlock, guidanceFromText } from './worker_guidance.js'
 import {
   BridgeError,
   formatHealthText,
@@ -16,6 +17,11 @@ import {
   formatTargetsText,
   workerPermissionCheck,
 } from './service.js'
+
+// <AUTO-GEN:EXEC_RULES>
+// @generated-file-sha256: a1e10edab5f2a2156ea5b70ee1b0b55c1f71a836bad9e2ac9f0831caf63a9a04
+const MANAGED_EXEC_RULES_B3 = "## 统一出站执行与边界规则（B3 单一真源）\n\n### 1. 唯一发包通道：armament_exec 与 mproxy\n- 所有 shell 命令与目标请求统一通过 `armament_exec(script=\"...\")` 执行（POSIX bash，工作目录默认为目标目录）。不要直接用宿主 pwsh、原生 PowerShell 或未注入代理的 shell 访问目标；DSH 原生 `web_fetch` 无法走 mproxy，访问目标范围 URL 会被出站闸门拒绝。\n- 出站默认走当前项目 mproxy（进程内 `HTTP_PROXY` / `HTTPS_PROXY` / `http_proxy` 与 `CURL_HOME` 指向的临时 curlrc 已由执行器自动注入），默认不安装系统代理/PAC 钩子。禁止手动 source 代理环境脚本（禁止加载 `proxy-env.ps1`）、禁止使用 `--noproxy` / `-NoProxy` / `NO_PROXY=*` / 清空 `HTTP_PROXY` 或跳过配置注入的参数绕过代理。\n- 租约三头（`X-APF-Intent` / `X-APF-Attempt` / `X-APF-Fencing`）由执行器自动注入（curl 走临时 curlrc，Python `requests` / `urllib` / `httpx` 走 `http_lease` 自动合并）；正常 curl 直接写 `curl -sS http://...` 即可，无需手写 `-H` 三头。手动调用脚本时也不要覆盖或伪造这三头。\n\n### 2. 启动自检与 attach 顺序\n1. 第一步本地自检（attach 前目标请求会被 mproxy 以 409 拒绝，属预期）：在 `armament_exec` 内执行临时文件 `mktemp` 读写（例如 `P=$(mktemp \"${TMPDIR:-/tmp}/apf-pf.XXXXXX\") && printf ok > \"$P\" && cat \"$P\" && rm -f \"$P\"`），并可用 `curl -sS -m 8 http://apf-control.internal/__selfcheck` 检查 mproxy 是否为本目标实例（自检响应不含上游流量、不计配额）。自检成功调用 `armament_preflight(ok=true)`，失败调用 `armament_preflight(ok=false, detail=\"报错摘要\")` 并结束。\n2. 第二步绑定派单：调用 `armament_attach(intent_id=..., assignment_id=...)` 绑定 Planner 派单（禁止调用 `armament_claim` 自行抢单或重领）。attach 返回 `attempt_id` 与 `fencing_token`（由工具内部自动持有注入，Worker 不要打印、落盘证据或外传）。派单无 TTL 租约，插件每 60 秒自动心跳，正常收尾必须调用 `armament_finish`。\n3. 目标绑定：托管 Worker 可省略工具 `target` 参数（自动使用派单目标）；显式传入必须等于派单目标，否则返回 `TARGET_SCOPE_MISMATCH`。不要在脚本里读取 `.worker_token`、`.tokens` 等凭据文件，不要直接改 Armament 数据目录文件（统一走宿主工具回写）。\n\n### 3. 方法、Scope 与预算边界（与 Scope Grant 机制对齐）\n- 默认仅允许只读 GET/HEAD/OPTIONS；写/上传/删除与扩大 hosts 需 Scope Grant 授权。不要把「面板自动派发」理解为默认可写；是否放行以 mproxy `guard` 实时裁决与当前有效 Scope Grant 为准。\n- 需要扩大 hosts/端口、增加写方法或突破预算时：说明业务理由并申请 Grant（需要人工审批的在面板确认），获批后使用返回的一次性 `actionRef` 凭据执行对应动作（注意正确拼写为 `actionRef`，不是下划线变体），`actionRef` 不得写进证据正文或跨动作复用。\n- 计量口径：`used_actual` 以 mproxy 旁路捕获的实际目标流量为准（唯一扣减配额口径）；`used_reported` 是插件按可见工具调用估算的对照值，不扣配额。脚本内部批量请求同样经 mproxy 自动按实际请求数计量。\n\n### 4. 拦截与错误码处理通则\n遇到拦截先看响应 JSON 的 `code`、`action`、`retry_after` 字段与 `X-APF-Guard` 头（`armament_exec` 也会附带处理指引），严格按 `code` 对应动作执行，禁止绕过代理直连或盲目重试：\n- 配额类（如 `INTENT_BUDGET_EXCEEDED`）：立即停止一切目标请求，调用 `armament_finish`（或向 Planner 报告）申请追加预算，不要换工具或换路径继续打。\n- Scope / 方法类（如 `SCOPE_POLICY_DENIED`、`SCOPE` 越界、`METHOD_DENIED` / `METHOD` 不允许）：停止该 host 或该方法测试；确需继续先申请对应 Scope Grant，不得换编码/改头伪造绕过授权边界。\n- 租约与栅栏类（`LEASE_EXPIRED`、`MISSING_LEASE_HEADERS`）：重新 `armament_attach` 核对当前有效派单；`FENCING_REQUIRED` 按 `action` 提示处理（未 attach 先 attach）；`STALE_LEASE` / `FENCING_MISMATCH` 说明派单已换代或隔离，必须停止旧 token 请求并报告 Planner 等待显式 requeue。\n- 速率/并发类（`BUDGET_BUSY` 等）：按 `retry_after` 秒数退避后重试，不并发硬冲。\n- 浏览器场景票据：需要真实浏览器访问目标时，通过服务接口 `createBrowserSession` 创建带一次性会话票据的隔离浏览器（票据自动注入扩展，URL 不携带令牌，mproxy 兑换票据后按当前实时租约与 scope 裁决；票据过期返回票据失效码，不直接放行也不写污染账本）。\n\n## 常见错误码与标准处理表（action 机读对照）\n\n拦截响应与 `armament_exec` 输出中的 `code`、`action`、`retry_after` 以本表为第一解释口径（与 mproxy `guard` 实时裁决一致）。允许 `action` 枚举仅 5 个：`none`（无需专门处理）、`reattach`（重新 attach 或核对当前派单绑定）、`backoff`（按 `retry_after` 退避后重试）、`request_budget`（停止发包并申请追加预算/Grant）、`stop`（停止该方向并报告，禁止自行绕过或重试旧凭据）。\n\n| code | action | retry_after 建议 | 说明与操作要点 |\n| --- | --- | --- | --- |\n| INTENT_BUDGET_EXCEEDED | request_budget | 0 | 意图实际流量配额耗尽；立即停止一切目标请求，向 Planner/面板申请追加预算，收尾调用 `armament_finish` |\n| BUDGET_BUSY | backoff | 5 | 意图或目标配额并发结算忙/速率窗口排队；按 `retry_after` 秒退避，勿并发重刷 |\n| SCOPE_POLICY_DENIED | stop | 0 | 目标 host/端口/路径超出当前 scope 策略；停止该地址，核对简报，确需测试先申请 Scope Grant（需人工确认的在面板操作） |\n| SCOPE_INVALID | stop | 0 | scope 参数或结构不合法；核对 target 与 scope 定义，不要尝试编码变形绕过 |\n| SCOPE_MISSING | stop | 0 | 缺少有效 scope；先确认项目 scope 已初始化并绑定正确 target |\n| SCOPE_CHANGE_NEEDS_GRANT | request_budget | 0 | 修改/扩大 scope（hosts 或方法）需要有效 Scope Grant；走审批后携带一次性 `actionRef` 执行 |\n| METHOD_DENIED | stop | 0 | HTTP 方法不被当前 scope 允许（默认仅 GET/HEAD/OPTIONS）；不要换方法绕过，写方法须 Scope Grant 授权 |\n| CONNECT_METHOD_DENIED | stop | 0 | CONNECT 隧道目标或方法被拦截；仅允许策略内隧道，勿尝试非授权 CONNECT 直连 |\n| LEASE_EXPIRED | reattach | 0 | 当前租约已过期；重新调用 `armament_attach` 绑定有效派单后再经 `armament_exec` 发包 |\n| LEASE_REVOKED | stop | 0 | 租约/派单已被撤销；停止该派单所有目标流量并报告 Planner，等待新派单 |\n| MISSING_LEASE_HEADERS | reattach | 0 | 请求缺少有效租约头；检查是否绕过 `armament_exec` 或手动破坏了自动注入，重新 attach 并统一走 `armament_exec` |\n| FENCING_REQUIRED | reattach | 0 | 当前请求缺 fencing 凭据（常见于 attach 前访问目标）；先完成 `armament_attach`，自检请用 `apf-control.internal/__selfcheck` |\n| FENCING_MISMATCH | stop | 0 | fencing token 与当前派单代次不符（旧派单）；禁止重试旧 token，报告 Planner 等待显式 requeue |\n| STALE_LEASE | stop | 0 | 过期/陈旧派单租约；旧派单不得继续发请求，等 Planner requeue 生成新代次后再绑定 |\n| FENCING_TOKEN_UNAVAILABLE | reattach | 0 | 本地租约凭据暂不可用；先重新 attach 恢复绑定状态，仍失败则报告 Planner |\n| INTENT_PAUSED | backoff | 15 | 意图处于暂停状态；暂停目标请求，按 `retry_after` 或 Planner 通知恢复后再继续 |\n| PAUSED_CHANNEL | backoff | 15 | 目标通道/项目临时暂停；不要绕开暂停直连，按恢复通知或退避后继续 |\n| TARGET_SCOPE_MISMATCH | stop | 0 | 工具显式传入的 target 与本次派单绑定目标不一致；省略 target 自动用派单目标，或改成完全一致的目标名 |\n| TARGET_OUTSIDE_WORKSPACE | stop | 0 | target 路径不在允许工作区根下；使用项目库内合法目标目录，不要把目录放到系统路径 |\n\n补充说明：`SCOPE` 与 `METHOD` 在 `guard` 响应里可能作为策略阶段标识（`X-APF-Guard` 头/阶段字段）或上述具体 `code` 前缀出现；判断处理方式时以 JSON `code` 列精确匹配上表，查不到精确 `code` 时按对应 `SCOPE*`/`METHOD*` 的 `stop` 原则先停手并核对授权。浏览器会话票据相关失败（如票据过期/被撤销导致的非 2xx）不会写入目标流量账本；需通过服务重新签发会话票据（不要改用 curl 绕开浏览器会话限制）。"
+// </AUTO-GEN:EXEC_RULES>
 
 export const name = 'armament-tools'
 export const inject = ['tools', 'armament']
@@ -320,7 +326,7 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_preflight',
       host: 'independent',
-      description: 'Worker 启动自检上报（必须在 armament_attach 之前调用）：先用 armament_exec 执行本地临时文件读写命令（例如 printf ok > "${TMPDIR:-/tmp}/arm-preflight.txt" && cat "${TMPDIR:-/tmp}/arm-preflight.txt" && rm -f "${TMPDIR:-/tmp}/arm-preflight.txt"，不要访问目标）；成功传 ok=true，失败/armament_exec 不可用传 ok=false 与 detail 报错摘要，随后不要 attach（也不要尝试 claim，claim 已禁用），直接结束并由插件把未 attach 的派单退回待领取。',
+      description: 'Worker 启动自检上报（必须在 armament_attach 之前调用）：先用 armament_exec 执行本地临时文件 mktemp 读写自检（例如 P=$(mktemp "${TMPDIR:-/tmp}/apf-pf.XXXXXX") && printf ok > "$P" && cat "$P" && rm -f "$P"），并可用 curl -sS -m 8 http://apf-control.internal/__selfcheck 确认 mproxy 可达（attach 前无有效租约时返回 409 selfcheck=false 属预期，不要访问目标业务 URL）；mktemp 读写成功即传 ok=true，失败/armament_exec 不可用传 ok=false 与 detail 报错摘要，随后不要 attach（也不要尝试 claim，claim 已禁用），直接结束并由插件把未 attach 的派单退回待领取。',
       parameters: {
         ok: { type: 'boolean', required: true, description: '自检是否通过：命令工具可运行且临时文件读写成功为 true；否则 false。' },
         detail: { type: 'string', description: '自检说明或失败报错摘要（ok=false 时必填）。' },
@@ -354,7 +360,7 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_exec',
       host: 'independent',
-      description: 'Worker 统一命令执行工具（portable POSIX bash）。传入 script（bash 脚本内容）在目标目录执行；runner 自动注入 mproxy 代理、CA 证书和当前派单的 X-APF-Intent/X-APF-Attempt/X-APF-Fencing 请求头，并自动生成临时 curlrc 与 Python requests 租约头注入。因此 curl 可直接写 `curl -sS http://...`，不需要手动 source proxy-env 或手写 -H；禁止在脚本里使用 curl -q、--noproxy、-NoProxy、unset HTTP_PROXY、NO_PROXY=* 等绕过/跳过注入的写法。attach 前仅允许本地自检（目标请求会被 mproxy 以 409 拒绝）。返回 exit code 与输出摘要，完整 stdout/stderr/meta 落盘到目标目录 inventory/exec-logs/<id>/。',
+      description: 'Worker 统一命令执行工具（portable POSIX bash）。传入 script（bash 脚本内容）在目标目录执行；runner 自动注入 mproxy 代理、CA 证书和当前派单的 X-APF-Intent/X-APF-Attempt/X-APF-Fencing 请求头，并自动生成临时 curlrc 与 Python requests 租约头注入。因此 curl 可直接写 `curl -sS http://...`，不需要手动 source 代理环境脚本或手写 -H；禁止在脚本里使用跳过配置注入的 -q 参数、--noproxy、-NoProxy、unset HTTP_PROXY、NO_PROXY=* 等绕过/跳过注入的写法。attach 前仅允许本地自检（目标请求会被 mproxy 以 409 拒绝）。返回 exit code 与输出摘要，完整 stdout/stderr/meta 落盘到目标目录 inventory/exec-logs/<id>/。',
       parameters: {
         script: { type: 'string', required: true, description: '要执行的 POSIX bash 脚本内容（UTF-8）；例如 curl -sS http://target/login -o /tmp/login.html && cat /tmp/login.html。脚本工作目录默认为目标目录。' },
         cwd: { type: 'string', description: '可选：相对目标目录的子目录，默认目标根目录；不允许跳出目标目录。' },
@@ -388,9 +394,16 @@ export function apply(ctx, config = {}) {
           if (out.stderr) lines.push(`stderr:\n${clip(out.stderr)}`)
           if (out.stdout_truncated || out.stderr_truncated) lines.push('注意：输出超过 8MB 上限，返回与日志中仅保留前 8MB 内容。')
           lines.push(`完整日志：${out.log_dir}（stdout.log / stderr.log / meta.json）`)
+          const guardGuide = guidanceFromText(`${String(out.stdout || '')}\n${String(out.stderr || '')}`)
+          if (guardGuide) lines.push(`【mproxy/硬闸处理指引】${guardGuide}`)
           return lines.join('\n')
         } catch (error) {
-          throw new Error(errorText(error))
+          const baseMsg = errorText(error)
+          let guide = guidanceFromText(`${baseMsg}\n${String(error?.stdout || '')}\n${String(error?.stderr || '')}`)
+          if (!guide && error && typeof error.code === 'string' && /^[A-Z][A-Z0-9_]{2,48}$/.test(error.code)) {
+            guide = guidanceForGuardBlock({ code: error.code })
+          }
+          throw new Error(guide ? `${baseMsg}\n【处理指引】${guide}` : baseMsg)
         }
       },
     })
@@ -440,7 +453,7 @@ export function apply(ctx, config = {}) {
           if (out.curlrc) runtimeLines.push(`本目标 curlrc：${out.curlrc}`)
           if (out.capture_script) runtimeLines.push(`capture.py：${out.capture_script}`)
           const runtimeText = runtimeLines.length
-            ? `\n运行路径与执行方式（直接使用，勿搜索旧目录）：\n${runtimeLines.map(line => `- ${line}`).join('\n')}\n- 所有命令优先通过 armament_exec 执行（portable POSIX bash）：代理、CA 和本次派单的 X-APF-Intent/X-APF-Attempt/X-APF-Fencing 三头会由 armament_exec 自动注入，无需手动 source proxy-env、无需 curl -q/-K、也无需手写 -H；在 armament_exec 里直接写 curl -sS http://target/... 即可。若改用原生 shell 才需要按上面的路径手动加载 proxy-env 与 curlrc（Windows 用 . "${out.proxy_env_ps1 || '<目标目录>\\inventory\\proxy-logs\\proxy-env.ps1'}"；POSIX 用 . "${out.proxy_env_sh || '<目标目录>/inventory/proxy-logs/proxy.env'}"）。`
+            ? `\n运行路径与执行方式（直接使用，勿搜索旧目录）：\n${runtimeLines.map(line => `- ${line}`).join('\n')}\n- 所有命令统一通过 armament_exec 执行（portable POSIX bash）：代理、CA 和本次派单的 X-APF-Intent/X-APF-Attempt/X-APF-Fencing 三头由执行器自动注入，无需手动 source 代理环境脚本、无需跳过配置的参数或手写三头 -H；直接写 curl -sS http://target/... 即可。上面列出的代理环境与 curlrc 路径仅供排查诊断参考，正常发包不要手动加载。`
             : ''
           return `已绑定 Planner 派单：意图 ${out.intent_id}（目标 ${out.target}，负责人 ${out.owner}，状态 ${out.state}，assignment_id=${out.assignment_id}；实际已用 ${out.used_actual ?? 0}/${out.quota ?? '-'}，估算对照 ${out.used_reported ?? 0} 条不扣配额）。本派单不使用可过期重领的租约；失联/异常会转隔离待确认，需 Planner 显式重派。${fenceText ? `\n${fenceText}` : ''}${runtimeText}`
         } catch (error) {

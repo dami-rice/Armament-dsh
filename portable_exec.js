@@ -8,7 +8,7 @@
  *  - stdout/stderr 落盘前脱敏 token；
  *  - 工作目录限制在当前目标目录内，禁止跳出。
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -87,40 +87,45 @@ export async function inspectPortableRuntime({
   }
 }
 
-function killProcessTree(child, platform) {
-  if (!child || !child.pid) return
+/**
+ * 同步回收整棵子进程树（阻塞至 taskkill 完成）。
+ * Windows 额外做一次 CIM ParentProcessId 广度快照，连已失去中间父进程的孤儿孙进程一起精确回收。
+ */
+export function killPortableProcessTreeSync(childOrPid, platform = process.platform, _sweepOrphans = true) {
+  const pid = Number(childOrPid && typeof childOrPid === 'object' ? childOrPid.pid : childOrPid)
+  if (!Number.isInteger(pid) || pid <= 0) return
   if (platform === 'win32') {
+    // 单条同步 taskkill /T 在 ~50ms 内终止整棵进程树；避免 PowerShell Get-CimInstance 冷启动秒级阻塞。
     try {
-      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore', windowsHide: true, timeout: 3000,
       })
-      killer.on('error', () => {})
-    } catch {
-      try { child.kill() } catch {}
-    }
+    } catch {}
     return
   }
-  try {
-    process.kill(-child.pid, 'SIGKILL')
-  } catch {
-    try { child.kill('SIGKILL') } catch {}
-  }
+  try { process.kill(-pid, 'SIGKILL') } catch {}
+  try { process.kill(pid, 'SIGKILL') } catch {}
 }
 
-function collectChunks(stream, maxBytes) {
-  const state = { chunks: [], total: 0, truncated: false }
+function killProcessTree(child, platform, sweepOrphans = false) {
+  if (!child || !child.pid) return
+  killPortableProcessTreeSync(child, platform, sweepOrphans)
+}
+
+function collectChunks(stream, maxBytes, state = { chunks: [], total: 0, truncated: false }) {
+  if (!stream) return state
   stream.on('data', (chunk) => {
     if (!chunk || !chunk.length) return
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     const remaining = maxBytes - state.total
     if (remaining <= 0) {
       state.truncated = true
       return
     }
-    const take = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk
+    const take = buf.length > remaining ? buf.subarray(0, remaining) : buf
     state.chunks.push(Buffer.from(take))
     state.total += take.length
-    if (take.length < chunk.length) state.truncated = true
+    if (take.length < buf.length) state.truncated = true
   })
   return state
 }
@@ -129,8 +134,8 @@ function decodeCollected(state) {
   return Buffer.concat(state.chunks).toString('utf8')
 }
 
-function buildExecEnv({
-  env,
+export function buildExecEnv({
+  env = {},
   platform,
   runtime,
   proxyUrl,
@@ -142,11 +147,16 @@ function buildExecEnv({
   curlDir,
   pylibDir,
 }) {
-  const out = { ...env }
+  const out = { ...(env || {}) }
+  // 彻底清洗宿主残留的 APF_* / ARMAMENT_*，避免旧项目/旧租约串入当前 Worker 环境
+  for (const key of Object.keys(out)) {
+    if (/^(APF_|ARMAMENT_)/i.test(key)) delete out[key]
+  }
   for (const key of [
     'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
     'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
-    'CURL_HOME', 'PYTHONPATH', 'APF_LEASE_HEADERS_JSON',
+    'REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE', 'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS',
+    'CURL_HOME', 'PYTHONPATH',
   ]) {
     delete out[key]
   }
@@ -155,7 +165,7 @@ function buildExecEnv({
       out[key] = proxyUrl
     }
   }
-  // 关键：不再豁免 localhost/127.0.0.1，否则映射到本机的便携目标会绕过 mproxy。
+  // 关键：不豁免 localhost/127.0.0.1，否则映射到本机的便携目标会绕过 mproxy。
   out.NO_PROXY = ''
   out.no_proxy = ''
   if (caCert) {
@@ -165,22 +175,63 @@ function buildExecEnv({
     }
   }
   out.CURL_HOME = curlDir
-  out.PYTHONPATH = [pylibDir, env.PYTHONPATH || ''].filter(Boolean).join(delimiter)
+  out.PYTHONPATH = String(pylibDir || '')
   out.PYTHONUTF8 = '1'
   out.PYTHONIOENCODING = 'utf-8'
-  out.APF_LEASE_HEADERS_JSON = JSON.stringify(headers || {})
+  out.PYTHONDONTWRITEBYTECODE = '1'
+
+  // 租约权威源：APF_LEASE_HEADERS_JSON 原样保留；6 个单 env 与 JSON 同步（无租约时全为显式 ""）。
+  const h = headers && typeof headers === 'object' ? headers : {}
+  const pickHeader = (name) => {
+    for (const [k, v] of Object.entries(h)) {
+      if (String(k).toLowerCase() === name.toLowerCase() && v !== undefined && v !== null) {
+        return String(v)
+      }
+    }
+    return ''
+  }
+  out.APF_LEASE_HEADERS_JSON = JSON.stringify(h)
+  const intentVal = pickHeader('X-APF-Intent')
+  const attemptVal = pickHeader('X-APF-Attempt')
+  const fencingVal = pickHeader('X-APF-Fencing')
+  out.APF_INTENT = intentVal
+  out.APF_INTENT_ID = intentVal
+  out.APF_ATTEMPT = attemptVal
+  out.APF_ATTEMPT_ID = attemptVal
+  out.APF_FENCING = fencingVal
+  out.APF_FENCING_TOKEN = fencingVal
+
+  out.APF_TARGET = String(targetRoot || '')
+  out.APF_PROJECT = ''
   out.ARMAMENT_TARGET_DIR = toShellPath(targetRoot || workDir, platform)
   out.ARMAMENT_EXEC_CWD = toShellPath(workDir, platform)
   out.ARMAMENT_TARGET_DIR_WIN = targetRoot || workDir
   if (frameworkDir) {
     out.ARMAMENT_FRAMEWORK_DIR = frameworkDir
     out.ARMAMENT_CAPTURE_SCRIPT = toShellPath(join(frameworkDir, 'capture.py'), platform)
+    out.APF_HTTP_LEASE_DIR = join(frameworkDir, 'skills', '_shared')
   }
   const pathParts = []
+  if (runtime?.bash?.path) {
+    const bashDir = dirname(String(runtime.bash.path))
+    pathParts.push(bashDir)
+    // Git for Windows 布局下 coreutils（mktemp/tr/head 等）在 <git>/usr/bin，部分工具在 mingw64/bin
+    if (bashDir.split(/[\\/]/).pop()?.toLowerCase() === 'bin') {
+      const gitRoot = dirname(bashDir)
+      const usrBin = join(gitRoot, 'usr', 'bin')
+      const mingwBin = join(gitRoot, 'mingw64', 'bin')
+      if (existsSync(usrBin)) pathParts.push(usrBin)
+      if (existsSync(mingwBin)) pathParts.push(mingwBin)
+    }
+  }
   if (runtime?.python) pathParts.push(dirname(runtime.python))
   if (runtime?.mitmdump) pathParts.push(dirname(runtime.mitmdump))
   const uniqueParts = [...new Set(pathParts.filter(Boolean))]
-  out.PATH = [...uniqueParts, env.PATH || ''].filter(Boolean).join(delimiter)
+  for (const k of Object.keys(out)) {
+    if (k !== 'PATH' && k.toUpperCase() === 'PATH') delete out[k]
+  }
+  const basePath = env.PATH || env.Path || ''
+  out.PATH = [...uniqueParts, basePath].filter(Boolean).join(delimiter)
   return out
 }
 
@@ -200,6 +251,9 @@ export async function executePortableScript({
   env = process.env,
   platform = process.platform,
   maxOutputBytes = 8 * 1024 * 1024,
+  onSpawn = null,
+  signal = null,
+  tmpDir = '',
 } = {}) {
   if (!runtime?.bash?.path) {
     throw new PortableExecError('PORTABLE_BASH_MISSING', '未找到可用的便携 POSIX bash；请运行 scripts/install-portable-runtime.ps1 准备 runtime 目录。', 500)
@@ -236,7 +290,9 @@ export async function executePortableScript({
   const logDir = join(logBase, runId)
   await mkdir(logDir, { recursive: true })
 
-  const tempDir = await mkdtemp(join(tmpdir(), 'armament-exec-'))
+  const tmpBase = String(tmpDir || '').trim() ? resolve(String(tmpDir)) : tmpdir()
+  await mkdir(tmpBase, { recursive: true })
+  const tempDir = await mkdtemp(join(tmpBase, 'armament-exec-'))
   const scriptPath = join(tempDir, 'run.sh')
   const curlDir = join(tempDir, 'curl')
   const pylibDir = join(tempDir, 'pylib')
@@ -274,19 +330,63 @@ export async function executePortableScript({
       curlDir,
       pylibDir,
     })
+    // 把本次执行独占的 tempDir 同时作为 TMPDIR(POSIX) 与 TMP/TEMP(原生路径) 传给子进程：
+    // 1) 避免多进程并发启动时 MSYS /tmp(usertemp) 挂载抖动导致 ${TMPDIR:-/tmp} 落到 /tmp、mktemp 预检 exit 98；
+    // 2) 脚本内 mktemp 与 Python tempfile 默认都落进本次私有 tempDir，由下方 finally 统一清理，不污染共享 TEMP。
+    childEnv.TMPDIR = toShellPath(tempDir, platform)
+    childEnv.TMP = tempDir
+    childEnv.TEMP = tempDir
 
     const result = await new Promise((resolvePromise) => {
-      let spawnError = null
       const outState = { chunks: [], total: 0, truncated: false }
       const errState = { chunks: [], total: 0, truncated: false }
+      let done = false
+      let proc = null
+      let abortListener = null
+      let exitInfo = null
+      let exitFallbackTimer = null
+      const finish = (code, sig, opts = {}) => {
+        if (done) return
+        done = true
+        if (timer) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (exitFallbackTimer) {
+          clearTimeout(exitFallbackTimer)
+          exitFallbackTimer = null
+        }
+        if (signal && abortListener) {
+          try { signal.removeEventListener('abort', abortListener) } catch {}
+        }
+        // 超时/中止：同步 taskkill /T 回收整棵存活进程树（主 bash 仍在，/T 可连同子孙一次清掉）。
+        // 正常退出：不提前 destroy 管道，保证已写入内核管道的 stdout/stderr 全部读完再 settle。
+        if (opts.timedOut || opts.aborted || opts.spawnError) {
+          try { if (proc) killProcessTree(proc, platform, true) } catch {}
+        }
+        const timedOutNow = Boolean(opts.timedOut || timerFired.value || code === 124)
+        const finalCode = timedOutNow
+          ? 124
+          : (Number.isInteger(code) ? code : (opts.aborted ? 130 : (opts.spawnError ? -1 : (sig ? 128 : -1))))
+        resolvePromise({
+          code: finalCode,
+          signal: sig || null,
+          spawnError: opts.spawnError || null,
+          outState,
+          errState,
+          timedOut: timedOutNow,
+          aborted: Boolean(opts.aborted),
+        })
+      }
+      if (signal && signal.aborted) {
+        finish(null, null, { aborted: true })
+        return
+      }
       try {
-        // 优先用 GNU timeout 在 POSIX 进程组内终止整棵命令进程树（Windows taskkill /T 存在 fork 竞态漏杀）；
-        // Node 侧 timer 作为兜底，略晚于 timeout 的 TERM + 2s KILL 窗口。
-        const timeoutSeconds = (timeout / 1000).toFixed(3)
-        const wrapper = 'if command -v timeout >/dev/null 2>&1; then exec timeout -k 2 "$1" bash "$2"; else exec bash "$2"; fi'
+        // 非 login 非交互 bash：不加载 /etc/profile，避免覆盖注入后的 PATH / 代理与租约环境变量。
         child = spawn(
           runtime.bash.path,
-          ['--login', '-c', wrapper, 'armament_exec', timeoutSeconds, toShellPath(scriptPath, platform)],
+          ['--noprofile', '--norc', toShellPath(scriptPath, platform)],
           {
             cwd: workDir,
             env: childEnv,
@@ -295,31 +395,42 @@ export async function executePortableScript({
             stdio: ['ignore', 'pipe', 'pipe'],
           },
         )
+        proc = child
       } catch (error) {
-        spawnError = error
-        resolvePromise({ code: -1, signal: null, spawnError, outState, errState })
+        finish(null, null, { spawnError: error })
         return
       }
-      const stdout = collectChunks(child.stdout, maxOutputBytes)
-      const stderr = collectChunks(child.stderr, maxOutputBytes)
-      Object.assign(outState, stdout)
-      Object.assign(errState, stderr)
-      child.stdout.on('error', () => {})
-      child.stderr.on('error', () => {})
+      collectChunks(child.stdout, maxOutputBytes, outState)
+      collectChunks(child.stderr, maxOutputBytes, errState)
+      child.stdout?.on('error', () => {})
+      child.stderr?.on('error', () => {})
+      if (typeof onSpawn === 'function') {
+        try { onSpawn(child) } catch {}
+      }
       child.on('error', (error) => {
-        spawnError = error
+        finish(null, null, { spawnError: error })
       })
       timer = setTimeout(() => {
         timerFired.value = true
-        killProcessTree(child, platform)
-      }, timeout + 2500)
-      child.on('close', (code, signal) => {
-        if (timer) {
-          clearTimeout(timer)
-          timer = null
-        }
-        resolvePromise({ code, signal, spawnError, outState, errState })
+        finish(null, 'SIGKILL', { timedOut: true })
+      }, timeout)
+      child.on('exit', (code, sig) => {
+        // bash 已退出：EXIT trap 已清理直接后台 job；若孙进程意外仍持有 stdout 管道，
+        // 先尝试一次 taskkill，再至多等 350ms 让管道 EOF 触发 'close'，避免无限等孙进程。
+        exitInfo = { code, sig }
+        try { killProcessTree(proc, platform, false) } catch {}
+        exitFallbackTimer = setTimeout(() => finish(code, sig, {}), 350)
       })
+      child.on('close', (code, sig) => {
+        finish(exitInfo ? exitInfo.code : code, exitInfo ? exitInfo.sig : sig, {})
+      })
+      if (signal && typeof signal.addEventListener === 'function') {
+        abortListener = () => {
+          timerFired.value = false
+          finish(null, 'SIGKILL', { aborted: true, timedOut: false })
+        }
+        signal.addEventListener('abort', abortListener, { once: true })
+      }
     })
 
     const rawStdout = result.spawnError ? '' : decodeCollected(result.outState)
@@ -329,9 +440,8 @@ export async function executePortableScript({
     const stdout = redactSecrets(rawStdout, headers)
     const stderr = redactSecrets(rawStderr, headers)
     const durationMs = Date.now() - startedAt
-    const exitCode = Number.isInteger(result.code) ? result.code : -1
-    // GNU timeout 超时退出码为 124；Node 兜底 timer 触发同样视为超时。
-    timedOut = timerFired.value || result.code === 124
+    const exitCode = result.timedOut ? 124 : (Number.isInteger(result.code) ? result.code : -1)
+    timedOut = Boolean(result.timedOut)
     const ok = !timedOut && exitCode === 0 && !result.spawnError
 
     await writeFile(join(logDir, 'stdout.log'), stdout, 'utf8')
@@ -341,6 +451,7 @@ export async function executePortableScript({
       bash_kind: runtime.bash.kind || '',
       exit_code: exitCode,
       timed_out: timedOut,
+      signal: result.signal || null,
       duration_ms: durationMs,
       cwd: relCwd || '.',
       script_sha256: createHash('sha256').update(scriptText, 'utf8').digest('hex'),
@@ -355,6 +466,7 @@ export async function executePortableScript({
       ok,
       exit_code: exitCode,
       timed_out: timedOut,
+      signal: result.signal || null,
       duration_ms: durationMs,
       stdout,
       stderr,
@@ -369,8 +481,12 @@ export async function executePortableScript({
     }
   } finally {
     if (timer) clearTimeout(timer)
-    try {
-      await rm(tempDir, { recursive: true, force: true })
-    } catch {}
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      try {
+        await rm(tempDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 30 })
+        if (!existsSync(tempDir)) break
+      } catch {}
+      await new Promise(r => setTimeout(r, 40 * (attempt + 1)))
+    }
   }
 }

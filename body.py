@@ -455,7 +455,7 @@ def _maybe_autostart_capture(target):
         except Exception:
             return {"ok": False, "skipped": "OUTSIDE_LIBRARY"}
         from capture import autostart
-        out = autostart.ensure(t)
+        out = autostart.ensure(t, install_system=False)
         return out if isinstance(out, dict) else {"ok": True}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}

@@ -180,6 +180,9 @@ def main():
     print('完成: 已抓取 %d 页, 发现同源 URL %d 条, 跳过外链 %d 条' %
           (len(visited), len(discovered), skipped_external))
     print('输出: %s' % urls_path)
+    if not visited:
+        print('错误: 所有页面均未成功获取 HTTP 200 响应（可能是 mproxy/代理通道失败），按失败非零退出', file=sys.stderr)
+        return 1
     return 0
 
 

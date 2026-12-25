@@ -68,7 +68,13 @@ def _hook_summary(hooks):
 
 
 def ensure(target, host="127.0.0.1", port=recorder.DEFAULT_PORT,
-           enable_hooks=True, force_hooks=False, install_system=True):
+           enable_hooks=True, force_hooks=False, install_system=False, bridge_key=""):
+    """幂等确保本目标 mproxy 运行。
+
+    默认 install_system=False：只拉起 mproxy + 登记进程条目 + 写项目级 proxy.env 文件，
+    绝不调用 proxy_hooks.activate（不装 sitecustomize/curl/Windows 系统 PAC/CA，不碰注册表）。
+    仅人工显式 install_system=True 才走 proxy_hooks.activate(..., install_system=True)。
+    """
     root = Path(target).resolve()
     if _truthy("APF_NO_CAPTURE_AUTOSTART"):
         return {"ok": False, "skipped": "APF_NO_CAPTURE_AUTOSTART", "target": str(root)}
@@ -76,34 +82,75 @@ def ensure(target, host="127.0.0.1", port=recorder.DEFAULT_PORT,
         return {"ok": False, "skipped": "TARGET_NOT_READY", "target": str(root)}
     try:
         st = recorder.status(root)
+        state = st.get("state") or {}
+        if st.get("running") and not bool(state.get("has_lease_key")):
+            _has_key_now = False
+            try:
+                import lease_auth as _la_ak
+                _has_key_now = bool(_la_ak.has_lease_key())
+            except Exception:
+                _has_key_now = False
+            if _has_key_now:
+                # B2 审计补强：运行中的本项目 mproxy 启动时未收到 lease_key，而当前进程持有 lease_key，
+                # 必须先停掉该 keyless 实例并继续走下方重新拉起分支，避免已签名租约被无钥匙 mproxy 全量拒死。
+                try:
+                    recorder.stop(root)
+                except Exception:
+                    pass
+                import socket as _sock_ak
+                import time as _time_ak
+                for _ in range(40):
+                    try:
+                        with _sock_ak.create_connection((host, int(state.get("port") or port)), timeout=0.2):
+                            pass
+                        _time_ak.sleep(0.15)
+                    except OSError:
+                        break
+                st = {"running": False}
         if st.get("running"):
             state = st.get("state") or {}
-            active = proxy_hooks.active_state_for(root)
-            need_hooks = bool(force_hooks or (enable_hooks and (
-                not active or str(active.get("target") or "") != str(root) or
-                int(active.get("port") or 0) != int(state.get("port") or 0) or
-                str(active.get("pac_url") or "") != str(state.get("pac_url") or ""))))
             hooks = None
-            if enable_hooks and need_hooks:
-                hooks = proxy_hooks.activate(root, state, state.get("hosts") or [], install_system=install_system)
+            if install_system and enable_hooks:
+                hooks = proxy_hooks.activate(root, state, state.get("hosts") or [],
+                                             install_system=True)
+            else:
+                if hasattr(proxy_hooks, "register_process"):
+                    proxy_hooks.register_process(root, state)
+                try:
+                    proxy_hooks.write_env_files(root, state)
+                except Exception:
+                    pass
             return {"ok": True, "already_running": True, "pid": st.get("pid"),
                     "listen": st.get("listen"), "hosts": st.get("hosts") or recorder.scope_hosts(root),
-                    "flows": st.get("flows"), "blobs": st.get("blobs"),
-                    "hooks": _hook_summary(hooks) if hooks is not None else {"skipped": "already_active"},
+                    "flows": st.get("flows"), "blobs": st.get("blobs"), "state": state,
+                    "hooks": _hook_summary(hooks) if hooks is not None else {"skipped": "install_system_false"},
                     "target": str(root)}
         chosen = _pick_port(host, port)
         if not chosen:
             return {"ok": False, "error": "PORT_BUSY", "target": str(root),
                     "port_range": [int(port), int(port) + 11]}
         hosts = recorder.scope_hosts(root)
-        state = recorder.start(root, host=host, port=chosen, allow_hosts=hosts)
+        state = recorder.start(root, host=host, port=chosen, allow_hosts=hosts,
+                               system_pac=bool(install_system), bridge_key=bridge_key)
         _wait_ca(state)
-        hooks = proxy_hooks.activate(root, state, hosts, install_system=install_system) if enable_hooks else None
+        if install_system and enable_hooks:
+            hooks = proxy_hooks.activate(root, state, hosts, install_system=True)
+            return {"ok": True, "started": True, "pid": state.get("pid"),
+                    "listen": state.get("listen"), "hosts": hosts, "state": state,
+                    "hooks": _hook_summary(hooks),
+                    "ca_cert": state.get("ca_cert"), "target": str(root),
+                    "note": "显式 install_system=True：已安装系统钩子，流量自动落 inventory/proxy-logs/"}
+        if hasattr(proxy_hooks, "register_process"):
+            proxy_hooks.register_process(root, state)
+        try:
+            proxy_hooks.write_env_files(root, state)
+        except Exception:
+            pass
         return {"ok": True, "started": True, "pid": state.get("pid"),
-                "listen": state.get("listen"), "hosts": hosts,
-                "hooks": _hook_summary(hooks) if hooks is not None else {"skipped": "disabled"},
+                "listen": state.get("listen"), "hosts": hosts, "state": state,
+                "hooks": {"skipped": "install_system_false"},
                 "ca_cert": state.get("ca_cert"), "target": str(root),
-                "note": "直接使用 curl/python/浏览器等任意工具即可；流量自动落 inventory/proxy-logs/"}
+                "note": "已拉起 mproxy（未改系统 PAC/钩子）；加载项目 inventory/proxy-logs/proxy.env 或设 HTTP_PROXY 即可"}
     except Exception as exc:
         return {"ok": False, "error": str(exc), "target": str(root)}
 

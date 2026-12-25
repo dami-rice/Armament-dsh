@@ -30,20 +30,37 @@ class Target:
         scope = {}
         manifest = {}
         mpath = root / "target.json"
+        scope_file = "scope.json"
         if mpath.exists():
             try:
                 manifest = json.loads(mpath.read_text(encoding="utf-8"))
-            except Exception:
-                manifest = {}
-        scope_file = manifest.get("scope") or "scope.json"
-        p = root / scope_file
-        if p.exists():
+            except Exception as exc:
+                raise ValueError("target.json 不是合法 JSON：%s" % str(exc)[:120])
+            if not isinstance(manifest, dict):
+                raise ValueError("target.json 不是合法 JSON 对象")
+            raw_sf = manifest.get("scope")
+            if isinstance(raw_sf, str) and raw_sf.strip():
+                scope_file = raw_sf.strip()
+        sp = root / scope_file
+        if sp.exists():
             try:
-                scope = json.loads(p.read_text(encoding="utf-8"))
-            except Exception:
-                scope = {}
+                scope = json.loads(sp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise ValueError("scope 文件不是合法 JSON：%s" % str(exc)[:120])
+            if not isinstance(scope, dict):
+                raise ValueError("scope 文件不是合法 JSON 对象")
+            if scope.get("schema_version") == "scope/v4":
+                import scope_schema as _ss
+                _norm_v4 = _ss.normalize_scope(scope)
+                _view_v4 = _ss.legacy_view_for_target_scope(_norm_v4)
+                _merged = dict(scope)
+                _merged.update(_view_v4)
+                scope = _merged
+        elif mpath.exists() or (root / "graph.jsonl").exists():
+            scope = {"hosts": [], "_missing_scope_file": True}
+        name = manifest.get("name") if isinstance(manifest.get("name"), str) else ""
         return cls(root=root, scope=scope,
-                   name=manifest.get("name") or root.name,
+                   name=name or root.name,
                    manifest=manifest)
 
     @property
@@ -51,7 +68,8 @@ class Target:
         # v8.1.3 P0-6r：hosts[] 允许是字符串（v2）或对象（v3：
         # {host, include_paths, exclude_paths, methods, roles}）。
         out = []
-        for h in (self.scope.get("hosts") or []):
+        h_list = self.scope.get("hosts") if isinstance(self.scope, dict) else []
+        for h in (h_list if isinstance(h_list, list) else []):
             if isinstance(h, dict):
                 value = h.get("host") or h.get("hostname") or ""
             else:
@@ -65,7 +83,8 @@ class Target:
     def host_entries(self):
         """v3 视图：把字符串 host 也归一成对象，调用方不用分支。"""
         out = []
-        for h in (self.scope.get("hosts") or []):
+        h_list = self.scope.get("hosts") if isinstance(self.scope, dict) else []
+        for h in (h_list if isinstance(h_list, list) else []):
             if isinstance(h, dict):
                 item = dict(h)
                 item["host"] = str(item.get("host") or item.get("hostname") or "").lower()

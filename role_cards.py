@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""role_cards.py —— v8.4 角色卡提示词单一信源（Single Source of Truth）。
+"""role_cards.py —— 角色卡提示词拼接与 agents/*.md 渲染器（B3 与 build_prompts.py 同源）。
 
-真正的模板文件在 framework/prompts/：
-  core.md / planner.md / worker.md / verifier.md
-本模块只负责读取、拼接、计算内容 hash，并可把同一份内容同步生成
-agents/Planner.md / Worker.md / Verifier.md（python role_cards.py --sync-agents）。
-roles_runtime._card_prompt() 只拼启动头（版本/target/TTL/agent），角色行为、
-红线、常驻事件循环、任务书格式全部来自 prompts/。修改提示词只改 prompts/，
-不要直接手改 agents/*.md。
+唯一真源在 prompts/source/：
+  common_exec.md / worker_role.md / planner_role.md / verifier_role.md / errors_playbook.md
+scripts/build_prompts.py 从真源渲染 prompts/{core,worker,planner,verifier}.md，并调用本模块
+render_agent_doc() 生成 agents/{Planner,Worker,Verifier}.md（不重复拼 common，因为 full_text 已拼 core）。
+`python role_cards.py --sync-agents` 复用同一 render_agent_doc 并保留已有 YAML frontmatter。
 """
 from __future__ import annotations
 
@@ -19,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 PROMPTS_DIR = ROOT / "prompts"
 
-CARD_REV = "r11-event-driven"
+CARD_REV = "b3-single-source"
 
 
 def _read(name):
@@ -68,25 +66,45 @@ _AGENT_DOCS = (
 )
 
 
-def render_agent_doc(base_role):
+def _extract_frontmatter(existing_text):
+    txt = str(existing_text or "").replace("\r\n", "\n")
+    if not txt.startswith("---\n"):
+        return ""
+    end = txt.find("\n---\n", 4)
+    if end >= 0:
+        return txt[:end + 5]
+    end = txt.rfind("\n---")
+    if end >= 4 and txt[end + 4:].strip() == "":
+        return txt[:end + 4] + "\n"
+    return ""
+
+
+def render_agent_doc(base_role, existing_text=""):
     title = dict((b, t) for b, _, t in _AGENT_DOCS).get(base_role, base_role)
-    return (
+    fm = _extract_frontmatter(existing_text)
+    fm_hash = hashlib.sha256(fm.encode("utf-8")).hexdigest()[:16]
+    body = (
         "# %s\n\n"
-        "> 本文件由 `framework/role_cards.py --sync-agents` 从 "
-        "`framework/prompts/%s.md` + `core.md` 自动生成；"
-        "禁止直接手改，修改提示词请改 prompts/ 后重新生成。\n"
-        "> prompt_rev: `%s`\n\n"
+        "> 本文件由 `scripts/build_prompts.py` 从 `prompts/source/` 真源经 `role_cards.py` 生成；"
+        "禁止直接手改，修改真源后运行 `python -B scripts/build_prompts.py` 重新生成。\n"
+        "> prompt_rev: `%s`\n"
+        "<!-- role-card-frontmatter-sha256: %s -->\n\n"
         "---\n\n%s\n"
-    ) % (title, base_role.lower(), prompt_rev(), full_text(base_role))
+    ) % (title, prompt_rev(), fm_hash, full_text(base_role))
+    return fm + body
 
 
 def sync_agent_docs(write=True):
     agents = ROOT / "agents"
-    out = {role: render_agent_doc(role) for role, _, _ in _AGENT_DOCS}
+    out = {}
+    for role, filename, _ in _AGENT_DOCS:
+        p = agents / filename
+        existing = p.read_text(encoding="utf-8") if p.exists() else ""
+        out[role] = render_agent_doc(role, existing_text=existing)
     if write:
         agents.mkdir(parents=True, exist_ok=True)
         for role, filename, _ in _AGENT_DOCS:
-            (agents / filename).write_text(out[role], encoding="utf-8")
+            (agents / filename).write_bytes(out[role].encode("utf-8"))
     return out
 
 

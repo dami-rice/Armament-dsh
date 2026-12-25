@@ -317,7 +317,7 @@ def cmd_init(args):
                        "window_max_requests": 30},
         "deny": [
             "scope 之外的 host（子域/CIDR/跨 host 3xx）一律拒绝",
-            "默认仅允许只读方法（GET/HEAD/OPTIONS）；写/上传/删除/状态变更必须获得用户明确授权并在 scope.allowed_methods 中显式放行",
+            "默认仅允许只读方法（GET/HEAD/OPTIONS）；写/上传/删除与扩大 hosts 需 Scope Grant 授权（获批后在 scope.allowed_methods 或对应 Grant 中显式放行）",
             "速率、并发与配额按 scope.rate_limit/constraints 执行；授权内方法不设限，WAF 拦截换变体绕过",
         ],
         "kill_switch": False,
@@ -596,7 +596,7 @@ def main():
     pi.add_argument("--max-probes", type=int, default=None)
     pi.add_argument("--min-gap", type=float, default=None)
     pi.add_argument("--allow-write", action="store_true",
-                    help="显式允许写方法 POST/PUT/PATCH/DELETE（默认只读 GET/HEAD/OPTIONS；写/上传/删除需用户明确授权）")
+                    help="显式允许写方法 POST/PUT/PATCH/DELETE（默认只读 GET/HEAD/OPTIONS；写/上传/删除与扩大 hosts 需 Scope Grant 授权）")
     pi.add_argument("--lab", action="store_true")
     pi.add_argument("--lab-auto", action="store_true", help="loopback 自动标 lab")
     pi.add_argument("--autonomy-mode", choices=["auto", "strict"], default="auto",

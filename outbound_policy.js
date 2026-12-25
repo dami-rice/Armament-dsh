@@ -13,6 +13,8 @@
  * 在 tools.js 中注册，只作用于 armament-worker preset。
  */
 
+import { urlInScope as scopeV4UrlInScope } from './scope_v4.js'
+
 const SHELL_TOOLS = new Set(['pwsh', 'bash', 'shell', 'terminal'])
 const CUA_TOOLS = new Set(['cua_run_code'])
 
@@ -115,13 +117,88 @@ export function extractUrls(text) {
   return out
 }
 
-/** Whether text contains an explicit proxy-bypass pattern. */
-export function hasProxyBypass(text) {
-  return BYPASS_RE.test(String(text || ''))
+function _unquote(value) {
+  const s = String(value ?? '').trim()
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    return s.slice(1, -1)
+  }
+  return s
 }
 
-/** Whether a URL host[:port] falls inside the target scope list. */
-export function urlInScope(url, scopeHosts) {
+function _normProxyUrl(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  try {
+    const u = new URL(raw)
+    const port = u.port || (u.protocol === 'https:' ? '443' : '80')
+    return `${u.protocol.toLowerCase()}//${u.hostname.toLowerCase()}:${port}`
+  } catch {
+    return raw.replace(/\/+$/, '').toLowerCase()
+  }
+}
+
+/**
+ * Whether text contains an explicit proxy-bypass pattern.
+ * @param {string} text
+ * @param {{allowedProxyUrl?: string}} [options] allowedProxyUrl：当前项目 mproxy 地址；
+ *   显式 `-x`/`--proxy` 等于该地址时允许，指向其它地址（或未传 allowedProxyUrl 时的任意显式代理）判为绕过。
+ */
+export function hasProxyBypass(text, options = {}) {
+  const rawSrc = String(text || '')
+  if (!rawSrc.trim()) return false
+  const allowedProxyUrl = String(options?.allowedProxyUrl || '').trim()
+  const allowedNorm = _normProxyUrl(allowedProxyUrl)
+
+  // 去掉 echo 输出的说明性字符串，避免 `echo "说明: NO_PROXY= ..."` 被误判为环境变量赋值。
+  const src = rawSrc.replace(/\becho\s+(?:"[^"]*"|'[^']*'|[^\n;]*)/gi, ' ')
+
+  // 1) NO_PROXY：空值 NO_PROXY="" / NO_PROXY='' 不是豁免（相当于清空）；非空值（含 * / localhost）判绕过。
+  const noProxyRe = /(?:^|[\s;])NO_PROXY\s*=\s*("[^"]*"|'[^']*'|[^\s;&|]*)/gi
+  for (const m of src.matchAll(noProxyRe)) {
+    if (_unquote(m[1]).trim() !== '') return true
+  }
+  if (/\$env:NO_PROXY\s*=\s*["']?\*["']?/i.test(src)) return true
+
+  // 2) 显式清空 HTTP_PROXY 等代理变量 / unset / Remove-Item env:...
+  const clearEnvRe = new RegExp(
+    [
+      '(?:^|[\\s;])(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)\\s*=\\s*(?:""|\'\'|(?=\\s|$|[;&|]))',
+      '(?:Remove-Item|ri|del)\\s+(?:Env:)?(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)\\b',
+      '\\b(?:unset|env\\s+-u)\\s+(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy|NO_PROXY|no_proxy)\\b',
+    ].join('|'),
+    'i',
+  )
+  if (clearEnvRe.test(src)) return true
+
+  // 3) --noproxy / -NoProxy
+  if (/--noproxy(?:\s+|=)["']?(?:\*|[^\s"']+)/i.test(src) || /(?:^|\s)-NoProxy\b/i.test(src)) {
+    return true
+  }
+
+  // 4) Python requests 的 proxies={...} 字典（proxies={} 或 proxies={'http': None} 均为绕过）
+  if (/\bproxies\s*=\s*\{/i.test(src)) return true
+
+  // 5) curl -x / --proxy：空值一律绕过；非空值仅在等于 allowedProxyUrl 时允许。
+  //    必须区分大小写：小写 -x 是代理参数，大写 -X 是 curl 指定 HTTP 方法参数（如 -X POST），绝不可用 /i 误伤 -X。
+  const flagRe = /(?:^|\s)(--proxy|-x)(?:\s*=\s*|\s+)("[^"]*"|'[^']*'|[^\s;&|]*)/g
+  for (const m of src.matchAll(flagRe)) {
+    const val = _unquote(m[2]).trim()
+    if (!val) return true
+    if (!allowedNorm || _normProxyUrl(val) !== allowedNorm) return true
+  }
+  // 紧凑写法 -xhttp://...
+  for (const m of src.matchAll(/(?:^|\s)-x([^\s;|&=]+)/g)) {
+    const val = String(m[1] || '').trim()
+    if (!val || !allowedNorm || _normProxyUrl(val) !== allowedNorm) return true
+  }
+  return false
+}
+
+/** Whether a URL host[:port] falls inside the target scope list or scope/v4 object. */
+export function urlInScope(url, scopeHosts, method = 'GET') {
+  if (scopeHosts && typeof scopeHosts === 'object' && !Array.isArray(scopeHosts)) {
+    return scopeV4UrlInScope(url, scopeHosts, method)
+  }
   const entries = parseScopeHosts(scopeHosts)
   if (!entries.length) return false
   let u
@@ -139,7 +216,6 @@ export function urlInScope(url, scopeHosts) {
       continue
     }
     if (host === entry.host) return true
-    if (isLoopbackHost(host) && isLoopbackHost(entry.host)) return true
   }
   return false
 }

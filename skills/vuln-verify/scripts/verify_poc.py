@@ -702,6 +702,11 @@ def main(argv=None):
             result["reasons"].append("落盘失败：%s" % exc)
             _log("落盘失败：%s" % exc)
 
+    if observations and all(o.get("status") is None for o in observations):
+        _log("全部请求均未拿到 HTTP 状态码（mproxy/代理通道失败），非零退出，不生成基于空观测的判定")
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 1
+
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

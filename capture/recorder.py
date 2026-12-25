@@ -14,6 +14,7 @@ mproxy 只拦截 scope 内主机（allow_hosts），范围外流量走 TCP 隧�
 录制流量只是观察面，不是正式 finding 证据。
 """
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -22,8 +23,11 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+import urllib.error
+import urllib.request
 from urllib.parse import urlparse, urlunparse
 
 from . import param_extract, store
@@ -58,11 +62,113 @@ def _read_json(path, default=None):
 
 
 def _write_json(path, obj):
+    """并发安全的原子 JSON 写：每次写独立随机临时文件 + 带重试的 os.replace，不留固定 .tmp。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    tmp = path.with_name("%s.tmp.%d.%d.%d" % (path.name, os.getpid(), threading.get_ident(), time.time_ns()))
+    data = json.dumps(obj, ensure_ascii=False, indent=2)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+        last_exc = None
+        for _ in range(25):
+            try:
+                os.replace(str(tmp), str(path))
+                return
+            except OSError as exc:
+                last_exc = exc
+                time.sleep(0.005)
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def target_hash_for(target_dir) -> str:
+    """项目 mproxy 唯一身份哈希：规范化绝对路径（Windows 小写+反斜杠）的 sha256 前 12 位。"""
+    norm = os.path.normcase(os.path.abspath(str(target_dir)))
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+
+
+def _verify_ping(port, target_dir, timeout=1.5):
+    """直连本机 mproxy 的 __ping（不经 HTTP_PROXY 环境变量），校验 magic 与 target_hash。"""
+    try:
+        p = int(port or 0)
+        if p <= 0:
+            return False
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", p, timeout=timeout)
+        try:
+            conn.request("GET", "http://apf-control.internal/__ping", headers={"Host": "apf-control.internal"})
+            resp = conn.getresponse()
+            status = int(resp.status or 0)
+            raw = resp.read(65536)
+        finally:
+            conn.close()
+        if status != 200:
+            return False
+        js = json.loads(raw.decode("utf-8", "replace"))
+        return bool(isinstance(js, dict) and js.get("apf_mproxy") is True
+                    and str(js.get("target_hash") or "") == target_hash_for(target_dir))
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def recorder_start_lock(target, timeout=30.0):
+    """跨进程 mproxy 启动互斥锁（.recorder-start.lock），Windows msvcrt / POSIX fcntl 实现。"""
+    root = _target_dir(target)
+    lock_dir = root / "inventory" / "proxy-logs"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / ".recorder-start.lock"
+    fh = open(lock_path, "a+b")
+    deadline = time.time() + float(timeout or 30.0)
+    locked = False
+    try:
+        if fh.seek(0, os.SEEK_END) == 0:
+            fh.write(b"\0")
+            fh.flush()
+        fh.seek(0)
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise TimeoutError("获取 mproxy 启动锁超时: %s" % str(lock_path))
+                time.sleep(0.05)
+        yield str(lock_path)
+    finally:
+        try:
+            if locked:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            fh.close()
+
+
+_start_lock = recorder_start_lock
+_recorder_start_lock = recorder_start_lock
 
 
 def _read_jsonl(path):
@@ -202,13 +308,30 @@ def _port_free(host, port):
 
 
 def _wait_port(host, port, timeout=6.0):
+    """等待代理 HTTP 服务就绪：发真实 GET /__ping 并读完响应再关闭连接。
+
+    禁止裸 TCP connect 后立即 close：Windows IOCP AcceptEx 下这种连接后无字节即断
+    会在 mitmproxy 启动窗口触发 WinError 64（指定的网络名不再可用）导致进程直接退出。
+    """
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            with socket.create_connection((host, int(port)), timeout=0.3):
-                return True
+            import http.client
+            conn = http.client.HTTPConnection(str(host or "127.0.0.1"), int(port), timeout=1.0)
+            try:
+                conn.request("GET", "http://apf-control.internal/__ping",
+                             headers={"Host": "apf-control.internal", "Connection": "close"})
+                resp = conn.getresponse()
+                status = int(resp.status or 0)
+                while resp.read(65536):
+                    pass
+                if status > 0:
+                    return True
+            finally:
+                conn.close()
         except Exception:
-            time.sleep(0.15)
+            pass
+        time.sleep(0.15)
     return False
 
 
@@ -241,7 +364,38 @@ def _index_state_for_addon(root):
     return state
 
 
-def start(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, allow_hosts=None):
+def prepare_addon_snapshot(target):
+    """为本次 mproxy 启动生成独立、运行期不改写的 addon 快照目录，返回快照 mitm_addon.py 路径。
+
+    背景：mitmproxy 12 对 -s 脚本默认开启 watcher（每秒比对 mtime 自动重载单文件，但不重载
+    sys.modules 中已 import 的 capture.guard / recorder 子模块）。若 -s 直接指向可变工作树，
+    开发编辑会触发“新 addon + 旧子模块”混血自锁。快照目录每次启动唯一且运行期不再改动，
+    工作树后续编辑不会改变其 mtime；快照内包含同源 capture/*.py 与顶层 lease_auth.py/graph.py。
+    """
+    root = _target_dir(target)
+    snap_base = root / "inventory" / "proxy-logs" / "mitm-addon-snapshot"
+    run_tag = time.strftime("%Y%m%d-%H%M%S") + "-" + hashlib.sha256(
+        ("%s-%s-%s" % (os.getpid(), time.time_ns(), str(root))).encode("utf-8")
+    ).hexdigest()[:10]
+    snap_root = snap_base / run_tag
+    snap_cap = snap_root / "capture"
+    cap_dir = Path(__file__).resolve().parent
+    # 仅快照 capture/ 包目录；根级 .py 与包目录（oracles、recon、core 等）由 PYTHONPATH 次项源仓库根按原生包优先规则解析，
+    # 避免把 oracles.py 单独拷到快照根后遮蔽源仓库根的 oracles/ 包造成循环导入。
+    shutil.copytree(cap_dir, snap_cap,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "test_*", "test_*.py"))
+    return snap_cap / "mitm_addon.py"
+
+
+def start(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, allow_hosts=None,
+          system_pac=False, bridge_key=""):
+    with recorder_start_lock(target, timeout=30.0):
+        return _start_impl(target, host=host, port=port, extra_args=extra_args,
+                           allow_hosts=allow_hosts, system_pac=system_pac, bridge_key=bridge_key)
+
+
+def _start_impl(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, allow_hosts=None,
+                system_pac=False, bridge_key=""):
     root = _target_dir(target)
     (root / "inventory" / "proxy-logs").mkdir(parents=True, exist_ok=True)
     current = status(target)
@@ -251,49 +405,82 @@ def start(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, allow_ho
     if not mitm:
         raise RuntimeError("找不到 mitmdump；先安装 mitmproxy，或改用 HAR 导入")
     hosts = scope_hosts(target) if allow_hosts is None else list(allow_hosts)
-    allow_re = allow_hosts_regex(hosts) if allow_hosts is None else allow_hosts_regex(allow_hosts)
+    # 不再给 mitmdump 传 allow_hosts：那会让 mitmproxy 对越界请求静默放行直连（绕过 addon），
+    # 改为所有流量进入 addon，由 guard/scope 检查并对越界请求返回 403（0 上游命中）。
     confdir = root / "inventory" / "proxy-logs" / "mitm-conf"
     confdir.mkdir(parents=True, exist_ok=True)
+    snapshot_addon = prepare_addon_snapshot(root)
     log = root / LOG
-    cmd = [mitm, "-s", str(ADDON), "--listen-host", str(host), "-p", str(int(port)),
-           "--set", "confdir=%s" % confdir]
-    if allow_re:
-        cmd.extend(["--set", "allow_hosts=%s" % allow_re])
-    cmd.extend([str(x) for x in (extra_args or [])])
+    cmd = [mitm, "-s", str(snapshot_addon), "--listen-host", str(host), "-p", str(int(port)),
+           "--set", "confdir=%s" % confdir,
+           "--set", "rawtcp=false", "--set", "tcp_hosts="]
+    _skip_next = False
+    for x in (extra_args or []):
+        sx = str(x)
+        if _skip_next:
+            _skip_next = False
+            continue
+        if sx == "--set":
+            _skip_next = True
+            continue
+        if "allow_hosts" in sx:
+            continue
+        cmd.append(sx)
+    # 系统 PAC 服务默认关闭（pac_port=0、env 置空）；仅显式 system_pac=True 才分配 PAC 端口。
     pac_port = 0
-    for cand in range(int(port) + 1, int(port) + 8):
-        if _port_free(host, cand):
-            pac_port = cand
-            break
-    try:
-        from . import proxy_hooks as _ph
-        pac_file = str(_ph.PAC_PATH)
-    except Exception:
-        pac_file = ""
+    pac_file = ""
+    if system_pac:
+        for cand in range(int(port) + 1, int(port) + 8):
+            if _port_free(host, cand):
+                pac_port = cand
+                break
+        try:
+            from . import proxy_hooks as _ph
+            pac_file = str(_ph.PAC_PATH)
+        except Exception:
+            pac_file = ""
     env = dict(os.environ)
     env["APF_TARGET"] = str(root)
     env["APF_RECORDER_RUN_ID"] = time.strftime("RUN-%Y%m%d-%H%M%S")
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("PYTHONPYCACHEPREFIX", None)
+    snap_root_str = str(snapshot_addon.resolve().parents[1])
+    repo_root_str = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = snap_root_str + os.pathsep + repo_root_str
     # v8.4.0 P2-3：旁路代理硬闸默认开启；显式 APF_CAPTURE_ENFORCE=0 仅供调试。
     env.setdefault("APF_CAPTURE_ENFORCE", "1")
     env.setdefault("APF_CAPTURE_LEDGER_SYNC", "1")
-    if pac_port:
-        env["APF_PAC_PORT"] = str(pac_port)
-    if pac_file:
-        env["APF_PAC_FILE"] = pac_file
-    exact_hosts = [h for h in hosts if "*" not in h]
-    if exact_hosts:
-        env["APF_CAPTURE_HOSTS"] = ",".join(exact_hosts)
-    else:
-        env.pop("APF_CAPTURE_HOSTS", None)
+    env["APF_SYSTEM_PAC"] = "1" if system_pac else "0"
+    env["APF_PAC_PORT"] = str(pac_port) if (system_pac and pac_port) else ""
+    env["APF_PAC_FILE"] = pac_file if system_pac else ""
+    env["APF_MPROXY_PORT"] = str(int(port))
+    env.pop("APF_ALLOW_LOOPBACK_CONTROL", None)
+    env.pop("APF_CAPTURE_HOSTS", None)
     fh = log.open("a", encoding="utf-8")
     creation = 0
     if sys.platform == "win32":
         creation = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    proc = subprocess.Popen(cmd, cwd=str(Path(__file__).resolve().parents[1]),
-                            stdout=fh, stderr=subprocess.STDOUT, env=env,
+    proc = subprocess.Popen(cmd, cwd=repo_root_str,
+                            stdin=subprocess.PIPE, stdout=fh, stderr=subprocess.STDOUT, env=env,
                             creationflags=creation)
+    # 任务卡 1-6：通过 stdin 首行 JSON 交付租约签名密钥（绝不走环境变量），写完即关闭让 mproxy 收到 EOF。
+    try:
+        _root_dir = str(Path(__file__).resolve().parents[1])
+        if _root_dir not in sys.path:
+            sys.path.insert(0, _root_dir)
+        import lease_auth as _lease_auth
+        _lk_hex = _lease_auth.get_lease_key_hex()
+    except Exception:
+        _lk_hex = ""
+    try:
+        _stdin = getattr(proc, "stdin", None)
+        if _stdin is not None:
+            _stdin.write((json.dumps({"lease_key": _lk_hex, "bridge_key": str(bridge_key or "")}) + "\n").encode("utf-8"))
+            _stdin.close()
+    except Exception:
+        pass
     if not _wait_port(host, port, timeout=7.0) or proc.poll() is not None:
         rc = proc.poll()
         if rc is None:
@@ -306,10 +493,13 @@ def start(target, host="127.0.0.1", port=DEFAULT_PORT, extra_args=None, allow_ho
     state = {
         "schema": "capture-recorder/v2", "status": "running", "pid": proc.pid,
         "listen": "%s:%s" % (host, port), "host": str(host), "port": int(port),
-        "target": str(root), "addon": str(ADDON), "log": str(log),
+        "target": str(root), "addon": str(snapshot_addon), "source_addon": str(ADDON), "log": str(log),
         "confdir": str(confdir), "run_id": env["APF_RECORDER_RUN_ID"],
         "started_at": now_iso(), "cmd": cmd, "hosts": hosts,
-        "allow_hosts": allow_re,
+        "allow_hosts": "",
+        "system_pac": bool(system_pac),
+        "has_lease_key": bool(_lk_hex),
+        "has_bridge_key": bool(bridge_key),
         "pac_port": pac_port, "pac_file": pac_file,
         "pac_url": ("http://%s:%d/proxy.pac" % (host, pac_port)) if pac_port else "",
         "ca_cert": str(confdir / "mitmproxy-ca-cert.pem"),
@@ -370,22 +560,75 @@ def _unique_urls(rows):
     return out
 
 
+_FILE_STATS = {}
+_FILE_STATS_LOCK = threading.Lock()
+
+
+def _jsonl_stats(p):
+    """按字节偏移增量统计 JSONL 行数、最后一行与 URL 去重集合（只消费到最后一个换行符）。"""
+    p = Path(p)
+    key = str(p.resolve())
+    with _FILE_STATS_LOCK:
+        ent = _FILE_STATS.get(key)
+        if ent is None:
+            ent = {"offset": 0, "count": 0, "last": None, "urls": set()}
+            _FILE_STATS[key] = ent
+        try:
+            size = p.stat().st_size if p.exists() else 0
+        except OSError:
+            size = 0
+        if size < int(ent["offset"]):
+            ent["offset"] = 0
+            ent["count"] = 0
+            ent["last"] = None
+            ent["urls"] = set()
+        if size > int(ent["offset"]):
+            try:
+                with p.open("rb") as fh:
+                    fh.seek(int(ent["offset"]))
+                    chunk = fh.read(size - int(ent["offset"]))
+            except OSError:
+                chunk = b""
+            last_nl = chunk.rfind(b"\n")
+            if last_nl >= 0:
+                complete = chunk[:last_nl + 1]
+                for raw in complete.splitlines():
+                    if not raw.strip():
+                        continue
+                    try:
+                        row = json.loads(raw.decode("utf-8", "replace"))
+                    except Exception:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    ent["count"] += 1
+                    ent["last"] = row
+                    if row.get("url"):
+                        ent["urls"].add(str(row.get("url")))
+                ent["offset"] += len(complete)
+        return ent
+
+
 def status(target):
     root = _target_dir(target)
     state = _read_json(_state_path(target), {}) or {}
-    flows = _read_jsonl(root / FLOWS)
-    failed = _read_jsonl(root / FAILED_INDEX)
+    fs_flows = _jsonl_stats(root / FLOWS)
+    fs_failed = _jsonl_stats(root / FAILED_INDEX)
     params = sorted((root / PARAMS_DIR).glob("*.json")) if (root / PARAMS_DIR).exists() else []
-    running = bool(state.get("pid")) and _pid_alive(state["pid"]) and state.get("status") == "running"
+    proc_running = bool(state.get("pid")) and _pid_alive(state["pid"]) and state.get("status") == "running"
+    mproxy_verified = _verify_ping(state.get("port"), root) if proc_running else False
+    running = bool(proc_running and mproxy_verified)
     blobs_dir = root / store.BLOBS_REL
     blob_count = sum(1 for _ in blobs_dir.rglob("*.txt")) if blobs_dir.exists() else 0
     return {"schema": "capture-recorder-status/v2", "running": running,
+            "mproxy_verified": bool(mproxy_verified), "verified": bool(mproxy_verified),
+            "target_hash": target_hash_for(root), "has_bridge_key": bool(state.get("has_bridge_key")),
             "pid": state.get("pid") if running else state.get("pid"),
             "listen": state.get("listen"), "hosts": state.get("hosts") or scope_hosts(target),
-            "flows": len(flows), "unique_urls": len(_unique_urls(flows)),
-            "failed_urls": len(_unique_urls(failed)), "params_files": len(params),
+            "flows": int(fs_flows["count"]), "unique_urls": len(fs_flows["urls"]),
+            "failed_urls": len(fs_failed["urls"]), "params_files": len(params),
             "blobs": blob_count, "ca_cert": state.get("ca_cert"), "log": state.get("log"),
-            "last_flow": flows[-1] if flows else None, "state": state,
+            "last_flow": fs_flows["last"], "state": state,
             "note": "录制流量只作侦察输入，不是正式 finding 证据"}
 
 
@@ -484,8 +727,8 @@ def _write_request(target, row):
         row.get("response_preview") or "")
     with path.open("a", encoding="utf-8") as fh:
         fh.write(line)
+        # 普通请求详情日志只 flush 交给 OS 页缓存，不逐条 os.fsync（预算账本/预留仍同步 fsync）
         fh.flush()
-        os.fsync(fh.fileno())
 
 
 def ingest_har(target, har_path):

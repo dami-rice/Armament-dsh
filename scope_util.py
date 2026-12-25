@@ -11,10 +11,14 @@ scope.scheme_by_host，二者都可被 baseline 的自愈逻辑纠正。
 只读写 scope.json；不发包、不判断漏洞。
 """
 import json
+import urllib.parse
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import target_paths
+
+DEFAULT_ALLOWED_METHODS = ("GET", "HEAD", "OPTIONS")
+FORBIDDEN_METHODS = ("TRACE", "TRACK", "CONNECT")
 
 HTTPS_PORTS = {443, 8443, 9443, 10443}
 HTTP_PORTS = {80, 8080, 8000, 8888}
@@ -149,7 +153,8 @@ def host_keys(scope):
     统一归一成精确 endpoint（默认端口补齐），供 scope_check 与 host 策略共用。
     """
     out = []
-    for entry in (scope or {}).get("hosts") or []:
+    _h_list = (scope or {}).get("hosts") if isinstance(scope, dict) else []
+    for entry in (_h_list if isinstance(_h_list, list) else []):
         if isinstance(entry, dict):
             host = str(entry.get("host") or entry.get("hostname") or "").strip().lower()
             if not host:
@@ -182,3 +187,127 @@ def scheme_check(scope, url):
                     expected, endpoint, scheme, endpoint)}
     return {"ok": True, "scheme": scheme, "expected": expected,
             "endpoint": endpoint, "reason": "scheme 一致"}
+
+
+def effective_allowed_methods(scope) -> list:
+    """统一允许方法集合：默认 GET/HEAD/OPTIONS；永久剔除 TRACE/TRACK/CONNECT。
+
+    缺失 / None / [] / 非列表 / 清洗后为空 → 回退 ["GET", "HEAD", "OPTIONS"]。
+    """
+    raw = scope.get("allowed_methods") if isinstance(scope, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return list(DEFAULT_ALLOWED_METHODS)
+    cleaned = []
+    for item in raw:
+        m = str(item or "").strip().upper()
+        if not m or m in FORBIDDEN_METHODS or m in cleaned:
+            continue
+        cleaned.append(m)
+    return cleaned if cleaned else list(DEFAULT_ALLOWED_METHODS)
+
+
+def allowed_methods_defaulted(scope) -> bool:
+    """scope.allowed_methods 缺失/None/非列表/清洗后为空（含只含 TRACE/TRACK/CONNECT）时返回 True。"""
+    raw = scope.get("allowed_methods") if isinstance(scope, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return True
+    for item in raw:
+        m = str(item or "").strip().upper()
+        if m and m not in FORBIDDEN_METHODS:
+            return False
+    return True
+
+
+def _remove_dot_segments(path: str) -> str:
+    """消除 `.` / `..` 点段（`..` 不出根），折叠重复斜杠，保留目录尾 /。"""
+    trailing = path.endswith("/") or path.endswith("/.") or path.endswith("/..")
+    out = []
+    for seg in path.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            if out:
+                out.pop()
+            continue
+        out.append(seg)
+    canon = "/" + "/".join(out)
+    if trailing and canon != "/" and not canon.endswith("/"):
+        canon += "/"
+    return canon
+
+
+def normalize_path_views(raw_path) -> dict:
+    """返回 {ok, raw_path, canonical, suspicious}。
+
+    - 反斜杠换 /，最多 3 轮严格 UTF-8 unquote（errors='strict'）。
+    - 控制字符（ord<32 或 ==127）、NUL、非法 UTF-8 → ok=False。
+    - 编码分隔符/点（%2f/%5c/%2e）、反斜杠、点段、超多层编码 → suspicious=True；
+      普通未保留字符编码（如 %61）不算 suspicious。
+    - canonical 不含 `..` 段。
+    """
+    raw = "" if raw_path is None else str(raw_path)
+    if raw == "":
+        return {"ok": True, "raw_path": raw, "canonical": "/", "suspicious": False}
+    cur = raw.replace("\\", "/")
+    states = [cur]
+    suspicious = ("\\" in raw)
+    decode_failed = False
+    for _ in range(3):
+        try:
+            nxt = urllib.parse.unquote(cur, errors="strict")
+        except Exception:
+            decode_failed = True
+            break
+        cur = nxt.replace("\\", "/")
+        states.append(cur)
+    if not decode_failed:
+        try:
+            if urllib.parse.unquote(cur, errors="strict").replace("\\", "/") != cur:
+                suspicious = True
+        except Exception:
+            decode_failed = True
+
+    for st in states:
+        low = st.lower()
+        if "%2f" in low or "%5c" in low or "%2e" in low:
+            suspicious = True
+        for seg in st.split("/"):
+            if seg in (".", ".."):
+                suspicious = True
+
+    bad_char = any(ord(ch) < 32 or ord(ch) == 127 for ch in (raw + cur))
+    if bad_char or decode_failed:
+        return {"ok": False, "raw_path": raw, "canonical": "", "suspicious": True}
+    canon = _remove_dot_segments(cur)
+    if ".." in canon.split("/"):
+        return {"ok": False, "raw_path": raw, "canonical": "", "suspicious": True}
+    return {"ok": True, "raw_path": raw, "canonical": canon, "suspicious": bool(suspicious)}
+
+
+def path_prefix_matches(path, prefix) -> bool:
+    """段边界前缀匹配：/app 匹配 /app 与 /app/...，不匹配 /application。
+
+    入参任一 ok=False → False；prefix="/" 匹配一切；prefix 以 "*" 结尾按前缀匹配。
+    """
+    pv = normalize_path_views(path)
+    if not pv.get("ok"):
+        return False
+    p = pv["canonical"]
+    raw_prefix = "" if prefix is None else str(prefix).strip()
+    if raw_prefix in ("*", "/*"):
+        return True
+    if raw_prefix.endswith("*"):
+        base = normalize_path_views(raw_prefix[:-1].replace("\\", "/"))
+        if not base.get("ok"):
+            return False
+        qb = str(base.get("canonical") or "").rstrip("/")
+        if not qb:
+            return True
+        return p == qb or p.startswith(qb + "/")
+    pp = normalize_path_views(raw_prefix)
+    if not pp.get("ok"):
+        return False
+    q = pp["canonical"].rstrip("/")
+    if not q:
+        return True
+    return p == q or p.startswith(q + "/")

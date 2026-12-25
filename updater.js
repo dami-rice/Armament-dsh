@@ -9,18 +9,71 @@
  *  - 更新完成后需要重启 DSH 才会加载新版本 Host/Client 代码。
  */
 import { execFile, spawn } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rmdir, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
+// 同一 Node 进程内按目标文件绝对路径串行化原子写（跨 PluginUpdater 实例共享同一 dataDir 也生效）
+const _FILE_WRITE_CHAINS = new Map()
+const _LOCK_STALE_MS = 15 * 1000
+const _LOCK_TIMEOUT_MS = 20 * 1000
+
+async function _acquireCrossProcessLock(targetPath) {
+  const lockPath = `${targetPath}.apf-lock`
+  await mkdir(dirname(lockPath), { recursive: true })
+  const deadline = Date.now() + _LOCK_TIMEOUT_MS
+  for (;;) {
+    try {
+      // O_CREAT | O_EXCL：跨平台跨进程原子互斥，不同进程写同一目标文件时串行执行 RMW
+      const fh = await open(lockPath, 'wx')
+      try {
+        await fh.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8')
+      } finally {
+        await fh.close()
+      }
+      let released = false
+      return async () => {
+        if (released) return
+        released = true
+        await rm(lockPath, { force: true }).catch(() => {})
+      }
+    } catch (err) {
+      if (String(err?.code || '') !== 'EEXIST') {
+        // 不支持原子排他创建或文件系统只读时退回进程内串行，不阻断正常更新
+        if (['ENOSYS', 'ENOTSUP', 'EINVAL', 'EACCES', 'EROFS'].includes(String(err?.code || ''))) return async () => {}
+        throw err
+      }
+    }
+    // 锁文件已存在：若持锁进程崩溃遗留（超 15s 未释放），清理陈旧锁后重试
+    try {
+      const st = await stat(lockPath)
+      if (Date.now() - Number(st.mtimeMs || 0) > _LOCK_STALE_MS) {
+        await rm(lockPath, { force: true }).catch(() => {})
+        continue
+      }
+    } catch (e) {
+      if (String(e?.code || '') === 'ENOENT') continue
+    }
+    if (Date.now() >= deadline) {
+      const err = new Error(`等待跨进程文件锁超时：${lockPath}`)
+      err.code = 'FILE_LOCK_TIMEOUT'
+      throw err
+    }
+    await new Promise(r => setTimeout(r, 25 + Math.floor(Math.random() * 25)))
+  }
+}
 const PACKAGE_ROOT = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_REF = 'main'
 const DEFAULT_CHECK_TTL_MS = 6 * 60 * 60 * 1000
-const INSTALL_SKIP_NAMES = new Set(['.git', '.gitignore', '__pycache__', 'tests', 'tests_archive', 'artifacts', 'eval', 'lab'])
+const INSTALL_SKIP_NAMES = new Set([
+  '.git', '.gitignore', '__pycache__', 'node_modules', 'runtime', 'archive', 'data',
+  'tests', 'tests_archive', 'artifacts', 'eval', 'lab',
+])
 const REQUIRED_PACKAGE_FILES = [
   'index.js',
   'client.js',
@@ -31,7 +84,6 @@ const REQUIRED_PACKAGE_FILES = [
   'dashboard/server.py',
   'cordis.patch.yml',
   'proto/bridge.py',
-  'archive/legacy/sidecar/__init__.py',
 ]
 
 export class UpdaterError extends Error {
@@ -321,6 +373,11 @@ export class PluginUpdater {
     this.checkTtlMs = Number.isFinite(ttl) && ttl > 0 ? ttl : DEFAULT_CHECK_TTL_MS
     this.stateFile = join(this.dataDir, 'plugin-update.json')
     this.backupDir = join(this.dataDir, 'updates', 'backup')
+    this.manifestFile = join(this.dataDir, 'update-manifest.json')
+    this.transactionFile = join(this.dataDir, 'update-transaction.json')
+    this._appliedCommitSha = ''
+    this._remoteCommitSha = ''
+    this._errorCode = ''
 
     this._stateLoaded = false
     this._latest = ''
@@ -366,14 +423,66 @@ export class PluginUpdater {
           ? data.release_notes.filter(item => typeof item === 'string' && item.trim()).slice(0, 8)
           : []
         this._releaseUrl = typeof data.release_url === 'string' ? data.release_url : ''
+        this._remoteCommitSha = typeof data.latest_commit_sha === 'string' ? data.latest_commit_sha : ''
+        if (!this._appliedCommitSha) this._appliedCommitSha = typeof data.applied_commit_sha === 'string' ? data.applied_commit_sha : ''
       }
     } catch {}
   }
 
+  _nextTmpPath(targetPath) {
+    this._writeSeq = (Number(this._writeSeq) || 0) + 1
+    const rand = randomBytes(8).toString('hex')
+    return `${targetPath}.tmp-${process.pid}-${Date.now()}-${this._writeSeq}-${rand}`
+  }
+
+  _withFileWriteLock(targetPath, task) {
+    const resolved = resolve(String(targetPath))
+    const key = resolved.toLowerCase()
+    const prev = _FILE_WRITE_CHAINS.get(key) || Promise.resolve()
+    const run = prev.catch(() => {}).then(async () => {
+      const release = await _acquireCrossProcessLock(resolved)
+      try {
+        return await task()
+      } finally {
+        await release()
+      }
+    })
+    const chain = run.catch(() => {}).finally(() => {
+      if (_FILE_WRITE_CHAINS.get(key) === chain) _FILE_WRITE_CHAINS.delete(key)
+    })
+    _FILE_WRITE_CHAINS.set(key, chain)
+    return run
+  }
+
+  async _writeJsonAtomic(filePath, payloadOrFn) {
+    return this._withFileWriteLock(filePath, async () => {
+      const payload = typeof payloadOrFn === 'function' ? await payloadOrFn() : payloadOrFn
+      const text = JSON.stringify(payload, null, 2)
+      await mkdir(dirname(filePath), { recursive: true })
+      const tmp = this._nextTmpPath(filePath)
+      try {
+        await writeFile(tmp, text, 'utf8')
+        // Windows 下外部读取者/杀软瞬时占用目标文件可能让 rename 抛 EPERM/EBUSY/EACCES，做有限退避重试
+        const maxAttempts = 5
+        for (let attempt = 1; ; attempt++) {
+          try {
+            await rename(tmp, filePath)
+            break
+          } catch (err) {
+            const code = String(err?.code || '')
+            if (attempt >= maxAttempts || !['EPERM', 'EBUSY', 'EACCES'].includes(code)) throw err
+            await new Promise(r => setTimeout(r, 20 * attempt))
+          }
+        }
+      } finally {
+        await rm(tmp, { force: true }).catch(() => {})
+      }
+    })
+  }
+
   async _persistState() {
     try {
-      await mkdir(dirname(this.stateFile), { recursive: true })
-      await writeFile(this.stateFile, JSON.stringify({
+      await this._writeJsonAtomic(this.stateFile, {
         latest_version: this._latest,
         checked_at: this._checkedAt,
         checked_current_version: this._checkedCurrent,
@@ -383,7 +492,9 @@ export class PluginUpdater {
         release_date: this._releaseDate,
         release_notes: this._releaseNotes,
         release_url: this._releaseUrl,
-      }, null, 2), 'utf8')
+        applied_commit_sha: this._appliedCommitSha || '',
+        latest_commit_sha: this._remoteCommitSha || '',
+      })
     } catch (error) {
       this.logger?.warn?.(`dsh-armament: 写入更新缓存失败：${error?.message || error}`)
     }
@@ -495,8 +606,30 @@ export class PluginUpdater {
     return { version, source }
   }
 
-  async _fetchLatestVersion(repo, token) {
-    const apiUrl = `https://api.github.com/repos/${repo.slug}/contents/package.json?ref=${encodeURIComponent(this.ref)}`
+  async _resolveCommitSha(repo, token) {
+    if (/^[0-9a-f]{40}$/i.test(this.ref)) return this.ref.toLowerCase()
+    const apiUrl = `https://api.github.com/repos/${repo.slug}/commits/${encodeURIComponent(this.ref)}`
+    try {
+      const response = await this._request(apiUrl, {
+        token,
+        timeoutMs: 15000,
+        headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' },
+      })
+      if (response.ok) {
+        const data = JSON.parse(await response.text())
+        const sha = String(data?.sha || data?.object?.sha || '').trim().toLowerCase()
+        if (/^[0-9a-f]{40}$/.test(sha)) return sha
+      }
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 解析远端 commit SHA 失败：${this._errorText(error)}`)
+    }
+    throw new UpdaterError('UPDATE_COMMIT_UNRESOLVED', `无法将远端引用 ${this.ref} 解析为 40 位 commit SHA，拒绝按浮动分支下载`)
+  }
+
+  async _fetchLatestVersion(repo, token, commitSha = '') {
+    const sha = String(commitSha || '').trim()
+    if (!sha) throw new UpdaterError('UPDATE_COMMIT_UNRESOLVED', '获取远端版本必须传入已解析的 commit SHA')
+    const apiUrl = `https://api.github.com/repos/${repo.slug}/contents/package.json?ref=${encodeURIComponent(sha)}`
     let apiError = null
     try {
       const response = await this._request(apiUrl, {
@@ -508,21 +641,20 @@ export class PluginUpdater {
         },
       })
       if (response.ok) {
-        return this._parseRemotePackage(await response.text(), 'github-api')
+        return { ...this._parseRemotePackage(await response.text(), 'github-api'), commit_sha: sha }
       }
       if (response.status === 401) apiError = new UpdaterError('UPDATE_AUTH_FAILED', 'GitHub Token 无效或已过期')
       else if (response.status === 403) apiError = new UpdaterError('UPDATE_AUTH_FAILED', 'GitHub 拒绝访问（请检查 Token 权限或 API 限流）')
-      else if (response.status === 404) apiError = new UpdaterError('UPDATE_REPO_NOT_FOUND', `GitHub 仓库或分支不存在：${repo.slug}@${this.ref}`)
+      else if (response.status === 404) apiError = new UpdaterError('UPDATE_REPO_NOT_FOUND', `GitHub 仓库或提交不存在：${repo.slug}@${sha.slice(0, 7)}`)
       else apiError = new UpdaterError('UPDATE_HTTP_ERROR', `GitHub 返回 HTTP ${response.status}`)
     } catch (error) {
       apiError = error
     }
 
-    // 公开仓库匿名访问 / API 限流时的备用通道。
-    const rawUrl = `https://raw.githubusercontent.com/${repo.slug}/${encodeURIComponent(this.ref)}/package.json`
+    const rawUrl = `https://raw.githubusercontent.com/${repo.slug}/${sha}/package.json`
     try {
       const response = await this._request(rawUrl, { timeoutMs: 15000 })
-      if (response.ok) return this._parseRemotePackage(await response.text(), 'raw')
+      if (response.ok) return { ...this._parseRemotePackage(await response.text(), 'raw'), commit_sha: sha }
       if (response.status === 404) {
         throw new UpdaterError('UPDATE_AUTH_REQUIRED', '无法读取远程版本：仓库不存在，或为私有仓库，需要 GitHub Token 或本机 Git 凭据（可配置 githubToken / gitPath）')
       }
@@ -537,8 +669,9 @@ export class PluginUpdater {
     return String(error?.message || error || '未知错误').slice(0, 300)
   }
 
-  async _fetchRemoteText(repo, filePath, token) {
-    const apiUrl = `https://api.github.com/repos/${repo.slug}/contents/${filePath}?ref=${encodeURIComponent(this.ref)}`
+  async _fetchRemoteText(repo, filePath, token, commitSha = '') {
+    const ref = String(commitSha || '').trim() || this.ref
+    const apiUrl = `https://api.github.com/repos/${repo.slug}/contents/${filePath}?ref=${encodeURIComponent(ref)}`
     try {
       const response = await this._request(apiUrl, {
         token,
@@ -551,30 +684,189 @@ export class PluginUpdater {
       if (response.ok) return await response.text()
     } catch {}
     try {
-      const rawUrl = `https://raw.githubusercontent.com/${repo.slug}/${encodeURIComponent(this.ref)}/${filePath}`
+      const rawUrl = `https://raw.githubusercontent.com/${repo.slug}/${ref}/${filePath}`
       const response = await this._request(rawUrl, { timeoutMs: 8000 })
       if (response.ok) return await response.text()
     } catch {}
     return ''
   }
 
-  async _fetchReleaseInfo(repo, token, version) {
-    const url = `${repo.webUrl}/blob/${encodeURIComponent(this.ref)}/CHANGELOG.md`
-    const text = await this._fetchRemoteText(repo, 'CHANGELOG.md', token)
+  async _fetchReleaseInfo(repo, token, version, commitSha = '') {
+    const ref = String(commitSha || '').trim() || this.ref
+    const url = `${repo.webUrl}/blob/${encodeURIComponent(ref)}/CHANGELOG.md`
+    const text = await this._fetchRemoteText(repo, 'CHANGELOG.md', token, ref)
     if (!text) return { title: '', date: '', notes: [], url }
     const section = extractChangelogSection(text, version)
     return { ...section, url }
   }
 
+  _sha256Hex(buf) {
+    return createHash('sha256').update(buf).digest('hex')
+  }
+
+  _protectedRelPrefixes() {
+    const prefixes = []
+    for (const target of [this.dataDir, this.backupDir]) {
+      try {
+        const rel = relative(resolve(this.packageRoot), resolve(target))
+        if (rel && !rel.startsWith('..') && !rel.startsWith(sep) && !rel.includes(':')) {
+          prefixes.push(rel.split(sep).join('/'))
+        }
+      } catch {}
+    }
+    return [...new Set(prefixes)]
+  }
+
+  _isProtectedOrSkippedRel(relPosix, skipNames = INSTALL_SKIP_NAMES) {
+    const parts = String(relPosix || '').split('/').filter(Boolean)
+    if (!parts.length) return true
+    if (parts.some(part => skipNames.has(part))) return true
+    for (const prefix of this._protectedRelPrefixes()) {
+      if (relPosix === prefix || relPosix.startsWith(prefix + '/')) return true
+    }
+    return false
+  }
+
+  async _listRelFiles(rootDir, { skipNames = INSTALL_SKIP_NAMES } = {}) {
+    const base = resolve(rootDir)
+    const out = []
+    const walk = async (dirAbs) => {
+      let entries
+      try { entries = await readdir(dirAbs, { withFileTypes: true }) } catch { return }
+      for (const entry of entries) {
+        const abs = join(dirAbs, entry.name)
+        const rel = relative(base, abs).split(sep).join('/')
+        if (this._isProtectedOrSkippedRel(rel, skipNames)) continue
+        if (entry.isDirectory()) await walk(abs)
+        else if (entry.isFile()) out.push(rel)
+      }
+    }
+    await walk(base)
+    out.sort()
+    return out
+  }
+
+  _resolveRel(baseDir, relPosix) {
+    return join(resolve(baseDir), ...String(relPosix).split('/'))
+  }
+
+  async _readLocalManifest() {
+    try {
+      const data = JSON.parse(await readFile(this.manifestFile, 'utf8'))
+      if (data && typeof data === 'object' && data.files && typeof data.files === 'object') return data
+    } catch {}
+    return null
+  }
+
+  async _writeLocalManifest(version = '', commitSha = null) {
+    const sha = commitSha === null || commitSha === undefined ? (this._appliedCommitSha || '') : String(commitSha)
+    const rels = await this._listRelFiles(this.packageRoot)
+    const files = {}
+    for (const rel of rels) {
+      try {
+        files[rel] = this._sha256Hex(await readFile(this._resolveRel(this.packageRoot, rel)))
+      } catch {}
+    }
+    const manifest = {
+      schema: 'apf-update-manifest/v1',
+      version: String(version || (await this._localPackage().catch(() => ({ version: '' }))).version || ''),
+      commit_sha: sha,
+      updated_at: new Date(this.now()).toISOString(),
+      files,
+    }
+    await this._writeJsonAtomic(this.manifestFile, manifest)
+    this._appliedCommitSha = sha
+    return manifest
+  }
+
+  async _ensureLocalManifestBaseline(currentVersion = '') {
+    const existing = await this._readLocalManifest()
+    if (existing) {
+      if (existing.commit_sha) this._appliedCommitSha = existing.commit_sha
+      return existing
+    }
+    return this._writeLocalManifest(currentVersion, '')
+  }
+
+  async _detectLocalModifications() {
+    const manifest = await this._readLocalManifest()
+    if (!manifest || !manifest.files) return { modified: [], untracked: [] }
+    const managed = manifest.files
+    const modified = []
+    const rels = await this._listRelFiles(this.packageRoot)
+    const present = new Set(rels)
+    for (const rel of Object.keys(managed)) {
+      if (!present.has(rel)) {
+        modified.push(rel)
+        continue
+      }
+      try {
+        const hash = this._sha256Hex(await readFile(this._resolveRel(this.packageRoot, rel)))
+        if (hash !== managed[rel]) modified.push(rel)
+      } catch {
+        modified.push(rel)
+      }
+    }
+    const untracked = rels.filter(rel => !(rel in managed) && /\.(?:m?js|py)$/i.test(rel))
+    return { modified, untracked }
+  }
+
+  async _readInterruptedTransaction() {
+    try {
+      const data = JSON.parse(await readFile(this.transactionFile, 'utf8'))
+      if (!data || typeof data !== 'object') return null
+      return {
+        ...data,
+        message: `上次更新中断（phase=${data.phase || 'unknown'}），检测到未清理的事务标记 update-transaction.json`,
+        recovery_hint: `建议先从本地备份目录回滚恢复（backup）后再继续，或确认包目录完整后清理该标记；备份目录：${this.backupDir}`,
+        backup_dir: this.backupDir,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  async _writeTransaction(phase, extra = {}) {
+    await this._writeJsonAtomic(this.transactionFile, async () => {
+      const prev = await this._readRawTransaction()
+      return {
+        schema: 'apf-update-transaction/v1',
+        phase: String(phase || 'unknown'),
+        started_at: prev?.started_at || new Date(this.now()).toISOString(),
+        updated_at: new Date(this.now()).toISOString(),
+        backup_dir: this.backupDir,
+        ...extra,
+      }
+    })
+  }
+
+  async _readRawTransaction() {
+    try { return JSON.parse(await readFile(this.transactionFile, 'utf8')) } catch { return null }
+  }
+
+  async _clearTransaction() {
+    await rm(this.transactionFile, { force: true }).catch(() => {})
+  }
+
   async _runCheck() {
     this._progress = 15
+    this._error = ''
+    this._errorCode = ''
     try {
       const meta = await this._localPackage()
+      await this._ensureLocalManifestBaseline(meta.version)
       const repo = this._repoFrom(meta)
       this._repoSlug = repo.slug
       const token = await this._resolveToken(repo)
-      this._progress = 55
-      const latest = await this._fetchLatestVersion(repo, token)
+      this._progress = 40
+      const commitSha = await this._resolveCommitSha(repo, token)
+      this._remoteCommitSha = commitSha
+      this._progress = 60
+      const latest = await this._fetchLatestVersion(repo, token, commitSha)
+      const localManifest = await this._readLocalManifest()
+      const localCommit = String(localManifest?.commit_sha || this._appliedCommitSha || '').trim().toLowerCase()
+      const verCmp = compareSemver(latest.version, meta.version)
+      const sameCommitUpdate = verCmp === 0 && Boolean(commitSha) && commitSha !== localCommit
       this._latest = latest.version
       this._checkedAt = new Date(this.now()).toISOString()
       this._checkedCurrent = meta.version
@@ -584,23 +876,26 @@ export class PluginUpdater {
       this._releaseTitle = ''
       this._releaseDate = ''
       this._releaseNotes = []
-      this._releaseUrl = `${repo.webUrl}/blob/${encodeURIComponent(this.ref)}/CHANGELOG.md`
+      this._releaseUrl = `${repo.webUrl}/blob/${encodeURIComponent(commitSha)}/CHANGELOG.md`
       this._progress = 70
-      if (compareSemver(latest.version, meta.version) > 0) {
-        const release = await this._fetchReleaseInfo(repo, token, latest.version)
+      if (verCmp > 0 || sameCommitUpdate) {
+        const release = await this._fetchReleaseInfo(repo, token, latest.version, commitSha)
         this._releaseTitle = release.title || ''
         this._releaseDate = release.date || ''
         this._releaseNotes = Array.isArray(release.notes) ? release.notes : []
         this._releaseUrl = release.url || this._releaseUrl
       }
       this._progress = 100
-      this._phase = compareSemver(latest.version, meta.version) > 0 ? 'available' : 'up_to_date'
-      this._message = this._phase === 'available'
+      this._phase = (verCmp > 0 || sameCommitUpdate) ? 'available' : 'up_to_date'
+      this._message = verCmp > 0
         ? `发现新版本 v${latest.version}`
-        : `当前已是最新版本 v${meta.version}`
+        : sameCommitUpdate
+          ? `当前版本 v${latest.version} 同版本有新提交（${commitSha.slice(0, 7)}），确认后可更新`
+          : `当前已是最新版本 v${meta.version}`
       await this._persistState()
     } catch (error) {
-      this._error = `检查更新失败：${this._errorText(error)}`
+      this._errorCode = String(error?.code || 'UPDATE_CHECK_FAILED')
+      this._error = `检查更新失败（${this._errorCode}）：${this._errorText(error)}`
       this._phase = 'error'
       this._progress = 0
       this._message = this._error
@@ -608,7 +903,7 @@ export class PluginUpdater {
     }
   }
 
-  async _validateStagedPackage(stage, currentVersion) {
+  async _validateStagedPackage(stage, currentVersion, opts = {}) {
     let pkg
     try {
       pkg = JSON.parse(await readFile(join(stage, 'package.json'), 'utf8'))
@@ -622,7 +917,9 @@ export class PluginUpdater {
     if (!parseSemver(version)) {
       throw new UpdaterError('UPDATE_BAD_PACKAGE', `更新包版本号不合法：${version || '空'}`)
     }
-    if (compareSemver(version, currentVersion) <= 0) {
+    const cmp = compareSemver(version, currentVersion)
+    const allowSame = opts.allowSameVersionCommit === true
+    if (cmp < 0 || (cmp === 0 && !allowSame)) {
       throw new UpdaterError('UPDATE_NOT_NEWER', `远端版本 v${version} 不高于当前版本 v${currentVersion}`)
     }
     for (const rel of REQUIRED_PACKAGE_FILES) {
@@ -633,35 +930,168 @@ export class PluginUpdater {
     return { version }
   }
 
+  async _copyTree(src, dest, opts = {}) {
+    return copyTree(src, dest, { skipNames: opts.skipNames || INSTALL_SKIP_NAMES })
+  }
+
   async _backupCurrent() {
-    await rm(this.backupDir, { recursive: true, force: true })
     await mkdir(dirname(this.backupDir), { recursive: true })
-    await copyTree(this.packageRoot, this.backupDir, { skipNames: INSTALL_SKIP_NAMES })
+    const stamp = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+    const tmpBackup = join(dirname(this.backupDir), `backup.tmp-${stamp}`)
+    const oldBackup = join(dirname(this.backupDir), `backup.old-${stamp}`)
+    let movedOld = false
+    try {
+      await rm(tmpBackup, { recursive: true, force: true }).catch(() => {})
+      // 1) 先完整复制到临时目录（覆盖实例 _copyTree 抛错时绝不触碰旧 backupDir）
+      await this._copyTree(this.packageRoot, tmpBackup, { skipNames: INSTALL_SKIP_NAMES })
+      // 2) 校验临时备份文件集合与哈希完整一致
+      const srcFiles = await this._listRelFiles(this.packageRoot)
+      const tmpFiles = await this._listRelFiles(tmpBackup)
+      if (!tmpFiles.length || srcFiles.length !== tmpFiles.length) {
+        throw new UpdaterError('UPDATE_BACKUP_VERIFY_FAILED', '临时备份文件数量校验失败，保留原备份')
+      }
+      for (const rel of srcFiles) {
+        const [a, b] = await Promise.all([
+          readFile(this._resolveRel(this.packageRoot, rel)),
+          readFile(this._resolveRel(tmpBackup, rel)),
+        ])
+        if (this._sha256Hex(a) !== this._sha256Hex(b)) {
+          throw new UpdaterError('UPDATE_BACKUP_VERIFY_FAILED', `临时备份校验不一致：${rel}`)
+        }
+      }
+      // 3) 同卷原子换目录：旧 backupDir -> oldBackup，tmpBackup -> backupDir
+      if (existsSync(this.backupDir)) {
+        await rm(oldBackup, { recursive: true, force: true }).catch(() => {})
+        await rename(this.backupDir, oldBackup)
+        movedOld = true
+      }
+      try {
+        await rename(tmpBackup, this.backupDir)
+      } catch (swapErr) {
+        if (movedOld && !existsSync(this.backupDir)) {
+          await rename(oldBackup, this.backupDir).catch(() => {})
+          movedOld = false
+        }
+        throw swapErr
+      }
+      if (movedOld) {
+        await rm(oldBackup, { recursive: true, force: true }).catch(() => {})
+        movedOld = false
+      }
+    } finally {
+      await rm(tmpBackup, { recursive: true, force: true }).catch(() => {})
+      if (movedOld) {
+        // 若换目录中途崩溃导致 backupDir 缺失，尽最大努力还原 oldBackup
+        if (!existsSync(this.backupDir)) await rename(oldBackup, this.backupDir).catch(() => {})
+        await rm(oldBackup, { recursive: true, force: true }).catch(() => {})
+      }
+    }
+  }
+
+  async _syncTreeExact(sourceDir, targetDir) {
+    await mkdir(targetDir, { recursive: true })
+    const srcFiles = await this._listRelFiles(sourceDir)
+    const srcSet = new Set(srcFiles)
+    // a. 原子写入/覆盖源目录全部受管文件
+    for (const rel of srcFiles) {
+      const from = this._resolveRel(sourceDir, rel)
+      const to = this._resolveRel(targetDir, rel)
+      await mkdir(dirname(to), { recursive: true })
+      const data = await readFile(from)
+      const tmpFile = join(dirname(to), `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`)
+      try {
+        await writeFile(tmpFile, data)
+        await rename(tmpFile, to)
+      } catch {
+        await copyFile(from, to)
+      } finally {
+        await rm(tmpFile, { force: true }).catch(() => {})
+      }
+    }
+    // b. 删除目标目录中源目录已不存在的受管文件（跳过 INSTALL_SKIP_NAMES 与 dataDir）
+    const dstFiles = await this._listRelFiles(targetDir)
+    const baseAbs = resolve(targetDir)
+    for (const rel of dstFiles) {
+      if (srcSet.has(rel)) continue
+      const abs = this._resolveRel(baseAbs, rel)
+      await rm(abs, { force: true }).catch(() => {})
+      let cur = dirname(abs)
+      while (cur && cur !== baseAbs && cur.startsWith(baseAbs + sep)) {
+        try { await rmdir(cur) } catch { break }
+        cur = dirname(cur)
+      }
+    }
   }
 
   async _replacePackageFiles(sourceDir) {
-    await copyTree(sourceDir, this.packageRoot, { skipNames: INSTALL_SKIP_NAMES })
+    await this._syncTreeExact(sourceDir, this.packageRoot)
   }
 
-  async _runApply() {
+  async _runRollback() {
+    if (!existsSync(this.backupDir)) {
+      throw new UpdaterError('UPDATE_NO_BACKUP', '未找到可用备份目录，无法回滚')
+    }
+    await this._syncTreeExact(this.backupDir, this.packageRoot)
+    let backupVersion = ''
+    try { backupVersion = JSON.parse(await readFile(join(this.backupDir, 'package.json'), 'utf8')).version || '' } catch {}
+    await this._writeLocalManifest(backupVersion, this._appliedCommitSha || '')
+    await this._clearTransaction()
+    this._phase = 'done'
+    this._restartRequired = true
+    this._error = ''
+    this._errorCode = ''
+    this._message = `已从备份回滚恢复 v${backupVersion}，重启 DSH 后生效`
+    await this._persistState().catch(() => {})
+    return true
+  }
+
+  async _extractArchive(archivePath, stage) {
+    await mkdir(stage, { recursive: true })
+    const tar = await this._resolveTar()
+    if (!tar) throw new UpdaterError('UPDATE_TAR_MISSING', '未找到 tar 解压工具，请配置 tarPath')
+    try {
+      await execFileAsync(tar, ['-xzf', archivePath, '-C', stage, '--strip-components=1'], {
+        timeout: 60000,
+        windowsHide: true,
+        maxBuffer: 8 * 1024 * 1024,
+      })
+    } catch (error) {
+      throw new UpdaterError('UPDATE_EXTRACT_FAILED', `解压更新包失败：${error?.message || error}`)
+    }
+  }
+
+  async _runApply(opts = {}) {
+    const options = opts && typeof opts === 'object' ? opts : {}
     let tempDir = ''
+    this._error = ''
+    this._errorCode = ''
+    this._restartRequired = false
     try {
       const meta = await this._localPackage()
       if (existsSync(join(this.packageRoot, '.git'))) {
         throw new UpdaterError('UPDATE_DEV_CHECKOUT', '当前插件运行自 Git 源码仓库，不走在线覆盖更新；请用 git pull 后重启 DSH')
       }
+      await this._ensureLocalManifestBaseline(meta.version)
       const repo = this._repoFrom(meta)
       this._repoSlug = repo.slug
       const token = await this._resolveToken(repo)
 
-      this._message = '正在获取最新版本信息…'
+      this._message = '正在解析远端固定提交…'
       this._progress = 10
-      const latest = await this._fetchLatestVersion(repo, token)
+      const commitSha = await this._resolveCommitSha(repo, token)
+      this._remoteCommitSha = commitSha
+
+      this._message = '正在获取最新版本信息…'
+      this._progress = 15
+      const latest = await this._fetchLatestVersion(repo, token, commitSha)
+      const localManifest = await this._readLocalManifest()
+      const localCommit = String(localManifest?.commit_sha || this._appliedCommitSha || '').trim().toLowerCase()
+      const sameVersionNewCommit = compareSemver(latest.version, meta.version) === 0 && commitSha !== localCommit
       this._latest = latest.version
       this._checkedAt = new Date(this.now()).toISOString()
       this._checkedCurrent = meta.version
       this._source = latest.source
-      if (compareSemver(latest.version, meta.version) <= 0) {
+      if (compareSemver(latest.version, meta.version) < 0 || (compareSemver(latest.version, meta.version) === 0 && !sameVersionNewCommit)) {
         this._phase = 'up_to_date'
         this._progress = 100
         this._message = `当前已是最新版本 v${meta.version}`
@@ -669,13 +1099,26 @@ export class PluginUpdater {
         return
       }
 
-      this._message = `正在从 GitHub 下载 v${latest.version}…`
+      // 本地修改保护必须在下载 tarball 之前判定
+      if (options.allowLocalOverwrite !== true) {
+        const diff = await this._detectLocalModifications()
+        if (diff.modified.length || diff.untracked.length) {
+          const list = [...diff.modified.map(f => `修改:${f}`), ...diff.untracked.map(f => `新增:${f}`)].slice(0, 8).join('，')
+          throw new UpdaterError(
+            'UPDATE_LOCAL_MODIFIED',
+            `检测到本地修改或未受管源码文件（${list}${diff.modified.length + diff.untracked.length > 8 ? ' 等' : ''}），默认拒绝覆盖；确认覆盖请勾选「我确认覆盖本地修改」后重试`,
+          )
+        }
+      }
+
+      await this._writeTransaction('downloading', { target_version: latest.version, commit_sha: commitSha })
+      this._message = `正在从 GitHub 下载 v${latest.version}（${commitSha.slice(0, 7)}）…`
       this._progress = 25
       tempDir = await mkdtemp(join(tmpdir(), 'dsh-armament-update-'))
       const archivePath = join(tempDir, 'source.tar.gz')
       const downloadUrls = [
-        `https://api.github.com/repos/${repo.slug}/tarball/${encodeURIComponent(this.ref)}`,
-        `https://codeload.github.com/${repo.slug}/tar.gz/refs/heads/${encodeURIComponent(this.ref)}`,
+        `https://api.github.com/repos/${repo.slug}/tarball/${commitSha}`,
+        `https://codeload.github.com/${repo.slug}/tar.gz/${commitSha}`,
       ]
       let buffer = null
       let downloadError = null
@@ -700,7 +1143,7 @@ export class PluginUpdater {
             continue
           }
           if (response.status === 404) {
-            downloadError = new UpdaterError('UPDATE_REPO_NOT_FOUND', `GitHub 仓库或分支不存在：${repo.slug}@${this.ref}`)
+            downloadError = new UpdaterError('UPDATE_REPO_NOT_FOUND', `GitHub 仓库或提交不存在：${repo.slug}@${commitSha.slice(0, 7)}`)
             continue
           }
           downloadError = new UpdaterError('UPDATE_DOWNLOAD_FAILED', `下载更新包失败：HTTP ${response.status}`)
@@ -713,33 +1156,32 @@ export class PluginUpdater {
 
       this._message = '正在解压并校验更新包…'
       this._progress = 55
-      const tar = await this._resolveTar()
-      if (!tar) throw new UpdaterError('UPDATE_TAR_MISSING', '未找到 tar 解压工具，请配置 tarPath')
       const stage = join(tempDir, 'stage')
       await mkdir(stage, { recursive: true })
-      try {
-        await execFileAsync(tar, ['-xzf', archivePath, '-C', stage, '--strip-components=1'], {
-          timeout: 60000,
-          windowsHide: true,
-          maxBuffer: 8 * 1024 * 1024,
-        })
-      } catch (error) {
-        throw new UpdaterError('UPDATE_EXTRACT_FAILED', `解压更新包失败：${error?.message || error}`)
-      }
-      const staged = await this._validateStagedPackage(stage, meta.version)
+      await this._extractArchive(archivePath, stage)
+      const staged = await this._validateStagedPackage(stage, meta.version, { allowSameVersionCommit: sameVersionNewCommit })
 
+      await this._writeTransaction('backing_up', { target_version: staged.version, commit_sha: commitSha })
       this._message = '正在备份当前版本…'
       this._progress = 70
       await this._backupCurrent()
+      await this._writeTransaction('backed_up', { target_version: staged.version, commit_sha: commitSha })
 
       this._message = '正在安装新版本…'
       this._progress = 85
+      await this._writeTransaction('syncing', { target_version: staged.version, commit_sha: commitSha })
       try {
         await this._replacePackageFiles(stage)
       } catch (error) {
-        try { await this._replacePackageFiles(this.backupDir) } catch {}
-        throw new UpdaterError('UPDATE_INSTALL_FAILED', `安装新版本失败（已尝试回滚）：${error?.message || error}`)
+        let rolled = false
+        try { await this._runRollback(); rolled = true } catch {}
+        if (rolled) await this._clearTransaction()
+        throw new UpdaterError('UPDATE_INSTALL_FAILED', `安装新版本失败（${rolled ? '已回滚恢复' : '已尝试回滚'}）：${error?.message || error}`)
       }
+
+      await this._writeLocalManifest(staged.version, commitSha)
+      await this._writeTransaction('done', { target_version: staged.version, commit_sha: commitSha })
+      await this._clearTransaction()
 
       this._latest = staged.version
       this._checkedAt = new Date(this.now()).toISOString()
@@ -748,28 +1190,40 @@ export class PluginUpdater {
       this._restartRequired = true
       this._progress = 100
       this._error = ''
-      this._message = `已更新到 v${staged.version}，重启 DSH 后生效`
+      this._errorCode = ''
+      this._message = sameVersionNewCommit
+        ? `已更新到同版本新提交 ${commitSha.slice(0, 7)}（v${staged.version}），重启 DSH 后生效`
+        : `已更新到 v${staged.version}，重启 DSH 后生效`
       await this._persistState()
     } catch (error) {
-      this._error = `更新失败：${this._errorText(error)}`
+      this._errorCode = String(error?.code || 'UPDATE_FAILED')
+      this._error = `更新失败（${this._errorCode}）：${this._errorText(error)}`
       this._phase = 'error'
       this._progress = 0
       this._restartRequired = false
       this._message = this._error
+      const txn = await this._readRawTransaction()
+      if (!txn || txn.phase !== 'syncing') await this._clearTransaction()
       this.logger?.warn?.(`dsh-armament: ${this._error}`)
     } finally {
       if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {})
     }
   }
 
-  _buildStatus(meta, repo) {
+  _buildStatus(meta, repo, interruptedUpdate = null) {
     const current = meta?.version || ''
     const rawLatest = this._latest || ''
     // 旧缓存可能来自本机升级前的版本（例如当前 v0.7.0、缓存 v0.6.2）。
     // 不允许把低于当前安装版本的缓存当作“最新版本”展示。
     const latestBehindCurrent = Boolean(rawLatest && current && compareSemver(rawLatest, current) < 0)
     const latest = latestBehindCurrent ? current : rawLatest
-    const updateAvailable = Boolean(latest && current && compareSemver(latest, current) > 0)
+    const verGt = Boolean(latest && current && compareSemver(latest, current) > 0)
+    const localCommit = String(this._appliedCommitSha || '').trim().toLowerCase()
+    const remoteCommit = String(this._remoteCommitSha || '').trim().toLowerCase()
+    const sameCommitUpdate = Boolean(
+      latest && current && compareSemver(latest, current) === 0 && remoteCommit && localCommit && remoteCommit !== localCommit,
+    )
+    const updateAvailable = verGt || sameCommitUpdate
     const checking = this._checking
     const updating = this._updating
     let phase = this._phase
@@ -784,16 +1238,20 @@ export class PluginUpdater {
     if (!message) {
       if (checking) message = '正在检查最新版本…'
       else if (updating) message = '正在从 GitHub 更新…'
-      else if (latest) message = updateAvailable ? `发现新版本 v${latest}` : `当前已是最新版本 v${current}`
+      else if (sameCommitUpdate) message = `当前版本 v${latest} 同版本有新提交（${remoteCommit.slice(0, 7)}）`
+      else if (latest) message = verGt ? `发现新版本 v${latest}` : `当前已是最新版本 v${current}`
       else message = '尚未检查最新版本'
     }
     if (latestBehindCurrent && !this._error && !checking && !updating && !this._restartRequired) {
       message = `当前已是最新版本 v${current}`
     }
+    if (interruptedUpdate && !this._error && !checking && !updating) {
+      message = `${interruptedUpdate.message}；${interruptedUpdate.recovery_hint}`
+    }
     const upgradeSummary = [
-      latest ? `从 GitHub 官方仓库下载 v${latest} 源码包，并校验版本号与必要文件` : '从 GitHub 官方仓库下载最新源码包，并校验版本号与必要文件',
-      '安装前自动备份当前版本，安装失败将尝试回滚',
-      '只更新插件程序文件，保留项目数据、配置与会话绑定',
+      latest ? `从 GitHub 官方仓库下载固定提交 ${remoteCommit ? remoteCommit.slice(0, 7) : ''} 对应 v${latest} 源码包，并校验版本号与必要文件` : '从 GitHub 官方仓库下载固定 commit 源码包，并校验版本号与必要文件',
+      '安装前原子备份当前版本，安装失败自动回滚，精确镜像同步清理旧版残留文件',
+      '只更新插件程序文件，保留项目数据、配置与会话绑定；检测到本地修改需二次确认',
       '安装完成后需完全退出并重启 DSH 才会生效',
     ]
     return {
@@ -809,6 +1267,10 @@ export class PluginUpdater {
       progress: this._progress || 0,
       message,
       error: this._error || '',
+      error_code: this._errorCode || '',
+      applied_commit_sha: this._appliedCommitSha || '',
+      latest_commit_sha: this._remoteCommitSha || '',
+      interrupted_update: interruptedUpdate || null,
       checked_at: this._checkedAt || '',
       stale: this._isStale(current),
       source: this._source || '',
@@ -832,7 +1294,10 @@ export class PluginUpdater {
       meta = await this._localPackage()
       repo = parseGitHubRepo(this.repoUrl || meta.repoUrl)
     } catch {}
-    return this._buildStatus(meta, repo)
+    const manifest = await this._ensureLocalManifestBaseline(meta?.version || '')
+    if (manifest?.commit_sha) this._appliedCommitSha = manifest.commit_sha
+    const interruptedUpdate = await this._readInterruptedTransaction()
+    return this._buildStatus(meta, repo, interruptedUpdate)
   }
 
   /** 触发后台检查；返回当前状态（checking=true 表示已开始）。 */
@@ -846,6 +1311,7 @@ export class PluginUpdater {
     this._phase = 'checking'
     this._progress = 5
     this._error = ''
+    this._errorCode = ''
     this._message = '正在检查最新版本…'
     this._checkPromise = this._runCheck().catch(() => {}).finally(() => {
       this._checking = false
@@ -862,16 +1328,17 @@ export class PluginUpdater {
   }
 
   /** 触发后台安装；返回当前状态（updating=true 表示已开始）。 */
-  async startApply() {
+  async startApply(opts = {}) {
     await this._ensureState()
     if (this._updating || this._checking) return await this.status()
     this._updating = true
     this._phase = 'updating'
     this._progress = 5
     this._error = ''
+    this._errorCode = ''
     this._restartRequired = false
     this._message = '正在从 GitHub 拉取新版本…'
-    this._applyPromise = this._runApply().catch(() => {}).finally(() => {
+    this._applyPromise = this._runApply(opts || {}).catch(() => {}).finally(() => {
       this._updating = false
       this._applyPromise = null
     })
@@ -879,8 +1346,8 @@ export class PluginUpdater {
   }
 
   /** 等待一次更新完成（主要供测试与脚本使用）。 */
-  async apply() {
-    await this.startApply()
+  async apply(opts = {}) {
+    await this.startApply(opts)
     if (this._applyPromise) await this._applyPromise
     return await this.status()
   }

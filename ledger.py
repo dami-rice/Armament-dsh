@@ -15,6 +15,7 @@
 import argparse
 import json
 import os
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -58,30 +59,41 @@ def is_reported_usage(row):
     return usage_kind(row) == USAGE_KIND_REPORTED
 
 
-class _FileLock:
-    """fcntl（POSIX）/ msvcrt（Windows）统一封装；都不可用时退化为单进程写。"""
+class LedgerLockTimeout(TimeoutError):
+    """账本/预算文件锁在 timeout 内未获取到（继承 TimeoutError 兼容既有 except OSError）。"""
 
-    def __init__(self, f):
+
+class _FileLock:
+    """fcntl（POSIX）/ msvcrt（Windows）非阻塞自旋封装；超时抛 LedgerLockTimeout。"""
+
+    def __init__(self, f, timeout=2.0):
         self.f = f
+        self.timeout = float(timeout)
         self.kind = "fcntl" if fcntl else ("msvcrt" if msvcrt else "none")
 
     def __enter__(self):
+        deadline = time.monotonic() + max(0.0, self.timeout)
         if self.kind == "fcntl":
-            fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+            while True:
+                try:
+                    fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise LedgerLockTimeout(
+                            "fcntl 文件锁超时 (%.2fs)" % self.timeout) from exc
+                    time.sleep(0.002)
         elif self.kind == "msvcrt":
-            # Windows 的 msvcrt.LK_LOCK 在拿不到锁时会 sleep 1 秒再重试，
-            # 5 路并发 burst 会被串成 1s/2s/3s/4s 的阶梯，服务端接收差
-            # 直接失真。这里改用非阻塞 LK_NBLCK + 毫秒级自旋。
-            deadline = time.time() + 30.0
             while True:
                 try:
                     self.f.seek(0)
                     msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
-                    if time.time() >= deadline:
-                        raise
-                    time.sleep(0.001)
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise LedgerLockTimeout(
+                            "msvcrt 文件锁超时 (%.2fs)" % self.timeout) from exc
+                    time.sleep(0.002)
         return self
 
     def __exit__(self, *exc):
@@ -97,18 +109,36 @@ class _FileLock:
 import target_paths
 
 
+_DIR_ENSURED = set()
+
+
+def _ensure_parent_dir(p):
+    """同一父目录在进程内只 mkdir 一次（Windows 上重复 mkdir 即使 exist_ok 也有 syscall 成本）。"""
+    d = str(p.parent)
+    if d in _DIR_ENSURED:
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if len(_DIR_ENSURED) > 4096:
+        _DIR_ENSURED.clear()
+    _DIR_ENSURED.add(d)
+
+
 @contextmanager
-def exclusive(target, name="exchange"):
+def exclusive(target, name="exchange", timeout=None):
     """target 级跨进程互斥：串行化 read-modify-write（exchange/goals/graph）。
 
     graph.py / goals.py 也复用它；锁文件放在 target/.locks/，不进证据目录。
+    budget 锁默认 2.0s 快速失败（防 mproxy 线程池被死锁拖垮），其它锁默认 30s 保持原语义。
     """
     p = Path(target_paths.target_dir(target)) / ".locks" / ("%s.lock" % name)
-    p.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_parent_dir(p)
     f = p.open("a+b")
     try:
         f.seek(0)
-        with _FileLock(f):
+        eff_timeout = timeout
+        if eff_timeout is None:
+            eff_timeout = 2.0 if str(name) == "budget" else 30.0
+        with _FileLock(f, timeout=eff_timeout):
             yield
     finally:
         f.close()
@@ -119,6 +149,16 @@ def _read_json(path, default=None):
         return json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception:
         return default
+
+
+def _append_unlocked(target, row):
+    """在调用方已持有 budget 锁（或确定无并发写）时直写账本并 fsync，不再嵌套文件锁/清预留。"""
+    p = target_paths.ledger_path(target)
+    _ensure_parent_dir(p)
+    with p.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def append(target, rec):
@@ -152,12 +192,7 @@ def append(target, rec):
         row["attribution"] = ("intent"
                               if str(row.get("intent_id") or "").strip()
                               else "none")
-    data = json.dumps(row, ensure_ascii=False) + "\n"
-    with p.open("a", encoding="utf-8") as f:
-        with _FileLock(f):
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
+    _append_unlocked(target, row)
     # B2：这条记账已经消耗掉对应预留，尽快释放，避免剩余额度被占死。
     try:
         clear_reservation(target, row["method"], row["url"])
@@ -259,14 +294,15 @@ def budget_guard(target):
     return None
 
 
-def _intent_quota(target, intent_id):
-    """读取 graph intent 节点的配额与状态；失败返回 (0, "")。"""
+def _intent_quota(target, intent_id, node=None):
+    """读取 graph intent 节点的配额与状态；可复用调用方已加载的 node 避免重复 graph.load。"""
     iid = str(intent_id or "").strip()
     if not iid:
         return 0, ""
     try:
-        import graph as graph_mod
-        node = graph_mod.load(target).get(iid)
+        if node is None:
+            import graph as graph_mod
+            node = graph_mod.load(target).get(iid)
         if not isinstance(node, dict) or node.get("kind") != "intent":
             return 0, ""
         pl = node.get("payload") or {}
@@ -274,6 +310,64 @@ def _intent_quota(target, intent_id):
         return max(0, quota), str(node.get("state") or "")
     except Exception:
         return 0, ""
+
+
+_AGG_CACHE = {}
+_AGG_LOCK = threading.Lock()
+
+
+def _new_agg_bucket():
+    return {"used_actual": 0, "used_reported": 0, "used_evidence": 0, "used_evidence_miss": 0}
+
+
+def _sync_agg(target):
+    """按字节偏移增量聚合账本行（容忍末尾半行、检测文件截断；热路径不调用 ledger.read）。"""
+    lp = Path(target_paths.ledger_path(target))
+    ckey = str(lp.resolve())
+    with _AGG_LOCK:
+        ent = _AGG_CACHE.get(ckey)
+        if ent is None:
+            ent = {"offset": 0, "by_intent": {}}
+            _AGG_CACHE[ckey] = ent
+        try:
+            size = lp.stat().st_size if lp.exists() else 0
+        except OSError:
+            size = 0
+        if size < int(ent["offset"]):
+            ent["offset"] = 0
+            ent["by_intent"] = {}
+        if size > int(ent["offset"]):
+            try:
+                with lp.open("rb") as fh:
+                    fh.seek(int(ent["offset"]))
+                    chunk = fh.read(size - int(ent["offset"]))
+            except OSError:
+                chunk = b""
+            last_nl = chunk.rfind(b"\n")
+            if last_nl >= 0:
+                complete = chunk[:last_nl + 1]
+                for raw in complete.split(b"\n"):
+                    s = raw.decode("utf-8", "replace").strip()
+                    if not s:
+                        continue
+                    parsed = _parse_line(s)
+                    for r in parsed:
+                        if not isinstance(r, dict):
+                            continue
+                        iid = str(r.get("intent_id") or "")
+                        b = ent["by_intent"].setdefault(iid, _new_agg_bucket())
+                        if is_reported_usage(r):
+                            if r.get("class") != "evidence_fetch":
+                                b["used_reported"] += 1
+                        else:
+                            if r.get("class") == "evidence_fetch":
+                                b["used_evidence"] += 1
+                            else:
+                                b["used_actual"] += 1
+                            if r.get("class") == "evidence_probe":
+                                b["used_evidence_miss"] += 1
+                ent["offset"] += len(complete)
+        return ent
 
 
 def intent_budget(target, intent_id, rows=None, reservations=None, node=None):
@@ -294,25 +388,31 @@ def intent_budget(target, intent_id, rows=None, reservations=None, node=None):
         quota = max(0, quota)
         state = str(node.get("state") or "")
     else:
-        quota, state = _intent_quota(target, iid)
+        quota, state = _intent_quota(target, iid, node=node)
     if rows is None:
-        rows = read(target)
+        ent = _sync_agg(target)
+        b = ent["by_intent"].get(iid) or _new_agg_bucket()
+        used_actual = int(b["used_actual"])
+        used_reported = int(b["used_reported"])
+        used_evidence = int(b["used_evidence"])
+        used_evidence_miss = int(b["used_evidence_miss"])
+    else:
+        related = [r for r in rows
+                   if str(r.get("intent_id") or "") == iid]
+        actual = [r for r in related if not is_reported_usage(r)]
+        reported = [r for r in related if is_reported_usage(r)]
+        used_actual = sum(1 for r in actual
+                          if r.get("class") != "evidence_fetch")
+        used_reported = sum(1 for r in reported
+                            if r.get("class") != "evidence_fetch")
+        used_evidence = sum(1 for r in actual
+                            if r.get("class") == "evidence_fetch")
+        used_evidence_miss = sum(1 for r in actual
+                                 if r.get("class") == "evidence_probe")
     if reservations is None:
         reservations = _reservations(target)
-    related = [r for r in rows
-               if str(r.get("intent_id") or "") == iid]
-    actual = [r for r in related if not is_reported_usage(r)]
-    reported = [r for r in related if is_reported_usage(r)]
-    used_actual = sum(1 for r in actual
-                      if r.get("class") != "evidence_fetch")
-    used_reported = sum(1 for r in reported
-                        if r.get("class") != "evidence_fetch")
-    used_evidence = sum(1 for r in actual
-                        if r.get("class") == "evidence_fetch")
-    used_evidence_miss = sum(1 for r in actual
-                             if r.get("class") == "evidence_probe")
     held = sum(int(v.get("need") or 0) for v in reservations.values()
-               if str(v.get("intent_id") or "") == iid)
+               if not v.get("evidence") and str(v.get("intent_id") or "") == iid)
     remaining = max(0, quota - used_actual - held) if quota > 0 else None
     reconcile_warning = ""
     actual_capture_missing = bool(used_reported > 0 and used_actual == 0)
@@ -640,26 +740,56 @@ def _res_path(target):
 
 def _reservations(target, now=None):
     now = time.time() if now is None else now
-    data = _read_json(_res_path(target), {}) or {}
+    p = _res_path(target)
+    rkey = str(p)
+    data = None
+    try:
+        st = p.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        st = None
+        sig = None
+    if sig is not None:
+        ent = _RES_RAW_CACHE.get(rkey)
+        if ent is not None and ent[0] == sig:
+            data = ent[1]
+    if data is None:
+        data = _read_json(p, {}) or {}
+        if sig is not None and isinstance(data, dict):
+            if len(_RES_RAW_CACHE) > 1024:
+                _RES_RAW_CACHE.clear()
+            _RES_RAW_CACHE[rkey] = (sig, data)
     if not isinstance(data, dict):
         return {}
     return {k: v for k, v in data.items()
             if isinstance(v, dict) and float(v.get("until") or 0) > now}
 
 
+_RES_RAW_CACHE = {}
+
+
 def _write_reservations(target, data):
     p = _res_path(target)
-    p.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_parent_dir(p)
     tmp = p.with_name("%s.tmp.%d" % (p.name, os.getpid()))
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    # 预算预留属于防超打账本，写入 tmp 后必须同步 flush+fsync 再原子替换（总纲 802）
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(data, ensure_ascii=False))
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, p)
+    try:
+        st = p.stat()
+        _RES_RAW_CACHE[str(p)] = ((st.st_mtime_ns, st.st_size), dict(data))
+    except OSError:
+        _RES_RAW_CACHE.pop(str(p), None)
 
 
 def reserved(target):
     return sum(int(v.get("need") or 0) for v in _reservations(target).values())
 
 
-def reserve(target, need=1, key="", ttl=180.0, evidence=False, intent_id=""):
+def reserve(target, need=1, key="", ttl=180.0, evidence=False, intent_id="", node=None):
     """发送前占坑：只检查该 intent 的配额，不再检查全渗透总预算。
 
     v8.1.1 P7 的取证额度/总硬顶已在 2026-12-16 退场：整个渗透测试没有请求
@@ -672,12 +802,12 @@ def reserve(target, need=1, key="", ttl=180.0, evidence=False, intent_id=""):
         now = time.time()
         data = _reservations(target, now)
         if not evidence and iid:
-            quota, state = _intent_quota(target, iid)
+            quota, _state = _intent_quota(target, iid, node=node)
             if quota > 0:
-                ib = intent_budget(target, iid)
+                ib = intent_budget(target, iid, node=node)
                 used = int(ib.get("used_actual") or 0)
                 active = sum(int(v.get("need") or 0) for v in data.values()
-                             if str(v.get("intent_id") or "") == iid)
+                             if not v.get("evidence") and str(v.get("intent_id") or "") == iid)
                 if used + active + need > quota:
                     raise ValueError(
                         "INTENT_BUDGET_EXCEEDED: intent %s 配额不足 "
@@ -706,14 +836,51 @@ def release(target, rid):
             _write_reservations(target, data)
 
 
+def commit_and_release(target, rid, row):
+    """原子结算：在 budget 锁内先写 actual 账本行，再精确移除本 rid 预留。
+
+    - 首次成功 → {"ok": True, "rid": rid, ...}
+    - rid 不存在/已结算 → {"ok": False, "code": "RESERVATION_NOT_FOUND"}（绝不重复写账本）
+    - 写账本抛异常（如磁盘满）→ 原异常向上抛出且 rid 保留在预留表中，绝不丢预算保护。
+    """
+    rid = str(rid or "").strip()
+    if not rid:
+        return {"ok": False, "code": "RESERVATION_NOT_FOUND"}
+    with exclusive(target, "budget"):
+        now = time.time()
+        data = _reservations(target, now)
+        if rid not in data:
+            # 顺便落盘清理其它已过期的孤儿预留
+            try:
+                raw = _read_json(_res_path(target), {}) or {}
+                if isinstance(raw, dict) and len(raw) != len(data):
+                    _write_reservations(target, data)
+            except Exception:
+                pass
+            return {"ok": False, "code": "RESERVATION_NOT_FOUND"}
+        rec = dict(row or {})
+        rec.setdefault("ts", round(now, 3))
+        rec.setdefault("ts_iso", time.strftime("%Y-%m-%dT%H:%M:%S"))
+        _append_unlocked(target, rec)
+        data.pop(rid, None)
+        _write_reservations(target, data)
+        return {"ok": True, "rid": rid, "committed": True}
+
+
 def clear_reservation(target, method, url):
-    """记账成功后，按 method+url 释放对应预留。"""
+    """记账成功后，按 method+url 释放对应预留（无匹配时零锁零写快速返回）。"""
     key = "probe|%s|%s" % (str(method or "GET").upper(), url or "")
+    pre = _reservations(target)
+    if not any(v.get("key") == key for v in pre.values()):
+        return
     with exclusive(target, "budget"):
         data = _reservations(target)
+        removed = False
         for rid in [k for k, v in data.items() if v.get("key") == key]:
             data.pop(rid, None)
-        _write_reservations(target, data)
+            removed = True
+        if removed:
+            _write_reservations(target, data)
 
 
 def _manual_rows(target):

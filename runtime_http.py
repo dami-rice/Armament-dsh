@@ -24,6 +24,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+_SHARED = str(ROOT / "skills" / "_shared")
+if _SHARED not in sys.path:
+    sys.path.insert(0, _SHARED)
+
+import http_lease  # noqa: E402  唯一租约头/强制代理共享实现
 
 
 def _fail(code, error, status=None):
@@ -44,24 +49,7 @@ def _recorder(root):
 
 
 def _merge_lease_headers(headers):
-    out = {}
-    for k, v in (headers or {}).items():
-        if v is not None:
-            out[str(k)] = str(v)
-    lower = {k.lower() for k in out}
-    for env_name, hdr in (
-        ("APF_INTENT", "X-APF-Intent"),
-        ("APF_INTENT_ID", "X-APF-Intent"),
-        ("APF_ATTEMPT", "X-APF-Attempt"),
-        ("APF_ATTEMPT_ID", "X-APF-Attempt"),
-        ("APF_FENCING", "X-APF-Fencing"),
-        ("APF_FENCING_TOKEN", "X-APF-Fencing"),
-    ):
-        val = str(os.environ.get(env_name) or "").strip()
-        if val and hdr.lower() not in lower:
-            out[hdr] = val
-            lower.add(hdr.lower())
-    return out
+    return http_lease.lease_headers(headers)
 
 
 def _safe_headers(headers):
@@ -74,22 +62,99 @@ def _safe_headers(headers):
     return out
 
 
+_LAST_PRUNE_MONO = 0.0
+
+
+def _prune_runtime_http_evidence(ev_dir, keep=2000, max_age_seconds=14 * 86400, force=True, now=None):
+    """清理 evidence/action 下本模块 runtime_http 证据（.json 与 .resp 成对处理）。
+
+    严格保护其它模块/非 runtime_http kind 文件（先读 json kind 校验）；按文件名时间戳前缀排序保留最新 keep 组；
+    按 mtime 清理超过 max_age_seconds 的超期组。使用 os.scandir 单次遍历。
+    """
+    import time as _t
+    ev = Path(str(ev_dir))
+    if not ev.is_dir():
+        return {"removed": 0, "kept": 0}
+    now_ts = float(_t.time() if now is None else now)
+    cands = []
+    try:
+        entries = list(os.scandir(str(ev)))
+    except OSError:
+        return {"removed": 0, "kept": 0}
+    names = {e.name for e in entries if e.is_file()}
+    for e in entries:
+        try:
+            if not e.is_file():
+                continue
+        except OSError:
+            continue
+        name = e.name
+        if not name.endswith(".json") or not name[:-5]:
+            continue
+        tok = name[:-5]
+        if (tok + ".resp") not in names:
+            continue
+        jpath = ev / name
+        try:
+            with open(jpath, "r", encoding="utf-8") as fh:
+                obj = json.loads(fh.read(65536))
+            if not isinstance(obj, dict) or obj.get("kind") != "runtime_http":
+                continue
+            st = e.stat()
+            mtime = float(st.st_mtime)
+        except Exception:
+            continue
+        cands.append((tok, mtime, jpath))
+    to_remove = []
+    survivors = []
+    for tok, mtime, jpath in cands:
+        if max_age_seconds and (now_ts - mtime) > float(max_age_seconds):
+            to_remove.append((tok, jpath))
+        else:
+            survivors.append((tok, mtime, jpath))
+    survivors.sort(key=lambda x: x[0])
+    if keep is not None and int(keep) >= 0 and len(survivors) > int(keep):
+        excess = len(survivors) - int(keep)
+        to_remove.extend((tok, jpath) for tok, _mt, jpath in survivors[:excess])
+        survivors = survivors[excess:]
+    removed = 0
+    for tok, jpath in to_remove:
+        for fp in (jpath, ev / (tok + ".resp")):
+            try:
+                if fp.exists():
+                    fp.unlink()
+            except OSError:
+                pass
+        removed += 1
+    return {"removed": removed, "kept": len(survivors)}
+
+
+def _maybe_prune_runtime_http_evidence(ev_dir, keep=2000, max_age_seconds=14 * 86400):
+    """节流包装：默认 60 秒窗口内最多扫目录一次，避免每次 do_request 全目录扫描。"""
+    global _LAST_PRUNE_MONO
+    now_m = time.monotonic()
+    if _LAST_PRUNE_MONO and (now_m - _LAST_PRUNE_MONO) < 60.0:
+        return False
+    _LAST_PRUNE_MONO = now_m
+    try:
+        _prune_runtime_http_evidence(ev_dir, keep=keep, max_age_seconds=max_age_seconds, force=True)
+        return True
+    except Exception:
+        return False
+
+
 def do_request(target, url, method="GET", headers=None, body=None,
                timeout=15.0, note="", via="runtime_http", **kwargs):
     """通过项目 mproxy 发一条请求；保持 retest/mutate/baseline 所需的返回字段口径。"""
     root = _root_of(target)
-    rec = _recorder(root)
-    port = int(rec.get("port") or 0)
-    if port <= 0:
+    proxy, ca_cert = http_lease.proxy_config(root)
+    if not proxy:
         return _fail("PROXY_NOT_CONFIGURED",
-                     "未找到项目 mproxy recorder.json，拒绝直连目标；先 capture.py ensure")
-    proxy = "http://127.0.0.1:%d" % port
-    ca_cert = str(rec.get("ca_cert") or "").strip()
+                     "未配置可用的 mproxy 代理（env HTTP_PROXY 与 recorder.json 均无有效端口），拒绝直连目标")
     try:
-        ctx = ssl.create_default_context(cafile=ca_cert) if ca_cert and Path(ca_cert).exists() \
-            else ssl.create_default_context()
+        opener = http_lease.build_forced_proxy_opener(proxy, ca_cert)
     except Exception as exc:
-        return _fail("PROXY_CA_ERROR", "加载 mproxy CA 失败: %s" % exc)
+        return _fail("PROXY_SETUP_ERROR", "构造 mproxy opener 失败: %s" % exc)
 
     hdrs = _merge_lease_headers(headers)
     data = body
@@ -97,10 +162,6 @@ def do_request(target, url, method="GET", headers=None, body=None,
         data = data.encode("utf-8")
     req = urllib.request.Request(str(url), data=data, headers=hdrs,
                                  method=str(method or "GET").upper())
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-        urllib.request.HTTPSHandler(context=ctx),
-    )
     status, rheaders, raw = None, {}, b""
     t0 = time.time()
     try:
@@ -142,6 +203,10 @@ def do_request(target, url, method="GET", headers=None, body=None,
         "duration_ms": elapsed_ms,
     }
     (root / ev_rel).write_text(json.dumps(ev_obj, ensure_ascii=False), encoding="utf-8")
+    try:
+        _maybe_prune_runtime_http_evidence(ev_dir)
+    except Exception:
+        pass
     sha = hashlib.sha256(raw or b"").hexdigest()
     out = {
         "ok": True, "status": status, "headers": _safe_headers(rheaders),

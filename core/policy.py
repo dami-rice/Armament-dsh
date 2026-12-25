@@ -35,11 +35,22 @@ class Policy:
         # 2026-12-16：全局 max_probes 已废除，不再作为 Policy 的硬边界。
         # 保留 max_probes/traffic/remaining 仅作旧字段兼容（恒为 0/None）。
         self.max_probes = 0
-        self.traffic = self._traffic_count()
+        self._traffic_cache = None
         self.kill_switch = bool(self.scope.get("kill_switch")) or (
             os.environ.get("AIPENTEST_KILL_SWITCH", "").strip().lower()
             in {"1", "true", "yes", "on"})
         self.remaining = None
+
+    @property
+    def traffic(self):
+        """惰性流量计数（任务卡 1-8）：__init__ 零账本读取，首次显式访问才统计一次。"""
+        if getattr(self, "_traffic_cache", None) is None:
+            self._traffic_cache = int(self._traffic_count() or 0)
+        return self._traffic_cache
+
+    @traffic.setter
+    def traffic(self, value):
+        self._traffic_cache = value
 
     def _traffic_count(self):
         # P1-4：账本 probe-ledger.jsonl 是唯一预算口径；traffic 仅展示/审计。
@@ -95,10 +106,13 @@ class Policy:
                 pass
         return n
 
-    def _deny(self, code, reason, hint=""):
-        return PolicyDecision(False, reason,
-                              self.remaining, code=code, hint=hint,
-                              checks=[{"name": code.lower(), "ok": False}])
+    def _deny(self, code, reason, hint="", status=None):
+        d = PolicyDecision(False, reason,
+                           self.remaining, code=code, hint=hint,
+                           checks=[{"name": code.lower(), "ok": False}])
+        if status is not None:
+            d.status = int(status)
+        return d
 
     def _strict(self):
         return str((self.scope or {}).get("autonomy_mode") or "auto").lower() == "strict"
@@ -161,6 +175,12 @@ class Policy:
         # 否则 constraints 被清空/漏生成时，逐请求的路径/方法/角色规则会失效。
         # v8.4.0 P2-3：skip_rate=True 供旁路代理对静态资源/JS 跳过速率预检，
         # 避免浏览器加载页面子资源被 host 级 min_gap 误杀。
+        if not isinstance(self.scope, dict):
+            return self._deny("SCOPE_INVALID", "scope 不是合法 JSON 对象",
+                              "修复 scope.json", status=503)
+        if self.scope.get("_missing_scope_file"):
+            return self._deny("SCOPE_MISSING", "scope.json 缺失，拒绝出站（fail-closed）",
+                              "补齐 scope.json 并确认授权范围", status=503)
         if self.kill_switch:
             return self._deny("KILL_SWITCH", "kill switch 已开启，拒绝所有动作",
                               "关闭 AIPENTEST_KILL_SWITCH / scope.kill_switch 后重试")
@@ -168,19 +188,19 @@ class Policy:
             return self._deny("SCOPE", "scope.hosts 为空，拒绝发包",
                               "在 scope.json 写入精确 host:port")
 
+        _msc = []
         if action.kind in HTTP_KINDS:
-            url = action.params.get("url") or ""
-            # v8.4.6 无害化红线：默认只读。scope.allowed_methods 显式存在时作为方法硬闸；
-            # 写/上传/删除需用户明确授权后由 Leader 扩 scope（旧目标未写该字段保持兼容）。
-            _methods = [str(m).upper() for m in (self.scope.get("allowed_methods") or []) if str(m).strip()]
-            if _methods:
-                _method = str(action.params.get("method") or "GET").upper()
-                if _method not in _methods:
-                    return self._deny(
-                        "METHOD",
-                        "方法 %s 不在 scope.allowed_methods（%s）" % (_method, "/".join(_methods)),
-                        "默认只读 GET/HEAD/OPTIONS；写/上传/删除需用户明确授权后扩展 scope.allowed_methods"
-                        "（重新 init --allow-write 或由 Leader 更新 scope.json）")
+            from urllib.parse import urlsplit as _urlsplit
+            url = str(action.params.get("url") or "")
+            _methods = scope_util.effective_allowed_methods(self.scope)
+            _mdefaulted = scope_util.allowed_methods_defaulted(self.scope)
+            _msc = ([{"name": "method_scope", "ok": True, "methods_defaulted": True,
+                      "reason": "scope 未声明 allowed_methods，已按默认只读收敛"}]
+                    if _mdefaulted else [])
+            _pviews = scope_util.normalize_path_views(_urlsplit(url).path or "/")
+            if not _pviews.get("ok"):
+                return self._deny("PATH_INVALID", "请求路径包含控制字符/NUL/非法 UTF-8 编码",
+                                  "修正请求路径", status=400)
             # P0-3：必须先过 scheme + 默认端口归一，再比 hosts；否则
             # http://host:443 会被当成合法。
             sc = scope_util.scheme_check(self.scope, url)
@@ -188,9 +208,28 @@ class Policy:
                 return self._deny("SCHEME", "scheme/端口校验失败：%s" % sc.get("reason"),
                                   "使用 scope 授权的 scheme 与 host:port")
             host = sc.get("endpoint") or ""
-            if not host or (self.target.hosts and host not in self.target.hosts):
+            allowed_eps = set(scope_util.host_keys(self.scope)) | set(self.target.hosts)
+            _u = _urlsplit(url)
+            _hn = (_u.hostname or "").lower()
+            _dp = 443 if str(_u.scheme or "http").lower() == "https" else 80
+            _port = _u.port or _dp
+            _ep_ok = bool(host) and (host in allowed_eps or (_hn in allowed_eps and _port == _dp))
+            if not _ep_ok:
                 return self._deny("SCOPE", "host 不在 scope: %s" % host,
                                   "scope.hosts 必须精确到 host:port，不做子域推断")
+            # B2 固定顺序：scope host/scheme 判定先于 allowed_methods 方法判定（越界 host + POST 报 SCOPE）
+            _method = str(action.params.get("method") or "GET").upper()
+            if _method not in _methods:
+                dec = self._deny(
+                    "METHOD",
+                    "方法 %s 不在 scope.allowed_methods（%s）" % (_method, "/".join(_methods)),
+                    "默认只读 GET/HEAD/OPTIONS；写/上传/删除需用户明确授权后扩展 scope.allowed_methods"
+                    "（重新 init --allow-write 或由 Leader 更新 scope.json）")
+                if _mdefaulted:
+                    dec.checks = list(dec.checks or []) + [{
+                        "name": "method_scope", "ok": False, "methods_defaulted": True,
+                        "reason": "scope 未声明 allowed_methods，已按默认只读收敛"}]
+                return dec
             # C-2：host_policy 运行期三态裁决；unknown 时继续走 constraints。
             try:
                 import host_policy
@@ -199,10 +238,13 @@ class Policy:
                     method=action.params.get("method") or "GET",
                     role=action.params.get("role") or "")
                 if hp.get("decision") == "deny":
+                    hp_code = str(hp.get("code") or "")
+                    dcode = hp_code if hp_code in ("PATH_INVALID", "PATH_TRAVERSAL_DENIED") else "SCOPE_POLICY_DENIED"
                     decision = self._deny(
-                        "SCOPE_POLICY_DENIED",
+                        dcode,
                         hp.get("reason") or "host 策略拒绝",
-                        "调整 scope.host_policies 或换符合策略的请求")
+                        "调整 scope.host_policies 或换符合策略的请求",
+                        status=(400 if hp_code == "PATH_INVALID" else 403))
                     decision.policy = hp
                     decision.checks = list(decision.checks or []) + [{
                         "name": "host_policy", "ok": False,
@@ -242,8 +284,9 @@ class Policy:
                 import ratelimit
                 snap = ratelimit.peek(self.target, action.params.get("url") or "",
                                       window=window)
-            except Exception:
-                snap = None
+            except Exception as exc:
+                return self._deny("RATE_STATE", "速率预检状态不可用：%s" % str(exc)[:120],
+                                  "检查 rate_limit 状态存储", status=503)
             if snap is not None and snap.get("exists"):
                 if window > 0 and limit > 0 and int(snap.get("events") or 0) >= limit:
                     return self._deny(
@@ -255,7 +298,7 @@ class Policy:
                         "RATE", "速率限制：距该 host 上次 HTTP 动作 %.2fs，要求 >= %.2fs" % (
                             age, gap), "遵守 min_gap，禁止提高速率")
                 return PolicyDecision(True, "allowed", remaining_budget=self.remaining,
-                                      code="OK", checks=[{"name": "policy", "ok": True}])
+                                      code="OK", checks=[{"name": "policy", "ok": True}] + _msc)
             if window > 0 and limit > 0 and self._recent_http_count() >= limit:
                 return self._deny(
                     "RATE", "时间窗限制：%.0fs 内 HTTP 动作已达到 %d 次" % (
@@ -272,4 +315,4 @@ class Policy:
                             delta, gap), "遵守 min_gap，禁止提高速率")
 
         return PolicyDecision(True, "allowed", remaining_budget=self.remaining,
-                              code="OK", checks=[{"name": "policy", "ok": True}])
+                              code="OK", checks=[{"name": "policy", "ok": True}] + _msc)

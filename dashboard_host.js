@@ -7,8 +7,9 @@
  *  - 只有本模块自己 spawn 的子进程才会在 dispose 时停止；
  *  - 不依赖当前工作目录：框架根目录由 import.meta.url 定位到包根。
  */
-import { execFile, spawn } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
+import { execFile, spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -199,6 +200,40 @@ export class DashboardHost {
     this._pid = 0
     this._spawnError = null
     this._output = ''
+    // 本进程持有的三层控制面密钥：bridgeKey 仅内存握手给受管子进程，绝不落盘；
+    // uiToken 写 dataDir/control/ui-token 供人工浏览器面板使用；leaseKey 仅握手传子进程。
+    this.bridgeKey = randomBytes(32).toString('base64url')
+    this.uiToken = randomBytes(32).toString('base64url')
+    this.leaseKey = randomBytes(32).toString('hex')
+    this.tokenFilePath = join(this.dataDir || defaultArmamentDataDir(this.env), 'control', 'ui-token')
+  }
+
+  getAuthHeaders(opts = {}) {
+    const bridge = Boolean(opts && opts.bridge)
+    return {
+      'X-APF-Dashboard-Token': this.uiToken,
+      ...(bridge ? { 'X-APF-Bridge-Key': this.bridgeKey } : {}),
+    }
+  }
+
+  _writeUiTokenFile() {
+    try {
+      mkdirSync(dirname(this.tokenFilePath), { recursive: true })
+      writeFileSync(this.tokenFilePath, `${this.uiToken}\n`, { encoding: 'utf8', mode: 0o600 })
+      if (process.platform === 'win32') {
+        const env = this.env || process.env
+        const user = String(env.USERNAME || '').trim()
+        const domain = String(env.USERDOMAIN || '').trim()
+        if (user) {
+          const principal = domain && !user.includes('\\') ? `${domain}\\${user}` : user
+          spawnSync('icacls', [this.tokenFilePath, '/inheritance:r', '/grant:r', `${principal}:F`], {
+            stdio: 'ignore', windowsHide: true, timeout: 5000,
+          })
+        }
+      }
+    } catch (error) {
+      try { this.logger?.warn?.(`dsh-armament: 写入 ui-token 文件失败（不影响受管启动）：${error?.message ?? error}`) } catch {}
+    }
   }
 
   get managed() {
@@ -233,14 +268,17 @@ export class DashboardHost {
     if (this._disposed) {
       throw new DashboardHostError('DASHBOARD_HOST_DISPOSED', '本地 Armament 仪表盘管理器已停止', 503)
     }
-    // 先看已有仪表盘是否健康：健康就直接复用，不抢端口、不重复启动。
-    const existing = await probeDashboard(this.baseUrl, 1200)
-    if (existing.ok) {
-      this._ready = true
-      this._owned = false
-      this._pid = Number(existing.data?.pid || 0)
-      return this.baseUrl
+    // 若本进程已持有仍存活的受管子进程，直接复用（invalidate 不重置 _owned/bridgeKey）
+    if (this._child && this._child.exitCode === null && this._owned) {
+      const ownProbe = await probeDashboard(this.baseUrl, 1200)
+      if (ownProbe.ok && Number(ownProbe.data?.auth_protocol) === 1) {
+        this._ready = true
+        return this.baseUrl
+      }
     }
+    // 关键安全策略：绝不复用、绝不杀掉非本进程持有的旧实例（尤其无法鉴权的 legacy 实例）。
+    // 若默认端口被占用（无论新旧服务），另选空闲临时端口启动本进程自己的受管实例。
+    this._writeUiTokenFile()
 
     const serverEntry = join(this.frameworkDir, 'dashboard', 'server.py')
     if (!existsSync(serverEntry)) {
@@ -287,10 +325,29 @@ export class DashboardHost {
         cwd: this.frameworkDir,
         env: childEnv,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       })
     } catch (error) {
       throw new DashboardHostError('DASHBOARD_START_FAILED', `无法启动本地 Armament 仪表盘：${error?.message ?? error}`, 502)
+    }
+
+    // 在首次 probeDashboard 之前立即经 stdin 首行交付三把钥匙并关闭 stdin
+    child.stdin?.on('error', (error) => {
+      if (error && error.code !== 'EPIPE') {
+        this._spawnError = error
+        this._output = `${this._output}\n[stdin error] ${error?.message ?? error}`.slice(-4000)
+      }
+    })
+    try {
+      const bundle = JSON.stringify({
+        bridge_key: this.bridgeKey,
+        ui_token: this.uiToken,
+        lease_key: this.leaseKey,
+      }) + '\n'
+      child.stdin?.write(bundle)
+      child.stdin?.end()
+    } catch (error) {
+      this._spawnError = error
     }
 
     const remember = (chunk) => {
@@ -328,7 +385,7 @@ export class DashboardHost {
         break
       }
       const probe = await probeDashboard(this.baseUrl, 700)
-      if (probe.ok) {
+      if (probe.ok && Number(probe.data?.auth_protocol) === 1) {
         this._ready = true
         this._pid = Number(probe.data?.pid || child.pid || 0)
         return this.baseUrl

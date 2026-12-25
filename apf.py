@@ -61,13 +61,36 @@ def _same_path(a, b):
     return os.path.normcase(_norm(a)) == os.path.normcase(_norm(b))
 
 
+def _ui_token_file():
+    try:
+        return Path(runtime_env.config_dir()) / "control" / "ui-token"
+    except Exception:
+        cfg_dir = os.environ.get("APF_CONFIG_DIR") or str(Path.home() / ".apf")
+        return Path(cfg_dir) / "control" / "ui-token"
+
+
+def _local_ui_token():
+    try:
+        p = _ui_token_file()
+        if p.is_file():
+            return p.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _health(port, timeout=1.0):
     url = "http://127.0.0.1:%d/api/health" % int(port)
     try:
         # 延迟导入：apf where/status 等本地命令无需加载 urllib.request 的整套依赖
         import urllib.request
+        hdrs = {}
+        tok = _local_ui_token()
+        if tok:
+            hdrs["X-APF-Dashboard-Token"] = tok
+        req = urllib.request.Request(url, headers=hdrs)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(url, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
         data = json.loads(raw)
     except Exception:
@@ -320,10 +343,12 @@ def cmd_dashboard(args):
             "reused": True,
         })
         print("APF Dashboard 已在运行：%s（workspace=%s）" % (url, ws))
+        print("令牌文件位置：%s" % _ui_token_file())
         if not args.no_open:
             try:
                 import webbrowser
-                webbrowser.open(url)
+                _tok = _local_ui_token()
+                webbrowser.open(url + ("#token=" + _tok if _tok else ""))
             except Exception:
                 pass
         return 0

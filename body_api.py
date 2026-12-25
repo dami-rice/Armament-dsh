@@ -1727,8 +1727,8 @@ def scope_policy_explain(target, url, method="GET", role=""):
                 "code": "NO_HOST_POLICY", "reason": "未执行"}
     method_u = str(method or "GET").upper()
     scope0 = _scope(target)
-    methods_allowed = [str(m).upper() for m in (scope0.get("allowed_methods") or []) if str(m).strip()]
-    if methods_allowed and method_u not in methods_allowed:
+    methods_allowed = scope_util.effective_allowed_methods(scope0)
+    if method_u not in methods_allowed:
         chain.append({"stage": "method", "decision": "deny", "code": "METHOD",
                       "reason": "方法 %s 不在 scope.allowed_methods（%s）" % (
                           method_u, "/".join(methods_allowed)),
@@ -1740,12 +1740,15 @@ def scope_policy_explain(target, url, method="GET", role=""):
                 "url": url, "method": method_u, "role": role,
                 "endpoint": endpoint, "allowed": False,
                 "decision": "deny", "code": "METHOD",
-                "method_policy": {"allowed_methods": methods_allowed},
+                "method_policy": {"allowed_methods": methods_allowed,
+                                  "methods_defaulted": scope_util.allowed_methods_defaulted(scope0)},
                 "host_policy": host_dec, "constraints": {"decision": "not_evaluated"},
                 "chain": chain}
     chain.append({"stage": "method", "decision": "allow", "code": "OK",
-                  "reason": ("allowed_methods=%s" % "/".join(methods_allowed))
-                  if methods_allowed else "scope 未声明 allowed_methods（兼容旧目标）"})
+                  "methods_defaulted": scope_util.allowed_methods_defaulted(scope0),
+                  "reason": ("scope 未声明 allowed_methods，已按默认只读收敛（%s）" % "/".join(methods_allowed))
+                  if scope_util.allowed_methods_defaulted(scope0)
+                  else ("allowed_methods=%s" % "/".join(methods_allowed))})
     if endpoint and endpoint in hosts:
         try:
             import host_policy
@@ -1821,12 +1824,13 @@ def gate(target, action):
     if act.kind in ("http", "fetch", "request"):
         _m = str((act.params or {}).get("method") or "GET").upper()
         _scope_doc = _scope(target)
-        _methods = [str(x).upper() for x in (_scope_doc.get("allowed_methods") or []) if str(x).strip()]
-        if _methods and _m not in _methods:
+        _methods = scope_util.effective_allowed_methods(_scope_doc)
+        if _m not in _methods:
             return {"schema": "body-gate/v1", "decision": "deny", "code": "METHOD",
                     "reason": "方法 %s 不在 scope.allowed_methods（%s）" % (_m, "/".join(_methods)),
                     "fix": "默认只读 GET/HEAD/OPTIONS；写/上传/删除需用户明确授权后扩展 scope.allowed_methods",
-                    "allowed_methods": _methods}
+                    "allowed_methods": _methods,
+                    "methods_defaulted": scope_util.allowed_methods_defaulted(_scope_doc)}
     # P0-7：constraints 不是提示词，gate 阶段就要硬拒。
     try:
         from core.policy import Policy as _Policy
@@ -3641,8 +3645,8 @@ def intent_claim(target, intent_id, agent, ttl=None):
     return {"schema": "body-intent-claim/v1", "ok": True, "node": node}
 
 
-def intent_assign(target, intent_id, planner, request_id="", worker_hint=""):
-    """Planner 单写者派单：原子占用 open intent 并生成 assignment_id/派单凭证。"""
+def intent_assign(target, intent_id, planner, request_id="", worker_hint="", intent_scope=None):
+    """Planner 单写者派单：原子占用 open intent 并生成 assignment_id/派单凭证（支持 intent_scope 子集收窄）。"""
     planner_s = str(planner or "").strip()
     if not planner_s:
         raise ValueError("intent assign 需要 planner")
@@ -3652,7 +3656,8 @@ def intent_assign(target, intent_id, planner, request_id="", worker_hint=""):
         raise ValueError("DEPENDENCY_NOT_MET: %s 依赖未满足（%s）"
                          % (intent_id, ",".join(dag.get("missing") or [])))
     node = graph.assign_intent(target, intent_id, planner_s,
-                               request_id=request_id, worker_hint=worker_hint)
+                               request_id=request_id, worker_hint=worker_hint,
+                               intent_scope=intent_scope)
     _sync_intent_projection(target)
     payload = (node or {}).get("payload") or {}
     _msg(target, "intent", planner_s, "Planner", "%s 派发 %s（等待 Worker attach）"
@@ -3697,9 +3702,21 @@ def intent_attach(target, intent_id, assignment_id, agent):
 
 def intent_assignment_close(target, intent_id, mode="quarantined", assignment_id="",
                             reason="", actor=""):
-    """显式关闭/隔离/requeue Planner 派单；不自动把失联单放回 open。"""
+    """显式关闭/隔离/requeue Planner 派单；不自动把失联单放回 open。
+
+    graph.close_assignment 的状态机只允许从 quarantined/blocked 迁移到 open(requeue)；
+    因此 running 态直接 requeue 时先关闭为 quarantined 再 requeue 到 open，保证两步迁移完整留痕。
+    """
     mode_s = str(mode or "quarantined").strip().lower()
     actor_s = str(actor or "").strip() or "dsh-armament"
+    if mode_s == "requeue":
+        try:
+            cur = (graph.load(target) or {}).get(str(intent_id)) or {}
+        except Exception:
+            cur = {}
+        if str(cur.get("state") or "") == "running":
+            graph.close_assignment(target, intent_id, mode="quarantined",
+                                   assignment_id=assignment_id, reason=reason, actor=actor_s)
     node = graph.close_assignment(target, intent_id, mode=mode_s,
                                   assignment_id=assignment_id, reason=reason, actor=actor_s)
     _sync_intent_projection(target)

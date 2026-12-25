@@ -1,253 +1,341 @@
 # -*- coding: utf-8 -*-
-"""grants.py —— 并发授权的人工审批流（v8.1.3 P1-8 补）。
+"""grants.py —— Scope Grant 授权账本与一次性 actionRef 消费（任务卡 2-4）。
 
-边界：AI 不得自批并发。AI 只能"发起申请"；批准动作必须由人给出，
-并且留下批准人、原话、路数、有效期。两条合法路径：
+唯一持久存储：`<target>/inventory/scope-grants.json`（schema: `scope-grants/v1`）。
+授权有效性来源（二选一，互不信任字符串自证）：
+  1) 桥接侧携带一次性 `actionRef`（仅存于 dashboard 进程内存 `_ACTION_REFS`，绑定 payload_hash，
+     TTL 封顶 300 秒，消费一次即失效）；
+  2) 人工面板同源 `ui_token` + `confirm: true`（由 dashboard/server.py 完成鉴权、Origin/JSON 检查后
+     内部签发并立即消费一次性 actionRef）。
 
-1) AI 申请 → 人批准
-   body.py grant request --lanes 3 --ttl 600 --purpose "退款并发验证"
-   （人看到申请后）
-   body.py grant approve --id G-... --by 王工 --quote "批 3 路，10 分钟"
-
-2) 人直接说"新增 3 路，10 分钟" → AI 代录人的原话
-   body.py grant add --lanes 3 --ttl 600 --by 王工 \
-       --quote "新增 3 路，10 分钟，只打退款接口"
-
-批准后写两处：
-  - grants/<id>.json        审批档案（who/what/when/quote/status）
-  - scope.concurrency_grant  probe.burst 读的运行时授权（与旧格式兼容）
-
-审计：grants/audit.jsonl 追加不可变记录；revoke 也走同一本账。
+明确废除：按人名正则黑名单 / quote 长度来判定“人是否批准”；旧 `grants/*.json` 等历史文件一律不读不消费；
+Grant 账本绝不直接改写 scope.json。
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import copy
+import hashlib
 import json
 import os
-import re
-import time
 from pathlib import Path
+import threading
+import time
+import uuid
 
-SCHEMA = "concurrency-grant/v1"
-# 这些名字出现即视为"非人类批准人"，直接拒绝。
-_AI_NAME_RE = re.compile(
-    r"(^|[\s_\-])(ai|agent|assistant|bot|doubao|gpt|claude|llm|model|system|"
-    r"body|leader|planner|worker|verifier)([\s_\-]|$)", re.I)
-MAX_LANES = 16
+SCHEMA = "scope-grant/v1"
+STORE_SCHEMA = "scope-grants/v1"
+MAX_ACTION_REF_TTL = 300.0
+DEFAULT_GRANT_TTL = 900.0
+
+_ACTION_REFS = {}
+_ACTION_LOCK = threading.RLock()
+
+
+class GrantError(ValueError):
+    """带 HTTP 状态码与业务 code 的 Grant/审批错误（继承 ValueError 便于统一异常分支捕获）。"""
+
+    def __init__(self, code, message, status=403):
+        super().__init__(str(message))
+        self.code = str(code or "GRANT_ERROR")
+        self.status = int(status or 403)
 
 
 def _root(target):
-    """target 可以是 Target 对象，也可以是目录路径。
-
-    注意：Path 在 Windows 上也有 .root 属性（值为 "\\"），不能直接
-    getattr(target, "root", target)，否则传 Path 会被解析到盘符根目录。
-    """
     if isinstance(target, (str, Path)):
         return Path(target)
     return Path(getattr(target, "root", target))
 
 
-def _dir(target):
-    p = _root(target) / "grants"
-    p.mkdir(parents=True, exist_ok=True)
-    return p
-
-
-def _now():
-    return time.time()
-
-
 def _iso(ts):
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(float(ts)))
 
 
-def _write_json(path, data):
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8")
+def _store_path(target):
+    return _root(target) / "inventory" / "scope-grants.json"
+
+
+def _audit_path(target):
+    return _root(target) / "inventory" / "scope-grants-audit.jsonl"
+
+
+def _payload_hash(payload):
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _write_json_atomic(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp.%d.%d" % (os.getpid(), time.time_ns() % 1000000000))
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(str(tmp), str(path))
 
 
-def _load(path):
+def _append_audit(target, event, rec):
+    p = _audit_path(target)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    row = {"ts": _iso(time.time()), "event": event,
+           "id": rec.get("id"), "kind": rec.get("kind"), "status": rec.get("status")}
+    with open(p, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _load_store_unlocked(target):
+    p = _store_path(target)
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        d = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
-        return None
+        d = None
+    if isinstance(d, dict) and isinstance(d.get("grants"), list):
+        return d
+    return {"schema": STORE_SCHEMA, "grants": []}
 
 
-def _audit(target, rec):
-    rec = dict(rec, ts=_iso(_now()))
-    with (_root(target) / "grants" / "audit.jsonl").open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+def _save_store_unlocked(target, doc):
+    _write_json_atomic(_store_path(target), doc)
 
 
-def _check_human(by):
-    name = str(by or "").strip()
-    if len(name) < 2:
-        raise ValueError("必须写批准人 --by（真实人名，至少 2 字）")
-    if _AI_NAME_RE.search(name):
-        raise ValueError("批准人不能是 AI/角色名：%r；并发授权必须由人批准" % name)
-    return name
+@contextmanager
+def lock_grant_store(target):
+    """跨进程文件锁串行化 Grant 读写（budget 校验+扣减事务也复用同一把锁）。"""
+    import ledger as _ledger
+    with _ledger.exclusive(str(_root(target)), "scope-grants"):
+        yield
 
 
-def _check_quote(quote):
-    text = str(quote or "").strip()
-    if len(text) < 4:
-        raise ValueError("必须给 --quote（批准人的原话，至少 4 字），"
-                         "例如：\"批 3 路，10 分钟\"")
-    return text
+# ------------------------------------------------------------------ actionRef
 
-
-def _check_nums(lanes, ttl):
+def create_action_ref(payload, role="bridge", ttl=300, target=""):
+    if not isinstance(payload, dict):
+        raise GrantError("ACTION_REF_PAYLOAD_INVALID", "actionRef 绑定的 payload 必须是 JSON 对象", 400)
     try:
-        lanes = int(lanes)
+        ttl_f = float(ttl)
     except Exception:
-        raise ValueError("--lanes 必须是整数")
-    try:
-        ttl = int(ttl)
-    except Exception:
-        raise ValueError("--ttl 必须是秒数")
-    if not 1 <= lanes <= MAX_LANES:
-        raise ValueError("--lanes 必须在 1..%d" % MAX_LANES)
-    if not 30 <= ttl <= 7200:
-        raise ValueError("--ttl 必须在 30..7200 秒（并发是瞬时能力，不是常开）")
-    return lanes, ttl
+        ttl_f = MAX_ACTION_REF_TTL
+    ttl_eff = min(MAX_ACTION_REF_TTL, max(0.0, ttl_f))
+    ref = uuid.uuid4().hex
+    now = time.time()
+    with _ACTION_LOCK:
+        if len(_ACTION_REFS) > 4096:
+            for k in [k for k, v in _ACTION_REFS.items()
+                      if v.get("used") or float(v.get("exp") or 0) < now]:
+                _ACTION_REFS.pop(k, None)
+        _ACTION_REFS[ref] = {
+            "ref": ref,
+            "payload": copy.deepcopy(payload),
+            "payload_hash": _payload_hash(payload),
+            "exp": now + ttl_eff,
+            "created_at": now,
+            "used": False,
+            "role": str(role or "bridge"),
+            "target": str(target or ""),
+        }
+    return ref
 
 
-def _sync_scope(target, grant):
-    """把批准结果写进 scope.json（probe.burst 的运行时判据）。"""
-    sp = _root(target) / "scope.json"
+def consume_action_ref(ref, payload, target="", now=None):
+    """原子校验并消费 actionRef。返回 {ok, code, message, ...}，绝不抛异常。"""
+    r = str(ref or "").strip()
+    if not r:
+        return {"ok": False, "code": "ACTION_REF_REQUIRED", "message": "缺少 actionRef"}
+    now_t = float(time.time() if now is None else now)
+    with _ACTION_LOCK:
+        rec = _ACTION_REFS.get(r)
+        if rec is None:
+            return {"ok": False, "code": "ACTION_REF_INVALID", "message": "actionRef 不存在或从未签发"}
+        if rec.get("used"):
+            return {"ok": False, "code": "ACTION_REF_USED", "message": "actionRef 已被使用，不可重放"}
+        if now_t > float(rec.get("exp") or 0):
+            return {"ok": False, "code": "ACTION_REF_EXPIRED", "message": "actionRef 已过期（TTL<=300s）"}
+        rec_target = str(rec.get("target") or "").strip()
+        if rec_target and target:
+            if os.path.realpath(rec_target) != os.path.realpath(str(target)):
+                return {"ok": False, "code": "ACTION_REF_TARGET_MISMATCH", "message": "actionRef 绑定目标与当前 target 不一致"}
+        if not isinstance(payload, dict) or _payload_hash(payload) != rec.get("payload_hash"):
+            return {"ok": False, "code": "ACTION_REF_HASH_MISMATCH", "message": "actionRef 与当前请求 payload 不匹配（payload_hash 不符）"}
+        rec["used"] = True
+        rec["used_at"] = now_t
+        return {"ok": True, "code": "OK", "message": "", "payload": copy.deepcopy(rec.get("payload") or {})}
+
+
+# ------------------------------------------------------------------ Grant 签发与账本
+
+def issue_grant(target, payload, source="human_confirm", via_action_ref="", ttl=DEFAULT_GRANT_TTL):
+    """在调用方已完成认证/审批校验后签发 active Grant 到唯一账本。"""
+    if not isinstance(payload, dict):
+        raise GrantError("GRANT_PAYLOAD_INVALID", "Grant payload 必须是对象", 400)
+    kind = str(payload.get("kind") or "").strip()
+    if not kind:
+        raise GrantError("GRANT_KIND_REQUIRED", "Grant payload.kind 不能为空", 400)
     try:
-        scope = json.loads(sp.read_text(encoding="utf-8"))
+        ttl_f = float(ttl)
     except Exception:
-        raise ValueError("scope.json 不存在或无法解析；先 target.py init")
-    scope["concurrency_grant"] = {
-        "id": grant["id"],
-        "approver": grant["approved_by"],
-        "lanes": int(grant["lanes"]),
-        "expires_at": grant["expires_at"],
-        "purpose": grant.get("purpose") or "",
-        "quote": grant.get("quote") or "",
-        "approved_at": grant.get("approved_at") or "",
+        ttl_f = DEFAULT_GRANT_TTL
+    exp_delta = min(86400.0, max(30.0, ttl_f))
+    raw_amount = payload.get("amount") if payload.get("amount") is not None else payload.get("extend")
+    try:
+        amount = max(0, int(raw_amount)) if raw_amount is not None else 0
+    except Exception:
+        amount = 0
+    now = time.time()
+    gid = "G-" + uuid.uuid4().hex
+    rec = {
+        "schema": SCHEMA,
+        "id": gid,
+        "kind": kind,
+        "payload": copy.deepcopy(payload),
+        "status": "active",
+        "used": False,
+        "revoked": False,
+        "amount": amount,
+        "used_amount": 0,
+        "created_at": _iso(now),
+        "exp": now + exp_delta,
+        "expires_at": _iso(now + exp_delta),
+        "source": str(source or "human_confirm")[:80],
+        "via_action_ref_sha256": hashlib.sha256(str(via_action_ref or "").encode("utf-8")).hexdigest()
+        if via_action_ref else "",
     }
-    _write_json(sp, scope)
+    with lock_grant_store(target):
+        doc = _load_store_unlocked(target)
+        doc["grants"].append(rec)
+        _save_store_unlocked(target, doc)
+    _append_audit(target, "issue", rec)
+    return rec
+
+
+def revoke(target, gid="", *_ignored, **_kw):
+    """按精确 grant_id 撤销；不修改 scope.json，不影响其它 Grant，不触碰任何历史文件。"""
+    gid_s = str(gid or "").strip()
+    if not gid_s:
+        raise GrantError("GRANT_ID_REQUIRED", "撤销 Grant 必须指定精确 grant_id", 400)
+    with lock_grant_store(target):
+        doc = _load_store_unlocked(target)
+        found = None
+        for g in doc["grants"]:
+            if str(g.get("id") or "") == gid_s:
+                found = g
+                break
+        if found is None:
+            raise GrantError("GRANT_NOT_FOUND", "未找到 Grant：%s" % gid_s, 404)
+        found["status"] = "revoked"
+        found["revoked"] = True
+        found["revoked_at"] = _iso(time.time())
+        _save_store_unlocked(target, doc)
+    _append_audit(target, "revoke", found)
+    return {"schema": "grant-revoke/v1", "ok": True, "grant": copy.deepcopy(found)}
+
+
+def get_grant_unlocked(target, grant_id):
+    doc = _load_store_unlocked(target)
+    gid = str(grant_id or "").strip()
+    for g in doc["grants"]:
+        if str(g.get("id") or "") == gid:
+            return g
+    return None
+
+
+def _check_budget_grant_record(g, intent_id, amount):
+    if g is None:
+        raise GrantError("GRANT_NOT_FOUND", "Grant 不存在")
+    if str(g.get("kind") or "") != "budget_extend":
+        raise GrantError("GRANT_KIND_MISMATCH", "该 Grant 不是 budget_extend 类型")
+    if g.get("revoked") or str(g.get("status") or "") == "revoked":
+        raise GrantError("GRANT_REVOKED", "Grant 已被撤销")
+    if g.get("used") or str(g.get("status") or "") == "used":
+        raise GrantError("GRANT_ALREADY_USED", "Grant 额度已全部使用")
+    if str(g.get("status") or "active") != "active":
+        raise GrantError("GRANT_NOT_ACTIVE", "Grant 当前状态不可用：%s" % g.get("status"))
+    if time.time() > float(g.get("exp") or 0):
+        raise GrantError("GRANT_EXPIRED", "Grant 已过期")
+    pl = g.get("payload") if isinstance(g.get("payload"), dict) else {}
+    if str(pl.get("intent_id") or "") != str(intent_id or ""):
+        raise GrantError("GRANT_INTENT_MISMATCH", "Grant 绑定的 intent_id 与当前追加目标不一致")
+    amt = int(amount)
+    remaining = int(g.get("amount") or 0) - int(g.get("used_amount") or 0)
+    if amt <= 0:
+        raise GrantError("GRANT_AMOUNT_INVALID", "消费额度必须 > 0", 400)
+    if amt > remaining:
+        raise GrantError("GRANT_EXHAUSTED", "Grant 剩余额度不足（剩余 %d，申请 %d）" % (remaining, amt))
+    return amt
+
+
+def commit_budget_grant_unlocked(target, grant_id, amount):
+    doc = _load_store_unlocked(target)
+    gid = str(grant_id or "").strip()
+    for g in doc["grants"]:
+        if str(g.get("id") or "") == gid:
+            amt = int(amount)
+            g["used_amount"] = int(g.get("used_amount") or 0) + amt
+            if g["used_amount"] >= int(g.get("amount") or 0):
+                g["status"] = "used"
+                g["used"] = True
+            break
+    _save_store_unlocked(target, doc)
+
+
+def run_budget_grant_transaction(target, grant_id, intent_id, extend, adjust_fn):
+    """事务式消费 budget_extend Grant：仅当 adjust_fn 成功返回后才持久化扣减。"""
+    gid = str(grant_id or "").strip()
+    with lock_grant_store(target):
+        if not gid:
+            raise GrantError("GRANT_REQUIRED", "追加 intent 预算必须携带有效的 budget_extend Grant（grant_id）")
+        g = get_grant_unlocked(target, gid)
+        amt = _check_budget_grant_record(g, intent_id, extend)
+        result = adjust_fn()  # 若抛异常，不执行扣减，原样向上传播
+        commit_budget_grant_unlocked(target, gid, amt)
+        return result
+
+
+# ------------------------------------------------------------------ 兼容 CLI 表面（拒绝字符串代批）
+
+def add(*_args, **_kwargs):
+    raise GrantError("GRANT_APPROVAL_CHANNEL_REQUIRED",
+                     "已废除按 by/quote 字符串直接发放 Grant；请通过仪表盘 /api/grant/approve（用户确认）或携带一次性 actionRef 的 /api/grant/issue 签发")
+
+
+def approve(*_args, **_kwargs):
+    raise GrantError("GRANT_APPROVAL_CHANNEL_REQUIRED",
+                     "已废除按 by/quote 字符串批准 Grant；请在仪表盘由用户确认（confirm:true）或使用一次性 actionRef")
 
 
 def request(target, lanes, ttl, purpose, requested_by="AI", note=""):
-    lanes, ttl = _check_nums(lanes, ttl)
-    purpose = str(purpose or "").strip()
-    if len(purpose) < 4:
-        raise ValueError("--purpose 要写清打什么（至少 4 字），否则人无法判断该不该批")
-    gid = "G-%d" % int(_now() * 1000)
+    """AI 只能登记 pending 申请（绝不激活）；批准仍须走 /api/grant/approve 或 actionRef 通道。"""
+    now = time.time()
+    gid = "G-" + uuid.uuid4().hex
+    payload = {"kind": "concurrency", "limit": int(lanes or 1), "purpose": str(purpose or ""),
+               "requested_by": str(requested_by or "AI"), "note": str(note or "")}
     rec = {
-        "schema": SCHEMA, "id": gid, "status": "pending",
-        "lanes": lanes, "ttl": ttl, "purpose": purpose,
-        "requested_by": str(requested_by or "AI"),
-        "requested_at": _iso(_now()),
-        "note": str(note or ""),
-        "approved_by": "", "approved_at": "", "expires_at": 0, "quote": "",
+        "schema": SCHEMA, "id": gid, "kind": "concurrency",
+        "payload": payload, "status": "pending", "used": False, "revoked": False,
+        "amount": 0, "used_amount": 0, "created_at": _iso(now),
+        "exp": now + max(60.0, float(ttl or 600)), "expires_at": _iso(now + max(60.0, float(ttl or 600))),
+        "source": "request_only",
     }
-    _write_json(_dir(target) / ("%s.json" % gid), rec)
-    _audit(target, {"event": "request", "id": gid, "lanes": lanes,
-                    "ttl": ttl, "purpose": purpose,
-                    "requested_by": rec["requested_by"]})
-    return {
-        "schema": "grant-request/v1", "ok": True, "id": gid, "status": "pending",
-        "lanes": lanes, "ttl": ttl, "purpose": purpose,
-        "ask_human": ("请把这条申请原样给用户确认；用户同意后由人执行："
-                      "body.py grant approve --id %s --by <人名> --quote \"<用户原话>\"" % gid),
-        "rule": "AI 不得自己执行 approve；没有人的原话就不要继续 burst",
-    }
-
-
-def add(target, lanes, ttl, by, quote, purpose="", note=""):
-    """人已经明确说"新增 N 路"时，代录人的原话（不是 AI 自批）。"""
-    lanes, ttl = _check_nums(lanes, ttl)
-    approver = _check_human(by)
-    quote = _check_quote(quote)
-    purpose = str(purpose or "").strip() or "人工口头批准"
-    now = _now()
-    gid = "G-%d" % int(now * 1000)
-    rec = {
-        "schema": SCHEMA, "id": gid, "status": "approved",
-        "lanes": lanes, "ttl": ttl, "purpose": purpose,
-        "requested_by": "human", "requested_at": _iso(now),
-        "approved_by": approver, "approved_at": _iso(now),
-        "expires_at": now + ttl, "quote": quote, "note": str(note or ""),
-        "mode": "human_direct",
-    }
-    _write_json(_dir(target) / ("%s.json" % gid), rec)
-    _sync_scope(target, rec)
-    _audit(target, {"event": "approve", "id": gid, "lanes": lanes,
-                    "expires_at": rec["expires_at"], "approved_by": approver,
-                    "quote": quote, "mode": "human_direct"})
-    return {"schema": "grant-add/v1", "ok": True, "grant": rec,
-            "expires_in": ttl}
-
-
-def approve(target, gid, by, quote):
-    approver = _check_human(by)
-    quote = _check_quote(quote)
-    path = _dir(target) / ("%s.json" % str(gid or "").strip())
-    rec = _load(path)
-    if not rec:
-        raise ValueError("找不到申请：%s；先 grant request 或 grant status" % gid)
-    if rec.get("status") != "pending":
-        raise ValueError("申请 %s 当前状态是 %s，不是 pending" % (gid, rec.get("status")))
-    now = _now()
-    rec.update({"status": "approved", "approved_by": approver,
-                "approved_at": _iso(now), "quote": quote,
-                "expires_at": now + int(rec.get("ttl") or 0),
-                "mode": "request_then_approve"})
-    _write_json(path, rec)
-    _sync_scope(target, rec)
-    _audit(target, {"event": "approve", "id": rec["id"],
-                    "lanes": rec["lanes"], "expires_at": rec["expires_at"],
-                    "approved_by": approver, "quote": quote,
-                    "mode": "request_then_approve"})
-    return {"schema": "grant-approve/v1", "ok": True, "grant": rec,
-            "expires_in": int(rec.get("ttl") or 0)}
-
-
-def revoke(target, gid="", by="", quote=""):
-    approver = _check_human(by)
-    quote = _check_quote(quote)
-    path = _dir(target) / ("%s.json" % str(gid or "").strip())
-    rec = _load(path)
-    if not rec:
-        raise ValueError("找不到授权：%s" % gid)
-    rec.update({"status": "revoked", "revoked_by": approver,
-                "revoked_at": _iso(_now()), "revoke_quote": quote})
-    _write_json(path, rec)
-    sp = _root(target) / "scope.json"
-    try:
-        scope = json.loads(sp.read_text(encoding="utf-8"))
-    except Exception:
-        scope = {}
-    scope.pop("concurrency_grant", None)
-    _write_json(sp, scope)
-    _audit(target, {"event": "revoke", "id": rec["id"], "revoked_by": approver,
-                    "quote": quote})
-    return {"schema": "grant-revoke/v1", "ok": True, "grant": rec}
+    with lock_grant_store(target):
+        doc = _load_store_unlocked(target)
+        doc["grants"].append(rec)
+        _save_store_unlocked(target, doc)
+    return {"schema": "grant-request/v1", "ok": True, "id": gid, "grant_id": gid, "status": "pending",
+            "ask_human": "请用户在仪表盘确认（/api/grant/approve）后生效；字符串 by/quote 不再构成审批"}
 
 
 def status(target):
-    rows = []
-    for p in sorted(_dir(target).glob("G-*.json")):
-        rec = _load(p)
-        if not rec:
-            continue
-        exp = float(rec.get("expires_at") or 0)
-        state = rec.get("status")
-        if state == "approved" and exp and exp < _now():
-            state = "expired"
-        rows.append({"id": rec.get("id"), "status": state,
-                     "lanes": rec.get("lanes"),
-                     "approved_by": rec.get("approved_by") or "",
-                     "expires_at": rec.get("expires_at") or 0,
-                     "purpose": rec.get("purpose") or ""})
-    active = [r for r in rows if r["status"] == "approved"]
-    pending = [r for r in rows if r["status"] == "pending"]
-    return {"schema": "grant-status/v1", "ok": True,
-            "active": active, "pending": pending,
-            "grants": rows,
-            "note": "pending 需要人批准；AI 只能 request，不能 approve"}
+    with lock_grant_store(target):
+        rows = copy.deepcopy(_load_store_unlocked(target)["grants"])
+    now = time.time()
+    for r in rows:
+        if r.get("status") == "active" and float(r.get("exp") or 0) < now:
+            r["status"] = "expired"
+    active = [r for r in rows if r.get("status") == "active"]
+    pending = [r for r in rows if r.get("status") == "pending"]
+    return {"schema": "grant-status/v1", "ok": True, "active": active, "pending": pending, "grants": rows}
+
+
+def list_grants(target):
+    return list(status(target).get("grants") or [])

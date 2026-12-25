@@ -61,8 +61,8 @@ python body.py --target T --role Leader init --scope host:port
 
 ### `body.py probe` → invalid choice
 
-发包不走 `body.py`，`probe.py` 也已彻底移除：直接用 curl / Python / 浏览器 / 技能脚本经项目 mproxy 访问目标，
-旁路自动采集并记账。所有请求必须加载项目 `proxy-env`（或 `capture.py run`）并带 `X-APF-Intent` / `X-APF-Attempt` / `X-APF-Fencing` 三头；缺头会被 mproxy 409 拒绝。
+发包不走 `body.py`，`旧直连脚本` 也已彻底移除：直接用 curl / Python / 浏览器 / 技能脚本经项目 mproxy 访问目标，
+旁路自动采集并记账。所有请求必须加载项目 `proxy-env`（或 `armament_exec 统一发包`）并带 `X-APF-Intent` / `X-APF-Attempt` / `X-APF-Fencing` 三头；缺头会被 mproxy 409 拒绝。
 
 ### 写回必须带 --agent
 
@@ -143,7 +143,7 @@ nonce 一次性。`must_run` 只能执行一次。
 | `KILL_SWITCH` | 被熔断 | 查 `AIPENTEST_KILL_SWITCH` 与 watchdog |
 | `CONSTRAINT` | 命中 MISSION 里的禁止行为 | 这是声明生效了，不是 bug |
 | `LAB` | 需要 lab 标记 | 真实目标不该带 `--lab` |
-| `DIRECT_HTTP` | 旧闸门提示绕过 probe.py | 历史诊断码；现在唯一发包出口是 mproxy 旁路，所有 HTTP 工具必须经代理（加载 `inventory/proxy-logs/proxy-env.ps1` 或 `capture.py run`），直连产生的响应不得作为 finding 证据；用 `capture.py doctor` 自检 |
+| `DIRECT_HTTP` | 旧闸门提示绕过 旧直连脚本 | 历史诊断码；现在唯一发包出口是 mproxy 旁路，所有 HTTP 工具必须经代理（加载 `inventory/proxy-logs/proxy-env.ps1` 或 `armament_exec 统一发包`），直连产生的响应不得作为 finding 证据；用 `capture.py doctor` 自检 |
 | `SELF_REVIEW` | 自己复核自己 | 起独立 Verifier |
 | `GOAL_LOCKED` | 目标已闭合 | 不要重复关 |
 | `REQUIRES_NOT_MET` | 测试类前置条件未满足（`write_auth/verifier/two_accounts`） | 按 `fix` 补前置；`idor` 的 GET/HEAD 只读对照可加 `--baseline` 暂免 `two_accounts`，写请求和确认型 IDOR 仍需双账号 |

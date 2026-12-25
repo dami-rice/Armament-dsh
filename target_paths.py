@@ -68,6 +68,9 @@ def resolve_target_arg(target=None, project=None):
     return runtime_env.resolve_target_arg(target=target, project=project)
 
 
+_RESOLVE_CACHE = {}
+
+
 def target_dir(target):
     # 读上下文内复用：一次快照里各模块会对同一 target 调几十次，
     # 每次 resolve()+workspace 校验在 Windows 上都很贵。
@@ -76,10 +79,18 @@ def target_dir(target):
     if hit is not read_context._MISSING:
         return hit
     p = _p(target)
-    try:
-        resolved = p.resolve()
-    except Exception as exc:
-        raise ValueError("TARGET_PATH_INVALID: %s (%s)" % (p, exc))
+    import os
+    rkey = (str(p), "" if p.is_absolute() else os.getcwd())
+    resolved = _RESOLVE_CACHE.get(rkey)
+    if resolved is None:
+        try:
+            resolved = p.resolve()
+        except Exception as exc:
+            raise ValueError("TARGET_PATH_INVALID: %s (%s)" % (p, exc))
+        if len(_RESOLVE_CACHE) > 2048:
+            _RESOLVE_CACHE.clear()
+        _RESOLVE_CACHE[rkey] = resolved
+    # 每次仍执行 workspace 边界校验（workspace_roots 内部已按 env 缓存，开销微秒级）。
     _check_workspace(resolved)
     read_context.put(key, p)
     return p

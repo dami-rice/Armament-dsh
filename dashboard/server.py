@@ -30,11 +30,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import fastjson
 import mimetypes
 import os
+import queue
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -67,6 +70,131 @@ _BUILD_LOCK = threading.Lock()
 _CONFIG = {"target": "", "workspace": "", "trash_dir": "", "extra_roots": []}
 _SHUTDOWN = threading.Event()
 _SNAP_CACHE = {}
+
+AUTH_PROTOCOL = 1
+_AUTH = {"ui_token": None, "bridge_key": None, "lease_key": None, "managed": False}
+_SESSIONS = {}
+_SESSIONS_LOCK = threading.Lock()
+_TOKEN_FILE_PATH = ""
+
+
+def _package_version():
+    try:
+        vf = _FRAMEWORK_ROOT / "VERSION"
+        if vf.is_file():
+            val = vf.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    try:
+        pkg = json.loads((_FRAMEWORK_ROOT / "package.json").read_text(encoding="utf-8"))
+        return str(pkg.get("version") or "0.0.0")
+    except Exception:
+        return "0.0.0"
+
+
+def _token_file_target():
+    if runtime_env is not None:
+        try:
+            return (Path(runtime_env.config_dir()) / "control" / "ui-token").resolve()
+        except Exception:
+            pass
+    base = Path(os.environ.get("APF_CONFIG_DIR") or (Path.home() / ".apf"))
+    return (base / "control" / "ui-token").resolve()
+
+
+def _write_ui_token_file(path, token):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(str(token) + "\n", encoding="utf-8")
+    try:
+        if os.name != "nt":
+            os.chmod(str(p), 0o600)
+        else:
+            import getpass
+            import subprocess
+            user = getpass.getuser()
+            subprocess.run(
+                ["icacls", str(p), "/inheritance:r", "/grant:r", "%s:F" % user],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except Exception:
+        pass
+
+
+def configure_auth(bundle=None):
+    """配置双层控制面密钥：有握手 bundle → managed=True；无握手 → 独立模式 managed=False。"""
+    global _TOKEN_FILE_PATH
+    with _SESSIONS_LOCK:
+        _SESSIONS.clear()
+    if isinstance(bundle, dict) and bundle.get("ui_token") and bundle.get("bridge_key"):
+        lease_key = str(bundle.get("lease_key") or "")
+        _AUTH.update({
+            "ui_token": str(bundle["ui_token"]),
+            "bridge_key": str(bundle["bridge_key"]),
+            "lease_key": lease_key,
+            "managed": True,
+        })
+        _TOKEN_FILE_PATH = str(_token_file_target())
+    else:
+        ui_token = secrets.token_urlsafe(32)
+        _AUTH.update({
+            "ui_token": ui_token,
+            "bridge_key": secrets.token_urlsafe(32),
+            "lease_key": secrets.token_hex(32),
+            "managed": False,
+        })
+        tf = _token_file_target()
+        _TOKEN_FILE_PATH = str(tf)
+        try:
+            _write_ui_token_file(tf, ui_token)
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write("[apf-dashboard] ui-token 文件写入失败：%s\n" % exc)
+    lease_key = _AUTH.get("lease_key") or ""
+    if lease_key:
+        try:
+            import graph as _graph_mod
+            if callable(getattr(_graph_mod, "set_lease_key", None)):
+                _graph_mod.set_lease_key(lease_key)
+        except Exception:
+            pass
+    return dict(_AUTH)
+
+
+def _read_stdin_handshake(timeout=5.0):
+    q = queue.Queue(maxsize=1)
+
+    def _reader():
+        try:
+            line = sys.stdin.readline() if sys.stdin is not None else ""
+            q.put(line or None)
+        except Exception:
+            try:
+                q.put(None)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    try:
+        line = q.get(timeout=timeout)
+    except Exception:
+        return None
+    if not line:
+        return None
+    try:
+        obj = json.loads(str(line).strip())
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _safe_eq(a, b):
+    sa = str(a or "")
+    sb = str(b or "")
+    if not sa or not sb:
+        return False
+    return hmac.compare_digest(sa.encode("utf-8"), sb.encode("utf-8"))
 
 _TRASH_META_NAME = ".trash-meta.json"
 _TRASH_AUDIT_NAME = "audit.jsonl"
@@ -292,10 +420,12 @@ def _snapshot_fingerprint(snap: dict) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-POST_ROUTES = ("/api/project/trash", "/api/project/restore",
+POST_ROUTES = ("/api/internal/actionref", "/api/grant/issue", "/api/grant/approve", "/api/grant/revoke",
+               "/api/project/trash", "/api/project/restore",
                "/api/project/purge", "/api/trash/empty", "/api/project/rename",
                "/api/intent/budget", "/api/intent/pause", "/api/worker/add",
                "/api/role/rotate", "/api/planner/remind", "/api/mission/update",
+               "/api/auth/session",
                "/api/dsh/claim", "/api/dsh/assign", "/api/dsh/attach", "/api/dsh/assignment",
                "/api/dsh/heartbeat", "/api/dsh/usage",
                "/api/dsh/record", "/api/dsh/finish", "/api/dsh/release",
@@ -303,19 +433,74 @@ POST_ROUTES = ("/api/project/trash", "/api/project/restore",
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "APFDashboard/0.3"
+    server_version = "APFDashboard/" + _package_version()
     protocol_version = "HTTP/1.1"
 
     # ------------------------------------------------------------------ 输出
+    def _drain_unread_body_before_reply(self, status: int):
+        """早拒（401/403/404/415 等在 _read_json_body 之前返回）先读尽 Content-Length 请求体再回包。
+
+        不读请求体就关连接触发 Windows TCP RST，覆盖已发出的 403（客户端收到 st=0 传输错误）；
+        keep-alive 下未读字节还会被当成下一条请求行解析导致连接挂死。仅在排干失败/超限时关连接。
+        """
+        try:
+            if getattr(self, "_apf_body_read", False):
+                return
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                if (self.headers.get("Transfer-Encoding") or "").strip():
+                    self.close_connection = True
+                return
+            try:
+                length = int(raw_len)
+            except Exception:
+                self.close_connection = True
+                return
+            if length <= 0:
+                self._apf_body_read = True
+                return
+            if length > _BODY_LIMIT:
+                self.close_connection = True
+                return
+            old_timeout = None
+            try:
+                old_timeout = self.connection.gettimeout()
+                self.connection.settimeout(0.25)
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(remaining)
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                if remaining == 0:
+                    self._apf_body_read = True
+                else:
+                    self.close_connection = True
+            except Exception:
+                self.close_connection = True
+            finally:
+                try:
+                    self.connection.settimeout(old_timeout)
+                except Exception:
+                    pass
+        except Exception:
+            self.close_connection = True
+
     def _send_bytes(self, body: bytes, status: int, content_type: str,
                     extra_headers: dict | None = None):
+        self._drain_unread_body_before_reply(status)
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            has_conn_hdr = any(str(k).lower() == "connection" for k in (extra_headers or {}))
+            if self.close_connection and not has_conn_hdr:
+                self.send_header("Connection", "close")
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Frame-Options", "DENY")
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -339,23 +524,111 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _error_json(self, status: int, code: str, message: str):
         self._json({"ok": False, "code": code, "error": message}, status=status)
 
+    # ------------------------------------------------------------------ 准入中间层
+    def _guard_request(self, method, path):
+        """Host / Origin / Sec-Fetch-Site → 桥接托管模式 → 凭证与权限矩阵。返回角色或 None。"""
+        host_hdr = str(self.headers.get("Host") or "").strip()
+        hlow = host_hdr.lower()
+        if hlow.startswith("["):
+            hname = hlow[1:].split("]", 1)[0]
+        else:
+            hname = hlow.split(":", 1)[0].strip()
+        if hname not in ("127.0.0.1", "localhost"):
+            self._error_json(403, "HOST_FORBIDDEN", "Host 不在回环白名单内（防 DNS Rebinding）")
+            return None
+
+        origin = str(self.headers.get("Origin") or "").strip()
+        if origin:
+            try:
+                ou = urlsplit(origin)
+                ok_origin = ou.scheme.lower() == "http" and ou.netloc.lower() == hlow
+            except Exception:
+                ok_origin = False
+            if not ok_origin:
+                self._error_json(403, "ORIGIN_FORBIDDEN", "Origin 必须与当前回环 Host 同源")
+                return None
+        sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs == "cross-site":
+            self._error_json(403, "CROSS_SITE_FORBIDDEN", "拒绝跨站请求")
+            return None
+
+        # 静态壳公开可读（文件本身不含任何 token/敏感数据）
+        if method == "GET" and (path in ("/", "/index.html") or path.startswith("/static/")):
+            return "public"
+
+        # 独立 CLI 模式下桥接接口一律 409（即便伪造头也不触碰图状态）
+        if path.startswith("/api/dsh/") and not _AUTH.get("managed"):
+            self._error_json(409, "BRIDGE_MANAGED_ONLY", "独立模式仪表盘不开放 DSH 桥接接口（BRIDGE_MANAGED_ONLY）")
+            return None
+
+        ui_conf = _AUTH.get("ui_token") or ""
+        br_conf = _AUTH.get("bridge_key") or ""
+        dash_tok = self.headers.get("X-APF-Dashboard-Token") or ""
+        br_tok = self.headers.get("X-APF-Bridge-Key") or ""
+        role = ""
+        if _safe_eq(br_tok, br_conf) or _safe_eq(dash_tok, br_conf):
+            role = "bridge"
+        elif _safe_eq(dash_tok, ui_conf):
+            role = "ui"
+
+        # SSE EventSource 无法自定义请求头：仅 /api/stream 允许 HttpOnly SameSite=Strict Cookie
+        if not role and method == "GET" and path == "/api/stream":
+            cookie = str(self.headers.get("Cookie") or "")
+            for part in cookie.split(";"):
+                part = part.strip()
+                if part.startswith("apf_sess="):
+                    sid = part[len("apf_sess="):].strip()
+                    with _SESSIONS_LOCK:
+                        srole = _SESSIONS.get(sid)
+                    if srole in ("ui", "bridge"):
+                        role = srole
+                    break
+
+        if method == "GET" and path == "/api/health":
+            return role or "public"
+
+        if not role:
+            self._error_json(401, "AUTH_REQUIRED", "需要有效的 X-APF-Dashboard-Token 访问令牌")
+            return None
+
+        if path.startswith("/api/dsh/") and role != "bridge":
+            self._error_json(403, "BRIDGE_KEY_REQUIRED", "内部桥接接口仅允许受管 DSH 桥接密钥调用")
+            return None
+        return role
+
+    def do_OPTIONS(self):  # noqa: N802
+        # 一律拒绝跨域预检，绝不返回 Access-Control-Allow-* 头
+        return self._error_json(403, "OPTIONS_FORBIDDEN", "cross-origin preflight disabled")
+
     # ------------------------------------------------------------------ 路由
     def do_GET(self):  # noqa: N802
         parsed = urlsplit(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query or "")
 
+        role = self._guard_request("GET", path)
+        if role is None:
+            return
+
         if path in ("/", "/index.html"):
             return self._serve_static("index.html")
         if path.startswith("/static/"):
             return self._serve_static(path[len("/static/"):])
         if path == "/api/health":
+            if role == "public":
+                return self._json({"ok": True, "service": "apf-dashboard",
+                                   "auth_protocol": AUTH_PROTOCOL,
+                                   "auth_required": True})
             return self._json({"ok": True, "service": "apf-dashboard",
-                               "version": "0.3.0", "readonly": False,
+                               "auth_protocol": AUTH_PROTOCOL, "auth_required": True,
+                               "version": _package_version(), "readonly": False,
+                               "managed": bool(_AUTH.get("managed")),
                                "manage": True,
                                "workspace": str(_CONFIG.get("workspace") or ""),
                                "target": str(_CONFIG.get("target") or ""),
                                "pid": os.getpid()})
+        if path == "/api/auth/check":
+            return self._json({"ok": True, "auth_protocol": AUTH_PROTOCOL, "role": role})
         if path == "/api/targets":
             return self._api_targets()
         if path == "/api/snapshot":
@@ -366,17 +639,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._api_storage(qs)
         if path == "/api/trash":
             return self._api_trash()
+        if path == "/api/grants":
+            t_g, err_g = self._resolve_target(qs)
+            if err_g:
+                return self._error_json(403, "TARGET_NOT_ALLOWED", err_g)
+            import grants as _grants
+            return self._json(_grants.status(t_g))
         return self._error_json(404, "NOT_FOUND", "unknown path: %s" % path)
 
     def do_POST(self):  # noqa: N802
         parsed = urlsplit(self.path)
         path = parsed.path
+        role = self._guard_request("POST", path)
+        if role is None:
+            return
         if path not in POST_ROUTES:
             return self._error_json(404, "NOT_FOUND", "unknown path: %s" % path)
+        # 先鉴权后 Content-Type：外部无 token 探测统一 401/403，合法 token 非 JSON 才 415
+        ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return self._error_json(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type 必须为 application/json")
         body, err = self._read_json_body()
         if err:
             status, code, message = err
             return self._error_json(status, code, message)
+        if path == "/api/auth/session":
+            sid = secrets.token_urlsafe(32)
+            with _SESSIONS_LOCK:
+                if len(_SESSIONS) >= 4096:
+                    for old_k in list(_SESSIONS.keys())[:1024]:
+                        _SESSIONS.pop(old_k, None)
+                _SESSIONS[sid] = role
+            return self._send_bytes(
+                fastjson.dumps_bytes({"ok": True}, ensure_ascii=False), 200,
+                "application/json; charset=utf-8",
+                extra_headers={"Set-Cookie": "apf_sess=%s; HttpOnly; SameSite=Strict; Path=/" % sid})
         if path == "/api/project/trash":
             return self._api_project_trash(body)
         if path == "/api/project/restore":
@@ -387,7 +684,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._api_trash_empty(body)
         if path == "/api/project/rename":
             return self._api_project_rename(body)
-        return self._api_control_action(path, body)
+        return self._api_control_action(path, body, role=role)
 
     def _read_json_body(self):
         """读取限制在 8KB 内的 JSON 对象请求体；返回 (obj, error_tuple)。"""
@@ -399,12 +696,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except Exception:
             return None, (400, "BAD_REQUEST", "Content-Length 非法")
         if length <= 0:
+            self._apf_body_read = True
             return None, (400, "BAD_REQUEST", "请求体为空")
         if length > _BODY_LIMIT:
             self.close_connection = True
             return None, (413, "PAYLOAD_TOO_LARGE", "请求体超过 8KB 限制")
         try:
             raw = self.rfile.read(length)
+            self._apf_body_read = True
         except Exception:
             return None, (400, "BAD_REQUEST", "读取请求体失败")
         try:
@@ -438,7 +737,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._resolve_target_path(str(raw))
         return self._resolve_target({})
 
-    def _api_control_action(self, path, body):
+    def _api_control_action(self, path, body, role="ui"):
         target, err = self._resolve_target_body(body)
         if err:
             return self._error_json(403, "TARGET_NOT_ALLOWED", err)
@@ -447,12 +746,66 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             return self._error_json(500, "ACTION_MODULE_ERROR", str(exc))
         try:
-            if path == "/api/intent/budget":
+            if path == "/api/internal/actionref":
+                import grants as _grants
+                if role != "bridge":
+                    return self._error_json(403, "BRIDGE_KEY_REQUIRED", "内部 actionRef 签发仅允许 bridge_key 调用")
+                client_ip = str((self.client_address or ("",))[0] or "")
+                if client_ip not in ("127.0.0.1", "::1", "localhost"):
+                    return self._error_json(403, "LOOPBACK_ONLY", "actionRef 签发仅允许本机回环调用")
+                pl = body.get("payload") if isinstance(body.get("payload"), dict) else {
+                    k: v for k, v in body.items() if k not in ("target", "t", "role")}
+                try:
+                    ttl_in = min(300.0, max(0.0, float(body.get("ttl", 300))))
+                except Exception:
+                    ttl_in = 300.0
+                ref = _grants.create_action_ref(pl, role="bridge", ttl=ttl_in, target=target)
+                return self._json({"ok": True, "actionRef": ref, "action_ref": ref, "exp_in": ttl_in})
+            elif path == "/api/grant/issue":
+                import grants as _grants
+                if role != "bridge":
+                    return self._error_json(403, "BRIDGE_KEY_REQUIRED", "actionRef 换领 Grant 仅允许 bridge_key 调用")
+                ref = str(body.get("actionRef") or body.get("action_ref") or "")
+                pl = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                cr = _grants.consume_action_ref(ref, pl, target=target)
+                if not cr.get("ok"):
+                    return self._json({"ok": False, "code": cr.get("code") or "ACTION_REF_INVALID",
+                                       "error": cr.get("message") or ""}, 403)
+                g = _grants.issue_grant(target, pl, source="action_ref", via_action_ref=ref,
+                                        ttl=body.get("ttl", 900))
+                return self._json({"ok": True, "grant_id": g["id"], "grant": g})
+            elif path == "/api/grant/approve":
+                import grants as _grants
+                if role != "ui":
+                    return self._error_json(403, "UI_TOKEN_REQUIRED", "人工审批仅允许 ui_token 同源会话调用")
+                if body.get("confirm") is not True:
+                    return self._error_json(400, "GRANT_CONFIRM_REQUIRED", "人工审批 Grant 必须显式 confirm:true")
+                pl = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                ref = _grants.create_action_ref(pl, role="ui", ttl=60, target=target)
+                cr = _grants.consume_action_ref(ref, pl, target=target)
+                if not cr.get("ok"):
+                    return self._json({"ok": False, "code": cr.get("code") or "ACTION_REF_INVALID",
+                                       "error": cr.get("message") or ""}, 403)
+                g = _grants.issue_grant(target, pl, source="ui_confirm", via_action_ref=ref,
+                                        ttl=body.get("ttl", 900))
+                return self._json({"ok": True, "grant_id": g["id"], "grant": g})
+            elif path == "/api/grant/revoke":
+                import grants as _grants
+                gid_rev = body.get("grant_id") or body.get("id") or ""
+                out = _grants.revoke(target, gid_rev)
+                return self._json(out)
+            elif path == "/api/intent/budget":
+                reason_in = str(body.get("reason") or "").strip()
+                if len(reason_in) < 4:
+                    return self._error_json(400, "BUDGET_REASON_REQUIRED", "追加预算必须填写不少于 4 个字符的理由")
+                if role == "ui" and body.get("confirm") is not True:
+                    return self._error_json(400, "BUDGET_CONFIRM_REQUIRED", "人工面板追加预算必须显式 confirm:true 确认")
                 out = actions.adjust_budget(
                     target, body.get("intent_id"),
                     extend=body.get("extend", 100),
                     reason=body.get("reason") or "用户从控制台追加",
-                    resume=bool(body.get("resume")))
+                    resume=bool(body.get("resume")),
+                    grant_id=body.get("grant_id") or body.get("grantId") or "")
             elif path == "/api/intent/pause":
                 out = actions.pause_intent(
                     target, body.get("intent_id"),
@@ -469,7 +822,114 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     target, message=body.get("message") or "",
                     kind=body.get("kind") or "remind")
             elif path == "/api/mission/update":
-                out = actions.update_mission(target, body.get("mission") or body)
+                import copy as _copy
+                import scope_schema as _ss
+                import grants as _grants
+                m_in = dict(body.get("mission")) if isinstance(body.get("mission"), dict) else dict(body)
+                scope_cur = {}
+                try:
+                    scope_cur = json.loads((Path(target) / "scope.json").read_text(encoding="utf-8")) or {}
+                except Exception:
+                    scope_cur = {}
+                if not isinstance(scope_cur, dict):
+                    return self._error_json(403, "SCOPE_INVALID", "scope.json 非对象")
+                cur_c = _ss.as_canonical_scope(scope_cur)
+
+                s_req = {}
+                if isinstance(body.get("scope"), dict):
+                    s_req.update(body["scope"])
+                for _sk in ("hosts", "endpoints", "allowed_methods", "allow_methods",
+                            "host_policies", "exclude_paths", "include_paths", "subdomains"):
+                    if _sk in m_in:
+                        s_req[_sk] = m_in.get(_sk)
+
+                cand_c = cur_c
+                if s_req:
+                    gm_new = cur_c["allowed_methods"]
+                    if "allowed_methods" in s_req or "allow_methods" in s_req:
+                        raw_gm = s_req.get("allowed_methods", s_req.get("allow_methods"))
+                        if isinstance(raw_gm, str):
+                            raw_gm = [raw_gm]
+                        gm_new = [str(x).strip().upper() for x in (raw_gm or []) if str(x).strip()]
+
+                    legacy_in = {
+                        "version": cur_c.get("version", 1),
+                        "scheme": cur_c.get("default_scheme") or cur_c.get("scheme") or "http",
+                        "allowed_methods": gm_new,
+                        "host_policies": s_req.get("host_policies", scope_cur.get("host_policies") or {}),
+                        "hosts": s_req.get("hosts", []),
+                    }
+                    if "hosts" not in s_req:
+                        # 由当前 endpoints 还原 host:port 列表交给迁移器
+                        lview = _ss.legacy_view_for_target_scope(cur_c)
+                        legacy_in["hosts"] = lview.get("hosts") or []
+                        legacy_in["scheme_by_host"] = lview.get("scheme_by_host") or {}
+                    migrated = _ss.migrate_scope_to_v4(legacy_in)
+                    if isinstance(s_req.get("endpoints"), list) and s_req["endpoints"]:
+                        spec_in = {"endpoints": s_req["endpoints"], "allowed_methods": gm_new}
+                        spec_norm = _ss.normalize_intent_scope_spec(spec_in, cur_c)
+                        cand_eps = spec_norm["endpoints"]
+                    else:
+                        cand_eps = migrated["endpoints"]
+                        if "allowed_methods" in s_req or "allow_methods" in s_req:
+                            # 端点未显式指定 allowed_methods 时随全局 allowed_methods 继承调整
+                            for _e in cand_eps:
+                                _e.pop("allowed_methods", None)
+                    if "include_paths" in s_req or "exclude_paths" in s_req:
+                        for _e in cand_eps:
+                            if "include_paths" in s_req and s_req["include_paths"]:
+                                _e["include_paths"] = s_req["include_paths"]
+                            if "exclude_paths" in s_req:
+                                _e["exclude_paths"] = s_req["exclude_paths"]
+                    if "subdomains" in s_req:
+                        for _e in cand_eps:
+                            _e["subdomains"] = bool(s_req["subdomains"])
+                    cand_doc = {
+                        "schema_version": "scope/v4",
+                        "version": int(cur_c.get("version", 1)),
+                        "allowed_methods": gm_new,
+                        "endpoints": cand_eps,
+                        "kill_switch": bool(cur_c.get("kill_switch", False)),
+                    }
+                    cand_c = _ss.normalize_scope(cand_doc)
+
+                # 从交给 actions.update_mission 的字典中剥离所有 scope/审批字段，防止二次覆盖
+                for _pk in ("hosts", "endpoints", "allowed_methods", "allow_methods", "host_policies",
+                            "exclude_paths", "include_paths", "subdomains", "scope", "target", "t",
+                            "actionRef", "action_ref", "payload", "confirm", "reason"):
+                    m_in.pop(_pk, None)
+
+                if cand_c != cur_c:
+                    # 收紧（cand ⊆ cur）直接放行；放宽必须消费一次性 actionRef
+                    is_tighten = _ss.is_subset(cand_c, cur_c)
+                    if not is_tighten:
+                        ref_sc = str(body.get("actionRef") or body.get("action_ref") or "")
+                        if not ref_sc:
+                            return self._json({"ok": False, "code": "SCOPE_CHANGE_NEEDS_GRANT",
+                                               "error": "放宽授权范围必须携带一次性 actionRef 或经人工确认签发 Scope Grant"}, 403)
+                        pl_check = body.get("payload") if isinstance(body.get("payload"), dict) else {
+                            "kind": "scope_relax", "allowed_methods": cand_c["allowed_methods"],
+                            "endpoints": cand_c["endpoints"]}
+                        cr_sc = _grants.consume_action_ref(ref_sc, pl_check, target=target)
+                        if not cr_sc.get("ok"):
+                            return self._json({"ok": False, "code": cr_sc.get("code") or "ACTION_REF_INVALID",
+                                               "error": cr_sc.get("message") or ""}, 403)
+                    to_write = dict(cand_c, version=int(cur_c.get("version", 1)) + 1)
+                    written = _ss.sign_and_write_scope(target, to_write)
+                    out_scope = {"schema": "dashboard-mission-scope/v1", "ok": True,
+                                 "action": "mission_update", "scope_updated": True,
+                                 "version": written.get("version"), "scope": written,
+                                 "tightened": bool(is_tighten)}
+                    if any(k in m_in for k in ("goals", "forbidden", "notes")):
+                        m_out = actions.update_mission(target, m_in)
+                        if isinstance(m_out, dict):
+                            out_scope["mission"] = m_out
+                    out = out_scope
+                elif any(k in m_in for k in ("goals", "forbidden", "notes")):
+                    out = actions.update_mission(target, m_in)
+                else:
+                    return self._json({"ok": True, "action": "mission_update", "unchanged": True,
+                                       "message": "范围字段未变更，无其它可更新字段"})
             elif path == "/api/dsh/claim":
                 out = actions.dsh_claim(
                     target, body.get("intent_id"), body.get("agent"),
@@ -478,7 +938,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 out = actions.dsh_assign(
                     target, body.get("intent_id"), planner=body.get("planner") or "",
                     request_id=body.get("request_id") or "",
-                    worker_hint=body.get("worker_hint") or "")
+                    worker_hint=body.get("worker_hint") or "",
+                    intent_scope=body.get("intent_scope"))
             elif path == "/api/dsh/attach":
                 out = actions.dsh_attach(
                     target, body.get("intent_id"), body.get("assignment_id"),
@@ -505,13 +966,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     note=body.get("note") or "",
                     attempt_id=body.get("attempt_id") or "")
             elif path == "/api/dsh/record":
+                iid_rec = str(body.get("intent_id") or "").strip()
+                if not iid_rec:
+                    return self._error_json(400, "INTENT_REQUIRED", "桥接回写 record 必须携带非空 intent_id")
+                try:
+                    import graph as _graph_mod
+                    _nodes = _graph_mod.load(target)
+                    if not isinstance(_nodes, dict) or iid_rec not in _nodes or (_nodes[iid_rec] or {}).get("kind") != "intent":
+                        return self._error_json(400, "INTENT_NOT_FOUND", "record 的 intent_id 不存在或不是 intent 节点")
+                except Exception as exc:  # noqa: BLE001
+                    return self._error_json(400, "INTENT_VALIDATE_FAILED", "校验 intent_id 失败：%s" % exc)
                 out = actions.dsh_record(
-                    target, body.get("intent_id"), body.get("agent"),
+                    target, iid_rec, body.get("agent"),
                     kind=body.get("kind") or "evidence",
                     payload=body.get("payload") or {},
                     related_intent_id=body.get("related_intent_id") or "",
                     force_new_finding=bool(body.get("force_new_finding")),
                     agent_pid=body.get("agent_pid"))
+                if isinstance(out, dict):
+                    out["origin"] = "dsh-bridge"
             elif path == "/api/dsh/standard":
                 out = actions.dsh_standard(
                     target, action=body.get("action") or "show",
@@ -539,6 +1012,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 _SNAP_CACHE.clear()
             return self._json(out)
         except ValueError as exc:
+            exc_code = str(getattr(exc, "code", "") or "")
+            if exc_code == "INTENT_SCOPE_NOT_SUBSET":
+                return self._json({"ok": False, "code": "INTENT_SCOPE_NOT_SUBSET",
+                                   "error": str(exc),
+                                   "offending": getattr(exc, "offending", [])}, 400)
+            if exc_code.startswith("GRANT_") or exc_code.startswith("ACTION_REF_"):
+                return self._json({"ok": False, "code": exc_code, "error": str(exc)},
+                                  int(getattr(exc, "status", 403) or 403))
             return self._error_json(400, "ACTION_REJECTED", str(exc))
         except Exception as exc:  # noqa: BLE001
             return self._error_json(500, "ACTION_ERROR", str(exc))
@@ -658,6 +1139,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Frame-Options", "DENY")
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -962,6 +1445,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _api_trash_empty(self, body):
         """清空回收站内全部项目目录与旁路元数据，保留 audit.jsonl。"""
+        if not isinstance(body, dict) or body.get("confirm") != "EMPTY_TRASH":
+            return self._error_json(400, "TRASH_EMPTY_CONFIRM_REQUIRED", "清空回收站必须显式传 confirm='EMPTY_TRASH'")
         ws = _effective_workspace()
         td = _get_trash_dir()
         if ws is None or td is None or td == ws or not _is_within_path(td, ws):
@@ -1102,6 +1587,8 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=(
         runtime_env.dashboard_port() if runtime_env else 8799), help="本地端口（默认 8799）")
     ap.add_argument("--open", action="store_true", help="启动后自动打开默认浏览器")
+    ap.add_argument("--stdio-keys", action="store_true",
+                    help="从 stdin 首行读取 {bridge_key, ui_token, lease_key} 握手 JSON（兼容显式开关）")
     args = ap.parse_args(argv)
 
     raw_target = str(args.target or os.environ.get("APF_TARGET") or "").strip()
@@ -1150,16 +1637,23 @@ def main(argv=None):
     _SHUTDOWN.clear()
     _SNAP_CACHE.clear()
 
+    # 先完成 stdin 钥匙握手（5s 超时保护，超时/EOF 降级独立模式），再开始监听端口
+    _handshake = _read_stdin_handshake(timeout=5.0)
+    configure_auth(_handshake)
+
     httpd = ThreadingHTTPServer(("127.0.0.1", int(args.port)), DashboardHandler)
     httpd.daemon_threads = True
     url = "http://127.0.0.1:%d/" % int(args.port)
-    print("APF Dashboard V3 (full access; trash + purge + rename) -> %s" % url)
-    print("target: %s" % (target or "(none)"))
-    print("workspace: %s" % (workspace or "(none)"))
-    print("trash: %s" % trash_dir)
+    print("APF Dashboard V3 (auth-protocol=1; trash + purge + rename) -> %s" % url, flush=True)
+    print("managed=%s" % _AUTH.get("managed"), flush=True)
+    print("target: %s" % (target or "(none)"), flush=True)
+    print("workspace: %s" % (workspace or "(none)"), flush=True)
+    print("trash: %s" % trash_dir, flush=True)
+    print("令牌文件位置：%s" % (_TOKEN_FILE_PATH or str(_token_file_target())), flush=True)
     if args.open:
+        _open_url = url + "#token=" + str(_AUTH.get("ui_token") or "")
         try:
-            threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+            threading.Timer(0.4, lambda: webbrowser.open(_open_url)).start()
         except Exception:
             pass
 

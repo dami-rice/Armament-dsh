@@ -38,6 +38,7 @@ SENSITIVE_HEADERS = {
     "cookie", "set-cookie", "authorization", "proxy-authorization",
     "www-authenticate", "proxy-authenticate", "x-api-key", "x-token",
     "x-auth-token", "x-csrf-token", "x-xsrf-token",
+    "x-apf-session-ticket", "x-apf-bridge-key", "x-apf-fencing",
 }
 TEXT_CONTENT_HINTS = (
     "text/", "json", "xml", "javascript", "ecmascript", "x-www-form-urlencoded",
@@ -50,13 +51,26 @@ def now_iso():
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
+_FSYNC_STATS = {}
+_FSYNC_EVERY_LINES = 50
+_FSYNC_EVERY_SECONDS = 0.2
+
+
 def append_jsonl(path, row):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
         fh.write(fastjson.dumps(row, ensure_ascii=False) + "\n")
         fh.flush()
-        os.fsync(fh.fileno())
+        # 任务卡 1-8：普通流量索引按行 flush（OS 立即可读、句柄随 with 关闭），
+        # fsync 收敛为每 50 行或距上次 0.2s 才做一次，避免每条流量阻塞磁盘 fsync。
+        key = str(path.resolve())
+        st = _FSYNC_STATS.setdefault(key, {"n": 0, "ts": 0.0})
+        st["n"] += 1
+        now = time.monotonic()
+        if (st["n"] % _FSYNC_EVERY_LINES == 0) or (now - float(st["ts"]) >= _FSYNC_EVERY_SECONDS):
+            st["ts"] = now
+            os.fsync(fh.fileno())
 
 
 def read_jsonl(path):

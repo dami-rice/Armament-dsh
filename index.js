@@ -271,7 +271,7 @@ export function apply(ctx, config = {}) {
           return
         }
         if (action === 'apply') {
-          sendJson(res, 200, await updater.startApply())
+          sendJson(res, 200, await updater.startApply({ allowLocalOverwrite: body.allowLocalOverwrite === true }))
           return
         }
         sendJson(res, 400, { ok: false, error: 'INVALID_PARAMS', message: 'action 仅支持 check 或 apply' })

@@ -1,0 +1,38 @@
+{
+  "schema": "apf-runtime-lock/v1",
+  "platform": "win32-x64",
+  "generated_at": "2026-12-24T13:50:01Z",
+  "hash_note": "SHA256 均由真实下载完整安装包计算；镜像 URL 与官方 URL 指向同一字节文件，安装时逐源尝试并强制校验 SHA256。",
+  "python": {
+    "version": "3.13.14",
+    "url": "https://www.python.org/ftp/python/3.13.14/python-3.13.14-embed-amd64.zip",
+    "mirror_urls": [
+      "https://mirrors.huaweicloud.com/python/3.13.14/python-3.13.14-embed-amd64.zip"
+    ],
+    "filename": "python-3.13.14-embed-amd64.zip",
+    "sha256": "90b4e5b9898b72d744650524bff92377c367f44bd5fbd09e3148656c080ad907",
+    "size_bytes": 10964839
+  },
+  "get_pip": {
+    "commit": "9edf34e63c97ae4e17aa160eee12e31269daa4b4",
+    "url": "https://bootstrap.pypa.io/get-pip.py",
+    "immutable_source_url": "https://raw.githubusercontent.com/pypa/get-pip/9edf34e63c97ae4e17aa160eee12e31269daa4b4/public/get-pip.py",
+    "mirror_urls": [
+      "https://gh-proxy.com/https://raw.githubusercontent.com/pypa/get-pip/9edf34e63c97ae4e17aa160eee12e31269daa4b4/public/get-pip.py"
+    ],
+    "filename": "get-pip.py",
+    "sha256": "5e94c07a6edd97b0253953e677990add4f01a9ae5a56ee3ff00fbfa17156985f",
+    "size_bytes": 2397416
+  },
+  "mingit": {
+    "release_tag": "v2.56.1.windows.2",
+    "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+    "mirror_urls": [
+      "https://registry.npmmirror.com/-/binary/git-for-windows/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+      "https://mirrors.tuna.tsinghua.edu.cn/github-release/git-for-windows/git/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip"
+    ],
+    "filename": "MinGit-2.56.1.2-64-bit.zip",
+    "sha256": "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28",
+    "size_bytes": 52686313
+  }
+}

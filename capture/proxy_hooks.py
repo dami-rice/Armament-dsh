@@ -163,12 +163,37 @@ def _read_json(path, default=None):
         return default
 
 
-def _write_json(path, obj):
+def _atomic_write_text(path, text, mode="w", encoding="utf-8"):
+    import tempfile
+    import time as _t
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, mode, encoding=encoding, newline="") as fh:
+            fh.write(text)
+            fh.flush()
+        last_exc = None
+        for _ in range(25):
+            try:
+                os.replace(str(tmp_path), str(path))
+                return
+            except OSError as exc:
+                last_exc = exc
+                _t.sleep(0.005)
+        if last_exc is not None:
+            raise last_exc
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
+
+def _write_json(path, obj):
+    _atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _replace_block(text, begin, end, block):
@@ -240,15 +265,15 @@ def write_env_files(root, state):
     env_lines = ["# APF capture proxy env (managed by capture.py; source or dot-source this file)"]
     for k, v in env.items():
         env_lines.append("export %s='%s'" % (k, str(v).replace("'", "'\"'\"'")))
-    (log_dir / "proxy.env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+    _atomic_write_text(log_dir / "proxy.env", "\n".join(env_lines) + "\n", encoding="utf-8")
     ps_lines = ["# APF capture proxy env (PowerShell; dot-source this file)"]
     for k, v in env.items():
         ps_lines.append("$env:%s = '%s'" % (k, str(v).replace("'", "''")))
-    (log_dir / "proxy-env.ps1").write_text("\n".join(ps_lines) + "\n", encoding="utf-8")
+    _atomic_write_text(log_dir / "proxy-env.ps1", "\n".join(ps_lines) + "\n", encoding="utf-8")
     cmd_lines = ["@echo off", "rem APF capture proxy env (call this file before tools)"]
     for k, v in env.items():
         cmd_lines.append('set "%s=%s"' % (k, v))
-    (log_dir / "proxy-env.cmd").write_text("\r\n".join(cmd_lines) + "\r\n", encoding="utf-8")
+    _atomic_write_text(log_dir / "proxy-env.cmd", "\r\n".join(cmd_lines) + "\r\n", encoding="utf-8")
     return {"env": str(log_dir / "proxy.env"),
             "ps1": str(log_dir / "proxy-env.ps1"),
             "cmd": str(log_dir / "proxy-env.cmd")}
@@ -611,20 +636,20 @@ def _pac_text(hosts, host="127.0.0.1", port=18080, states=None):
             if not h:
                 continue
             if h == "*":
-                rules.append("  return \"PROXY %s:%d; DIRECT\";" % (sh, sp))
+                rules.append("  return \"PROXY %s:%d\";" % (sh, sp))
                 continue
             if "*" in h:
                 import re as _re
                 suffix = h.replace("*.", "")
                 rx = r"^(.+\\.)?" + _re.escape(suffix).replace(r"\*", "[^.]+") + r"$"
-                rules.append("  if (/%s/i.test(host)) return \"PROXY %s:%d; DIRECT\";" % (
+                rules.append("  if (/%s/i.test(host)) return \"PROXY %s:%d\";" % (
                     rx.replace("/", r"\/"), sh, sp))
             else:
                 esc = h.replace('"', '\\"')
-                rules.append('  if (host === "%s" || dnsDomainIs(host, ".%s")) return "PROXY %s:%d; DIRECT";'
+                rules.append('  if (host === "%s" || dnsDomainIs(host, ".%s")) return "PROXY %s:%d";'
                              % (esc, esc, sh, sp))
     if not rules:
-        rules = ['  return "PROXY %s:%d; DIRECT";' % (host, port)]
+        rules = ['  return "PROXY %s:%d";' % (host, port)]
     return ("// APF capture proxy PAC (managed; capture.py stop removes registry setting)\n"
             "function FindProxyForURL(url, host) {\n"
             "  host = String(host || \"\").toLowerCase();\n"
@@ -642,55 +667,140 @@ def _win_refresh():
         pass
 
 
-def _win_backup_and_set_pac(pac_uri):
+def _winreg_mod(reg=None):
+    if reg is not None:
+        return reg
     import winreg
+    return winreg
+
+
+def _reg_query(key, name, reg):
+    try:
+        val, typ = reg.QueryValueEx(key, name)
+        return True, val, typ
+    except FileNotFoundError:
+        return False, None, None
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in (2, None):
+            return False, None, None
+        raise
+
+
+def _reg_is_loopback_url(val):
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(str(val or "").strip())
+        host = (u.hostname or "").lower()
+        return u.scheme in ("http", "https", "file") and host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def _win_backup_and_set_pac(pac_uri, reg=None):
+    r = _winreg_mod(reg)
     key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0,
-                        winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
-        names = ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")
-        backup = _read_json(BACKUP_PATH, None)
-        if not isinstance(backup, dict) or "original" not in backup:
-            original = {}
-            for n in names:
-                try:
-                    val, typ = winreg.QueryValueEx(key, n)
-                    original[n] = {"exists": True, "value": val, "type": typ}
-                except FileNotFoundError:
-                    original[n] = {"exists": False}
-            backup = {"original": original, "ca_thumbprints": []}
-            _write_json(BACKUP_PATH, backup)
-        winreg.SetValueEx(key, "AutoConfigURL", 0, winreg.REG_SZ, pac_uri)
+    names = ("AutoConfigURL", "ProxyEnable", "ProxyServer", "ProxyOverride")
+    old_backup = _read_json(BACKUP_PATH, None)
+    if not isinstance(old_backup, dict):
+        old_backup = {}
+    items = {}
+    with r.OpenKey(r.HKEY_CURRENT_USER, key_path, 0,
+                   r.KEY_READ | r.KEY_SET_VALUE) as key:
+        for n in names:
+            exists, val, typ = _reg_query(key, n, r)
+            prev = {"exists": bool(exists)}
+            if exists:
+                prev["value"] = val
+                prev["type"] = typ
+            # APF 只改 AutoConfigURL 与 ProxyEnable；其余字段 applied 记录当前值用于精确比对
+            if n == "AutoConfigURL":
+                applied = pac_uri
+            elif n == "ProxyEnable":
+                applied = 0
+            else:
+                applied = val if exists else None
+            items[n] = {"previous": prev, "applied": applied}
+        r.SetValueEx(key, "AutoConfigURL", 0, r.REG_SZ, pac_uri)
         try:
-            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+            r.SetValueEx(key, "ProxyEnable", 0, r.REG_DWORD, 0)
         except Exception:
             pass
+    backup = {
+        "version": 2,
+        "items": items,
+        "pac_uri": pac_uri,
+        "cert_thumbprints": list(old_backup.get("cert_thumbprints") or []),
+        "ca_thumbprints": list(old_backup.get("ca_thumbprints") or []),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    _write_json(BACKUP_PATH, backup)
     _win_refresh()
     return {"ok": True, "pac_uri": pac_uri,
-            "backup": {k: v for k, v in (backup.get("original") or {}).items()}}
+            "version": 2,
+            "backup": {k: v.get("previous") for k, v in items.items()}}
 
 
-def _win_restore_proxy():
-    import winreg
+def _win_restore_proxy(reg=None):
+    r = _winreg_mod(reg)
     backup = _read_json(BACKUP_PATH, None)
     if not isinstance(backup, dict):
-        return {"ok": True, "restored": False}
+        return {"ok": True, "restored": False, "skipped": []}
     key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+    restored_fields = []
+    skipped = []
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0,
-                            winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
-            for n, info in (backup.get("original") or {}).items():
-                if info.get("exists"):
-                    typ = info.get("type") or winreg.REG_SZ
-                    winreg.SetValueEx(key, n, 0, typ, info.get("value"))
-                else:
-                    try:
-                        winreg.DeleteValue(key, n)
-                    except FileNotFoundError:
-                        pass
+        with r.OpenKey(r.HKEY_CURRENT_USER, key_path, 0,
+                       r.KEY_READ | r.KEY_SET_VALUE) as key:
+            if backup.get("version") == 2 and isinstance(backup.get("items"), dict):
+                for n, item in backup["items"].items():
+                    if not isinstance(item, dict) or "applied" not in item:
+                        skipped.append({"field": n, "code": "SKIPPED_NO_APPLIED",
+                                        "reason": "SKIPPED_NO_APPLIED"})
+                        continue
+                    applied = item.get("applied")
+                    exists_cur, cur_val, _cur_typ = _reg_query(key, n, r)
+                    matches = (cur_val == applied) if (exists_cur or applied is not None) else True
+                    if not exists_cur and applied is None:
+                        matches = True
+                    if not matches:
+                        skipped.append({
+                            "field": n, "code": "SKIPPED_USER_MODIFIED",
+                            "reason": "SKIPPED_USER_MODIFIED",
+                            "current": cur_val if exists_cur else None,
+                            "applied": applied,
+                        })
+                        continue
+                    prev = item.get("previous") or {}
+                    if prev.get("exists"):
+                        val = prev.get("value")
+                        typ = prev.get("type") or (r.REG_DWORD if isinstance(val, int) else r.REG_SZ)
+                        r.SetValueEx(key, n, 0, typ, val)
+                    else:
+                        try:
+                            r.DeleteValue(key, n)
+                        except FileNotFoundError:
+                            pass
+                    restored_fields.append(n)
+            else:
+                # 旧格式备份（无 version:2 / applied 佐证）：绝不写 ProxyServer / ProxyEnable，
+                # 仅当当前 AutoConfigURL 恰为备份里记录的 loopback PAC 时清除它。
+                orig = (backup.get("original") or {}).get("AutoConfigURL") or {}
+                if orig.get("exists"):
+                    orig_val = str(orig.get("value") or "")
+                    exists_cur, cur_val, _ = _reg_query(key, "AutoConfigURL", r)
+                    if exists_cur and _reg_is_loopback_url(orig_val) and cur_val == orig_val:
+                        try:
+                            r.DeleteValue(key, "AutoConfigURL")
+                            restored_fields.append("AutoConfigURL")
+                        except FileNotFoundError:
+                            pass
+                skipped.append({"field": "ProxyServer", "code": "SKIPPED_LEGACY_NO_APPLIED",
+                                "reason": "SKIPPED_LEGACY_NO_APPLIED"})
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": str(exc), "skipped": skipped}
     _win_refresh()
-    return {"ok": True, "restored": True}
+    return {"ok": True, "restored": True,
+            "restored_fields": restored_fields, "skipped": skipped}
 
 
 def _cert_thumbprint(pem_path):
@@ -734,6 +844,10 @@ def install_windows_proxy(state, hosts):
                 if thumb not in thumbs:
                     thumbs.append(thumb)
                 backup["ca_thumbprints"] = thumbs
+                cthumbs = list(backup.get("cert_thumbprints") or [])
+                if thumb not in cthumbs:
+                    cthumbs.append(thumb)
+                backup["cert_thumbprints"] = cthumbs
                 _write_json(BACKUP_PATH, backup)
             out["ca_installed"] = r.returncode == 0
         else:
@@ -744,12 +858,18 @@ def install_windows_proxy(state, hosts):
     return out
 
 
-def uninstall_windows_proxy():
+def uninstall_windows_proxy(reg=None):
     if sys.platform != "win32":
         return {"ok": True, "skipped": "non-windows"}
     out = {}
     backup = _read_json(BACKUP_PATH, {}) or {}
-    for thumb in backup.get("ca_thumbprints") or []:
+    thumbs = []
+    for key_name in ("cert_thumbprints", "ca_thumbprints"):
+        for t in backup.get(key_name) or []:
+            s = str(t or "").strip()
+            if s and s not in thumbs:
+                thumbs.append(s)
+    for thumb in thumbs:
         try:
             r = subprocess.run(["certutil", "-user", "-delstore", "Root", str(thumb)],
                                capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -757,7 +877,7 @@ def uninstall_windows_proxy():
             out.setdefault("ca_remove", []).append({"thumb": thumb, "rc": r.returncode})
         except Exception as exc:
             out.setdefault("ca_remove", []).append({"thumb": thumb, "error": str(exc)})
-    out["registry"] = _win_restore_proxy()
+    out["registry"] = _win_restore_proxy(reg=reg)
     try:
         if BACKUP_PATH.exists():
             BACKUP_PATH.unlink()
@@ -784,17 +904,172 @@ def _registry_path(root):
     return PROXY_REGISTRY_DIR / ("%s.json" % key)
 
 
-def registry_states():
-    """返回所有仍登记在册的项目级 active 代理（按 updated_at 排序）。"""
-    out = []
+def _process_registry_path(root):
+    key = hashlib.sha1(_norm_target(root).encode("utf-8", errors="replace")).hexdigest()[:16]
+    return Path(HOME_APF) / "active-proxies" / ("%s.json" % key)
+
+
+def register_process(target, state=None):
+    """只登记本项目 mproxy 进程条目到 ~/.apf/active-proxies/<hash>.json。
+
+    纯本地进程登记：绝不写全局 active-proxy.json、绝不刷新 PAC、绝不改注册表、
+    绝不安装 sitecustomize/curl/Windows 系统钩子（无副作用，适合默认启动路径）。
+    """
+    root = Path(target).resolve()
+    p = _process_registry_path(root)
+    st = dict(state or {}) if isinstance(state, dict) else {}
+    entry = dict(st)
+    entry.update({
+        "schema": "apf-process-proxy/v1",
+        "target": str(root),
+        "host": st.get("host") or "127.0.0.1",
+        "port": int(st.get("port") or 0),
+        "pid": st.get("pid") or 0,
+        "registered_pid": os.getpid(),
+        "process_only": True,
+        "registered_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    })
+    entry["proxy_url"] = st.get("proxy_url") or (
+        "http://%s:%d" % (entry["host"], entry["port"]) if entry["port"] else "")
+    _write_json(p, entry)
+    return {"ok": True, "path": str(p), "entry": entry}
+
+
+def unregister_process(target):
+    """只删除本 target 对应的 active-proxies 进程登记文件，无任何系统/PAC 副作用。"""
+    root = Path(target).resolve()
+    p = _process_registry_path(root)
+    removed = False
     try:
-        if PROXY_REGISTRY_DIR.is_dir():
-            for p in sorted(PROXY_REGISTRY_DIR.glob("*.json")):
-                data = _read_json(p, {}) or {}
-                if isinstance(data, dict) and data.get("target") and int(data.get("port") or 0) > 0:
-                    out.append(data)
-    except Exception:
+        if p.exists():
+            p.unlink()
+            removed = True
+    except OSError:
         pass
+    return {"ok": True, "path": str(p), "removed": removed}
+
+
+def _pid_alive_local(pid):
+    """只读探测 PID 是否存活（Windows 用 OpenProcess + GetExitCodeProcess，绝不向进程发信号）。"""
+    try:
+        pid = int(pid or 0)
+    except Exception:
+        return False
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return False
+            try:
+                code = wintypes.DWORD(0)
+                ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+                return bool(ok and int(code.value) == 259)  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _batch_cmdlines_win32(pids):
+    """一次 PowerShell 批量读取候选 PID 的 CommandLine（只读查询）；失败返回 None 降级为仅按 PID 判断。"""
+    if not pids:
+        return {}
+    try:
+        ps = (
+            "$pids = @(%s); "
+            "$list = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+            "Where-Object { $pids -contains $_.ProcessId } | "
+            "ForEach-Object { @{ pid = [int]$_.ProcessId; cmd = [string]$_.CommandLine } }); "
+            "ConvertTo-Json -InputObject $list -Compress"
+        ) % (", ".join(str(int(p)) for p in pids))
+        kw = {}
+        if sys.platform == "win32":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=8, **kw)
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return None
+        raw = json.loads(r.stdout)
+        items = raw if isinstance(raw, list) else [raw]
+        out = {}
+        for it in items:
+            if isinstance(it, dict) and it.get("pid") is not None:
+                out[int(it["pid"])] = str(it.get("cmd") or "")
+        return out
+    except Exception:
+        return None
+
+
+def registry_states():
+    """返回在册且属主 mitmdump 进程仍存活的项目级 active 代理；死 PID 清其注册文件，不杀任何进程。
+
+    若仍有其它项目活代理存活，保持其注册文件与 PAC/系统钩子不动。
+    """
+    out = []
+    candidates = []
+    try:
+        files = sorted(PROXY_REGISTRY_DIR.glob("*.json")) if PROXY_REGISTRY_DIR.is_dir() else []
+    except Exception:
+        files = []
+    for p in files:
+        try:
+            data = _read_json(p, {}) or {}
+            if not (isinstance(data, dict) and data.get("target") and int(data.get("port") or 0) > 0):
+                continue
+        except Exception:
+            continue
+        try:
+            pid = int(data.get("pid") or 0)
+        except Exception:
+            pid = 0
+        if pid <= 0:
+            try:
+                pid = int(data.get("registered_pid") or 0)
+            except Exception:
+                pid = 0
+        if pid > 0 and not _pid_alive_local(pid):
+            try:
+                if p.exists():
+                    p.unlink()
+            except Exception:
+                pass
+            continue
+        candidates.append((p, pid, data))
+
+    alive_pids = [pid for (_p, pid, _d) in candidates if pid > 0]
+    cmd_map = _batch_cmdlines_win32(alive_pids) if (sys.platform == "win32" and alive_pids) else None
+    for p, pid, data in candidates:
+        keep = True
+        if cmd_map is not None and pid in cmd_map:
+            cmd = (cmd_map.get(pid) or "")
+            cmd_l = cmd.replace("/", "\\").lower()
+            tgt = str(data.get("target") or "").replace("/", "\\").lower()
+            has_mitm = ("mitmdump" in cmd_l) or ("mitm_addon" in cmd_l)
+            has_target = bool(tgt) and (tgt in cmd_l)
+            # 仅对已登记的受管 mproxy（或带 target 归属）做严格匹配；无命令行佐证时不误杀归属
+            if not has_mitm and data.get("process_only"):
+                keep = False
+            elif not has_mitm and not has_target:
+                keep = False
+        if not keep:
+            try:
+                if p.exists() and data.get("process_only"):
+                    p.unlink()
+            except Exception:
+                pass
+            continue
+        out.append(data)
     out.sort(key=lambda x: str(x.get("updated_at") or ""))
     return out
 
@@ -882,7 +1157,13 @@ def activate(root, state, hosts=None, install_system=True):
 
 
 def deactivate_all():
+    remaining = registry_states()
     out = {"curl": uninstall_curl(), "python": uninstall_sitecustomize()}
+    if remaining:
+        # 仍有其它项目活代理在册：绝不调用 uninstall_windows_proxy、绝不删活项目注册与共享 PAC
+        out["kept"] = [str((r or {}).get("target") or "") for r in remaining]
+        out["skipped"] = "LIVE_PROXIES_REMAIN"
+        return out
     if sys.platform == "win32":
         out["system"] = uninstall_windows_proxy()
     for p in (ACTIVE_PATH, PAC_PATH, HOOK_PY):

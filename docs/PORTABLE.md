@@ -13,7 +13,7 @@ mproxy 编排）仍运行在宿主系统上。
 
 1. **宿主 shell 不统一**：Windows 只有 PowerShell，POSIX 写法和 Windows 写法混在 Worker 提示词里，
    容易被引号、路径、UTF-8 编码坑到。
-2. **手工代理配置易错**：Worker 必须自己 `source proxy-env`、用 `curl -q -K curlrc`、手写三个
+2. **手工代理配置易错**：Worker 必须自己 `source proxy-env`、用 `curl（走临时 curlrc）`、手写三个
    `X-APF-*` 租约头；漏一个就 409，或者贪方便 `--noproxy '*'` 绕过 mproxy。
 3. **依赖个人环境**：`python`/`python3` 可能在 PATH 里缺失，或者没有 `mitmproxy`；
    没有 WSL Kali 的同事无法顺畅使用 mproxy 出站。
@@ -103,12 +103,12 @@ pwsh -NoProfile -File .\scripts\install-portable-runtime.ps1 -Mode copy
 ## 3. Worker 怎么用
 
 Worker preset 已移除原生 `tool-pwsh` / `tool-bash`，**所有 shell 命令统一走 `armament_exec`**。
-这样 Worker 不需要记住平台差异，也无法绕过代理直接发目标请求。
+这样 Worker 不需要记住平台差异；默认链路会把目标请求送入本项目 mproxy，降低代理漏配或误用直连的概率（属于默认合规增强，并非绝对隔离）。
 
 ### 3.1 启动自检（attach 之前）
 
 ```text
-调用 armament_exec(script="printf ok > /tmp/arm-preflight.txt && cat /tmp/arm-preflight.txt && rm -f /tmp/arm-preflight.txt")
+调用 armament_exec(script="printf ok > ${TMPDIR:-/tmp}/apf-pf-check && cat ${TMPDIR:-/tmp}/apf-pf-check && rm -f ${TMPDIR:-/tmp}/apf-pf-check")
 ```
 
 `armament_exec` 在未 attach 时仍会注入 mproxy 代理（防止直连），但不注入三个租约头；
@@ -157,7 +157,7 @@ curl -sS "http://target.example/api/user?id=1" -o inventory/evidence/user-1.json
 
 注意事项：
 
-- **不要**写 `curl -q`（首参数会跳过临时 curlrc，导致丢失租约头/CA 配置）、`curl --noproxy '*'`、
+- **不要**写 `跳过配置注入的 -q 参数`（首参数会跳过临时 curlrc，导致丢失租约头/CA 配置）、`curl --noproxy '*'`、
   `-NoProxy`、`unset HTTP_PROXY`、`NO_PROXY=*`、`HTTP_PROXY= curl ...`、`--proxy ""`。
   `service.js::dshExec` 与 `outbound_policy.js::hasProxyBypass` 会直接返回
   `400 PROXY_BYPASS_DENIED`，脚本不会执行。
@@ -189,7 +189,7 @@ curl -sS "http://target.example/api/user?id=1" -o inventory/evidence/user-1.json
 
 | 现象 | 含义 | 处理 |
 | --- | --- | --- |
-| `409 FENCING_REQUIRED` | 未 attach，或请求缺 `X-APF-*` 头；或意图不存在 | 先 `armament_attach`；检查是否脚本里用了 `curl -q` / 清空代理 |
+| `409 FENCING_REQUIRED` | 未 attach，或请求缺 `X-APF-*` 头；或意图不存在 | 先 `armament_attach`；检查是否脚本里用了 `跳过配置注入的 -q 参数` / 清空代理 |
 | `409 STALE_LEASE` | `fencing_token` / `attempt_id` 与当前租约不一致（旧派单或已隔离） | 停止重试，向 Planner 报告并等待显式 requeue 重派；不要自行 `armament_claim` |
 | `409 LEASE_EXPIRED` | 租约过期 | 等 Planner 续租/重派 |
 | `[] PROXY_BYPASS_DENIED` | 脚本里含 `--noproxy` / `-NoProxy` / `NO_PROXY=` / 清空代理变量等 | 删除绕过写法，直接用 `curl`/`python` 默认环境 |
@@ -255,3 +255,17 @@ python capture.py --target <目标目录> doctor
   校验 curl 与 Python requests 均经 mproxy、`flows.jsonl` / `probe-ledger.jsonl` 记录 actual 行、
   `X-APF-Fencing` 在转发上游前被剥离且日志不含令牌、`--noproxy` 在 service 层被拒绝、
   未 attach 时目标请求被 `409 FENCING_REQUIRED` 拦截。
+
+## 默认不装系统钩子与自检口径（0.8.1）
+
+- **默认不装系统钩子**：`armament_exec` 与 `service.js` 启动项目 mproxy 时使用 `capture.py ensure --no-system-hooks`，**默认不装**系统代理（ProxyEnable）与 PAC（AutoConfigURL）系统钩子，不修改 HKCU 系统代理设置。
+- **代理与租约注入方式**：通过子进程环境变量 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（与 `NO_PROXY=""`）注入当前项目 mproxy 地址，并用临时 `CURL_HOME`（指向 `armament-exec-*` 临时目录）与 `APF_HTTP_LEASE_DIR`（指向 `skills/_shared`，复用 `http_lease.py`）给裸 `curl` 与 Python 库自动注入租约头；临时目录在脚本异常退出或超时强杀后重试清理，不留 `.curlrc` 残留。
+- **mproxy 真伪自检**：预检与 `service.js` 探活请求本地端点 `http://apf-control.internal/__selfcheck` 或 `/__ping`（不要求手工写临时文件，脚本内用 `mktemp "${TMPDIR:-/tmp}/..."` 做临时目录可写自检），除端口连通外必须校验响应中的 `apf_mproxy` 标识与 `target_hash`（当前目标目录 SHA256 前缀）匹配，防止同端口其它进程或别的目标代理造成假在线。
+
+## 执行隔离、mproxy 快照与热重载防护（0.8.1 收口补强）
+
+- **子进程私有临时目录（`TMPDIR` / `TMP` / `TEMP`）**：`armament_exec`（`portable_exec.js`）每次执行为子进程创建独占的 `mkdtemp` 目录 `armament-exec-*`，并显式将 `TMPDIR`（POSIX 路径）、`TMP`、`TEMP` 指向该私有目录。脚本中的 `mktemp`、Python `tempfile` 均落入私有目录，不依赖共享 `/tmp` 挂载（规避多进程/沙箱下 `/tmp` 挂载异常导致 `mktemp` 失败退出码 98）；脚本正常退出、非零退出或超时强杀后均重试清理该私有目录。
+- **mproxy 启动加载 run 级快照（防开发工作树触发热重载）**：`capture/recorder.py` 启动 mitmdump 时不再直接把可变工作树的 `mitm_addon.py` 传给 `-s`，而是先通过 `prepare_addon_snapshot(target)` 把完整的 `capture/` 包目录（排除 `__pycache__`、`*.pyc`、`test_*`）拷贝到本项目 `inventory/proxy-logs/mitm-addon-snapshot/<run-tag>/` 下的**本次启动专属唯一快照目录**，令 mitmdump `-s` 指向快照内的 `capture/mitm_addon.py`，子进程 `PYTHONPATH` 首项为快照根（保证 `capture` 包内 `guard`/`recorder`/`store` 等子模块固定从同源快照加载）且保留源仓库根作为次项（`core`、`oracles`、`recon`、`fastjson.py` 等按 Python 原生包优先规则从源仓库根解析；快照根不拷根级 `oracles.py`/`recon.py` 以免遮蔽同名包目录），并设置 `PYTHONDONTWRITEBYTECODE=1` 防止运行时生成 `.pyc`。mitmproxy 对 `-s` 默认开启 watcher 每秒比对 mtime，快照文件在运行期不改写，因此开发侧继续编辑工作树代码不会触发运行中 mproxy 热重载；`recorder.json` 的 `addon` 字段记录实际加载的快照路径，`source_addon` 记录源文件路径。
+- **热重载内存密钥与票据保持 + 子模块契约自检**：`mitm_addon.py` 的 `_BRIDGE_KEY`、`_TICKETS`（票据字典与同一把锁）与 stdin 已读标记存放在 `sys.modules` 常驻内存 holder（`apf_mitm_runtime_state`）中。即便外部手动改动快照文件触发单文件热重载，`bridge_key` 与已签发浏览器票据也不会因模块顶层重建而丢失，且 stdin 已 EOF 时不会重读密钥。**会话票据仅驻留内存、绝不落盘原值**：mproxy 整进程退出/重启后所有票据自然失效，客户端需重新调用 `createBrowserSession` 签发（这是有意的安全设计，不是故障）。
+- **子模块契约错配专属错误码 `ADDON_CONTRACT_MISMATCH`**：若历史遗留进程曾以旧版 `capture.guard` / `capture.recorder` 启动，又发生了单文件热重载导致内存子模块缺少 `has_body_constraints`、`target_hash_for` 或 `evaluate` 的 `role`/`body_text` 等参数，`mitm_addon` 会主动检出契约错配：对 `/__ping` 本地返回 `503`（`code=ADDON_CONTRACT_MISMATCH`、`apf_mproxy=false`），对普通请求和 `/__selfcheck` 返回 `503` fail-closed（绝不降级参数绕过新版约束、绝不 fail-open 转发上游）。遇到该码的正确处理是**通过正常启动器整进程重启 mproxy**（让 `guard`/`recorder` 与新脚本同版本加载），不要依赖单文件热重载，也不要从未知环境手动 kill 后裸拉起（原租约密钥 `lease_key` 与 `bridge_key` 由启动器经 stdin 首行 JSON 传入，外部裸拉起拿不到密钥盒）。
+- **mitmproxy 就绪探针与 HTTP/1.1 早拒排干**：mproxy 端口就绪探测统一改为发送真实 HTTP `GET http://apf-control.internal/__ping`（`Connection: close` 并读尽响应后关闭），替代“裸 TCP connect 后立刻 close”的探针——后者会在 Windows IOCP 下触发 mitmproxy 启动期 `WinError 64`（指定的网络名不再可用）导致 mitmdump 启动即退出。`_tcpReachable` 改为先 `end()` 走 FIN 优雅关闭再延时兜底 `destroy()`。dashboard（HTTP/1.1）早拒 POST（如鉴权 403）在发送响应前先安全排干未读请求体（`Content-Length` 在限制内且能在短超时内读尽则保留 keep-alive，超限/超时/`Transfer-Encoding` 则回 `Connection: close`），避免未读 body 导致 Winsock RST 顶掉 403（客户端状态码 0）或 keep-alive 流错位。

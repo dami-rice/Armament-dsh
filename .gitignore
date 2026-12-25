@@ -44,6 +44,7 @@ venv/
 # 纯净仓库：测试与本地评测文件不进入版本库
 tests/*
 !tests/unit/
+!tests/integration/
 tests_archive/
 tests_v*/
 eval/

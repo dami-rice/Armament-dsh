@@ -389,7 +389,11 @@ def main(argv=None):
         print("[错误] 参数不合法: %s" % exc, file=sys.stderr)
         return 2
 
-    report = run_probe(base_url, paths, args.min_gap, args.timeout)
+    try:
+        report = run_probe(base_url, paths, args.min_gap, args.timeout)
+    except probe_gate.ProbeGateError as exc:
+        print("[ERROR] mproxy 通道拒绝或不可达：%s" % exc, file=sys.stderr)
+        return 2
     filename = report_path(args.out)
     if filename:
         report["_meta"]["saved_to"] = filename

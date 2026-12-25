@@ -47,17 +47,20 @@ def _matches(path, pattern):
     pattern = str(pattern or "")
     if not pattern:
         return False
-    if pattern.endswith("*"):
-        return path.startswith(pattern[:-1])
-    if any(ch in pattern for ch in "*?["):
-        return fnmatch.fnmatch(path, pattern)
-    return path == pattern or path.startswith(pattern.rstrip("/") + "/") or path.startswith(pattern)
+    if any(ch in pattern for ch in "?["):
+        pv = scope_util.normalize_path_views(path)
+        if not pv.get("ok"):
+            return False
+        return fnmatch.fnmatch(pv.get("canonical") or "/", pattern)
+    return scope_util.path_prefix_matches(path, pattern)
 
 
 def policies(scope):
     """归一成 {endpoint: policy}；hosts 对象与 host_policies 合并，后者优先。"""
     out = {}
-    for entry in (scope or {}).get("hosts") or []:
+    scope = scope if isinstance(scope, dict) else {}
+    h_list = scope.get("hosts")
+    for entry in (h_list if isinstance(h_list, list) else []):
         if not isinstance(entry, dict):
             continue
         host = str(entry.get("host") or entry.get("hostname") or "").strip().lower()
@@ -67,39 +70,55 @@ def policies(scope):
         if ":" not in host:
             scheme = str(entry.get("scheme") or "http").lower()
             host = "%s:%s" % (host, 443 if scheme == "https" else 80)
-        out[host] = {k: entry.get(k) for k in FIELDS if entry.get(k) not in (None, [])}
-    for host, pol in ((scope or {}).get("host_policies") or {}).items():
+        out[host] = {k: entry.get(k) for k in FIELDS
+                     if isinstance(entry.get(k), list) and entry.get(k)}
+    hp_raw = scope.get("host_policies")
+    if hp_raw is not None and not isinstance(hp_raw, dict):
+        raise ValueError("scope.host_policies 必须是 JSON 对象")
+    for host, pol in (hp_raw or {}).items():
         if not isinstance(pol, dict):
             continue
         key = str(host or "").strip().lower()
         cur = out.setdefault(key, {})
         for k in FIELDS:
-            if pol.get(k) not in (None, []):
+            if isinstance(pol.get(k), list) and pol.get(k):
                 cur[k] = pol.get(k)
     return out
 
 
 def check(scope, url, method="GET", role=""):
     endpoint = _host_of(url)
+    path = urlsplit(str(url or "")).path or "/"
+    pviews = scope_util.normalize_path_views(path)
+    if not pviews.get("ok"):
+        return {"allowed": False, "code": "PATH_INVALID", "host": endpoint,
+                "policy": {}, "rule": {},
+                "reason": "路径包含控制字符/NUL/非法 UTF-8 编码",
+                "fix": "修正请求路径，去除控制字符/非法百分号编码"}
     pol = policies(scope).get(endpoint) or {}
     if not pol:
         return {"allowed": True, "code": "OK", "host": endpoint, "policy": {},
                 "reason": "host 无额外策略"}
-    path = urlsplit(str(url or "")).path or "/"
     method = str(method or "GET").upper()
     role_s = str(role or "").strip()
 
     allow = [str(x) for x in (pol.get("include_paths") or []) if str(x).strip()]
-    if allow and not any(_matches(path, p) for p in allow):
+    deny = [str(x) for x in (pol.get("exclude_paths") or []) if str(x).strip()]
+    if pviews.get("suspicious") and (allow or deny):
+        return {"allowed": False, "code": "PATH_TRAVERSAL_DENIED", "host": endpoint,
+                "policy": pol, "rule": {"suspicious_path": True},
+                "reason": "路径存在编码分隔符/遍历混淆且配置了路径规则，保守拒绝",
+                "fix": "改用不含编码分隔符/点段遍历的规范路径"}
+    match_path = pviews.get("canonical") or path
+    if allow and not any(_matches(match_path, p) for p in allow):
         return {"allowed": False, "code": "HOST_PATH_NOT_INCLUDED", "host": endpoint,
                 "policy": pol, "rule": {"include_paths": allow},
                 "reason": "路径 %s 不在 %s 的 include_paths（%s）" %
                           (path, endpoint, ", ".join(allow)),
                 "fix": "在 scope.host_policies['%s'].include_paths 加入该路径前缀，"
                        "或换 include_paths 内的路径" % endpoint}
-    deny = [str(x) for x in (pol.get("exclude_paths") or []) if str(x).strip()]
     for p in deny:
-        if _matches(path, p):
+        if _matches(match_path, p):
             return {"allowed": False, "code": "HOST_PATH_EXCLUDED", "host": endpoint,
                     "policy": pol, "rule": {"exclude_paths": [p]},
                     "reason": "路径 %s 命中 %s 的 exclude_paths（%s）" %
@@ -135,6 +154,12 @@ def adjudicate(scope, url, method="GET", role=""):
     unknown = 该 host 没有配置 host 策略，交给 constraints 继续判
     """
     endpoint = _host_of(url)
+    pviews = scope_util.normalize_path_views(urlsplit(str(url or "")).path or "/")
+    if not pviews.get("ok"):
+        return {"decision": "deny", "allowed": False, "code": "PATH_INVALID",
+                "host": endpoint, "policy": {}, "rule": {},
+                "reason": "路径包含控制字符/NUL/非法 UTF-8 编码",
+                "fix": "修正请求路径"}
     pol = policies(scope).get(endpoint) or {}
     if not pol:
         return {"decision": "unknown", "allowed": True, "code": "NO_HOST_POLICY",

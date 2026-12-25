@@ -2,15 +2,17 @@
 
 本文件说明 DSH 版 Armament 的提示词分层与唯一维护位置，避免把规则改到不再生效的旧角色卡里。
 
-## 分层与唯一事实源
+## 分层与唯一事实源（0.8.1 起）
 
-| 内容 | 唯一维护位置 | 消费者 | 说明 |
+**执行规则与角色正文唯一编辑源为 `prompts/source/` 目录**（`common_exec.md`、`worker_role.md`、`planner_role.md`、`verifier_role.md`、`errors_playbook.md`）。修改后运行 `python scripts/build_prompts.py` 生成并运行 `--check` 校验；不要在生成文件或标记块内手改。
+
+| 内容 | 唯一维护位置 / 生成方式 | 消费者 | 说明 |
 |---|---|---|---|
-| Worker 稳定角色、红线、工具协议、收尾顺序 | `cordis.patch.yml` → `preset-armament-worker` → `persona.prefix` | DSH Worker 系统提示 | 由 `agentPreset: 'armament-worker'` 自动注入，每次派发共享 |
-| 本次任务的动态上下文 | `worker_prompt.js` → `buildWorkerTaskPrompt()` | `tools.js` 的 `armament_worker_run` 启动 prompt | 目标、目标目录、代理路径、intent/assignment、权限预检、必读技能、Router 任务说明 |
-| Router 稳定角色与派单规则 | `cordis.patch.yml` → `preset-armament-router` → `persona.prefix` | DSH Router 系统提示 | Router 负责创建项目、派单、复核与用户确认 |
-| Worker 启动/自检/attach/回写/收尾工具定义 | `tools.js`（`role === 'worker'` 区块） | DSH Worker 工具列表 | 工具说明必须与 persona、`worker_prompt.js` 一致 |
-| 旧 CLI/host 角色卡 | `prompts/*.md`、`agents/*.md` | 旧 CLI/host 兼容模式 | **不会注入 DSH Worker**；文件顶部已标注 `[LEGACY]`，不要在这里改 DSH 规则 |
+| 公共执行规则 + 错误处置表 | `prompts/source/common_exec.md` + `prompts/source/errors_playbook.md` | `prompts/core.md`、`worker_prompt.js` / `tools.js` / `cordis.patch.yml` / 参考文档 `AUTO-GEN:EXEC_RULES` 标记块 | 由 `scripts/build_prompts.py` 统一写入标记块并嵌入整文件 SHA256，篡改即检出 |
+| Worker / Planner / Verifier 角色正文 | `prompts/source/{worker_role,planner_role,verifier_role}.md` | `prompts/{worker,planner,verifier}.md`、`agents/{Worker,Planner,Verifier}.md` | 由 `scripts/build_prompts.py` 与 `role_cards.py` 同源生成；外部 frontmatter 原样保留并绑定哈希 |
+| 本次任务的动态上下文 | `worker_prompt.js` → `buildWorkerTaskPrompt()` | `tools.js` 的 `armament_worker_run` 启动 prompt | 目标、目标目录、代理路径、intent/assignment、权限预检、必读技能、Router 任务说明（动态部分） |
+| Worker 启动/自检/attach/回写/收尾工具定义 | `tools.js`（`role === 'worker'` 区块） | DSH Worker 工具列表 | 静态执行规则由 `AUTO-GEN:EXEC_RULES` 标记块注入，与 `prompts/source/` 一致 |
+| 同步到外部 skill 目录 | `scripts/sync_armament_skill.ps1` | `.zcode` / `.user_skills` / `.dsh` 等外部 armament skill 目录 | 默认只预览；加 `-Apply` 先备份再镜像受管范围，不覆盖 `framework/` 等非受管目录 |
 
 ## 托管 Worker 的目标作用域
 

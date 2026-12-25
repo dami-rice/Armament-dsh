@@ -219,6 +219,10 @@ def main(argv=None):
             return 2
 
     print(text)
+    if results and all(r.get("status") is None and r.get("error") for r in results):
+        print("[ERROR] 全部探测均未获得 HTTP 响应（mproxy/网络通道失败），按通道故障非零退出，不把通道故障当作目标语义结论。",
+              file=sys.stderr)
+        return 1
     return 0
 
 

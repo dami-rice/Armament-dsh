@@ -193,6 +193,9 @@ def acquire(target, url, gap=0.0, window=0.0, limit=0, scope=None,
     window = float(window or 0)
     limit = int(limit or 0)
     wait = max(0.0, float(wait or 0))
+    if gap <= 0 and not (window > 0 and limit > 0):
+        # 零限制（如静态资源 lane 探测占坑）不推进 last_ts/events，避免污染 capture-proxy 的 gap 判定
+        return {"ok": True, "host": key, "waited": 0.0, "skipped": True}
     t_start = time.time()
     deadline = t_start + wait
     waited = 0.0
@@ -234,42 +237,6 @@ def acquire(target, url, gap=0.0, window=0.0, limit=0, scope=None,
             continue
         time.sleep(min(sleep_for, 0.25))
         waited = time.time() - t_start
-
-
-def reserve_burst(target, url, n=5, window=0.0, limit=0, scope=None, lane="",
-                  grant_id=""):
-    """一次占 n 个坑（burst 专用）：同一锁内写入 n 条同一时刻的事件。
-
-    只对时间窗上限做校验，**不套 min_gap**——burst 的语义就是"同一瞬间 N 发"，
-    必须显式带 concurrency_grant（由 probe 侧校验），否则不许走这条路。
-    """
-    path, key = _state_path(target, url, scope)
-    if path is None:
-        return {"ok": True, "host": "", "slots": int(n), "skipped": True}
-    n = max(1, int(n or 1))
-    window = float(window or 0)
-    limit = int(limit or 0)
-    now = time.time()
-    f = _open_lock(path)
-    lock = _FileLock(f) if _FileLock else _NullLock()
-    try:
-        with lock:
-            data = _read_state(path, key)
-            events = [e for e in data["events"] if now - e <= max(window, WINDOW_KEEP)]
-            if window > 0 and limit > 0 and len(events) + n > limit:
-                need = _need_window(window, limit, events, now, n)
-                return {"ok": False, "code": "RATE", "host": key,
-                        "reason": "burst 超出 host 时间窗：%.0fs 内 %d 次上限，已有 %d"
-                                  % (window, limit, len(events)),
-                        "retry_after": round(need, 3), "slots": 0}
-            events.extend([now] * n)
-            holder = _holder(key, lane, now, "burst n=%d grant=%s" % (n, grant_id))
-            _write_state(path, {"schema": STATE_SCHEMA, "host": key,
-                                "last_ts": now, "events": events, "holder": holder,
-                                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
-            return {"ok": True, "host": key, "slots": n, "at": now, "holder": holder}
-    finally:
-        f.close()
 
 
 def peek(target, url, window=0.0, scope=None):

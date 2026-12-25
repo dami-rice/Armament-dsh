@@ -860,6 +860,9 @@ def read_dashboard_run():
 # workspace 边界与兼容入口
 # ---------------------------------------------------------------------------
 
+_WORKSPACE_ROOTS_CACHE = {"key": None, "val": None}
+
+
 def workspace_roots():
     """target 目录允许落在的 workspace 根列表（v8.3.3 R5 / SO-3）。
 
@@ -875,6 +878,18 @@ def workspace_roots():
     if hit is not read_context._MISSING:
         return hit
     env = str(os.environ.get("APF_WORKSPACE") or "").strip()
+    # 缓存键覆盖显式 env、config_dir/env、cwd：热路径避免每次对 5~6 个根做 Path.resolve()。
+    ckey = (env, str(os.environ.get("APF_CONFIG_DIR") or ""),
+            str(os.environ.get("APF_HOME") or ""), str(Path.cwd()), str(Path.home()))
+    if not env:
+        try:
+            ckey = ckey + (str(library_root()),)
+        except Exception:
+            pass
+    if _WORKSPACE_ROOTS_CACHE["key"] == ckey and _WORKSPACE_ROOTS_CACHE["val"] is not None:
+        val = _WORKSPACE_ROOTS_CACHE["val"]
+        read_context.put(key, val)
+        return val
     if env:
         out = []
         for part in env.split(os.pathsep):
@@ -886,6 +901,8 @@ def workspace_roots():
                     pass
         if out:
             val = tuple(out)
+            _WORKSPACE_ROOTS_CACHE["key"] = ckey
+            _WORKSPACE_ROOTS_CACHE["val"] = val
             read_context.put(key, val)
             return val
     roots = []
@@ -899,6 +916,8 @@ def workspace_roots():
         except Exception:
             pass
     val = tuple(roots)
+    _WORKSPACE_ROOTS_CACHE["key"] = ckey
+    _WORKSPACE_ROOTS_CACHE["val"] = val
     read_context.put(key, val)
     return val
 

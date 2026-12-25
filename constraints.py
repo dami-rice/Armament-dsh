@@ -20,13 +20,20 @@
 import fnmatch
 import json
 import re
+import sys
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+_ROOT_DIR = Path(__file__).resolve().parent
+if str(_ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(_ROOT_DIR))
+
+import scope_util  # noqa: E402
+
 SCHEMA = "constraints/v2"
 SIDES = ("allow", "deny")
-KINDS = ("method", "filename", "host", "path", "keyword", "http")
-READ_ONLY_METHODS = ("GET", "HEAD", "OPTIONS", "TRACE")
+KINDS = ("method", "filename", "host", "path", "keyword", "http", "role")
+READ_ONLY_METHODS = ("GET", "HEAD", "OPTIONS")
 # v7.7.2 P1-3：写方法集合。有 write_auth 声明时，写方法必须落在授权集合内。
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 # v7.7.1 P0-3：allow 侧只接受能判定"动作在不在范围内"的结构化 kind。
@@ -348,28 +355,57 @@ def _action_fields(action):
     host = ""
     if url:
         try:
-            host = urlsplit(url).netloc.lower()
+            _pu = urlsplit(url)
+            _hn = (_pu.hostname or "").strip("[]").lower()
+            if ":" in _hn:
+                _hn = "[%s]" % _hn
+            _prt = _pu.port
+            _def_p = 443 if (_pu.scheme or "").lower() == "https" else 80
+            host = ("%s:%d" % (_hn, _prt)) if (_prt is not None and _prt != _def_p) else _hn
         except Exception:
             host = ""
     if not host:
         host = str(params.get("host") or "").lower()
     filename = str(params.get("filename") or params.get("file") or
                    params.get("upload_name") or "")
+    raw_fns = params.get("filenames")
+    filenames = []
+    if isinstance(raw_fns, (list, tuple)):
+        filenames.extend(str(x) for x in raw_fns if str(x or "").strip())
+    elif isinstance(raw_fns, str) and raw_fns.strip():
+        filenames.append(raw_fns.strip())
+    if filename and filename not in filenames:
+        filenames.append(filename)
+    expanded_fns = []
+    for fn in filenames:
+        for cand in (fn, re.split(r"[/\\]", fn)[-1]):
+            if cand and cand not in expanded_fns:
+                expanded_fns.append(cand)
+    filenames = expanded_fns
     method = str(params.get("method") or action.get("method") or "GET").upper()
+    role_s = str(params.get("role") or "")
     desc = str(action.get("description") or "")
     body_text = _payload_text(action, params)
+    extra_bt = str(params.get("body_text") or "")
+    if extra_bt:
+        body_text = (body_text + "\n" + extra_bt) if body_text else extra_bt
     kind_s = str(action.get("kind") or "")
     path_l = " ".join(unquote(str(x)) for x in (path, filename)).lower()
     query_l = query.lower()
     body_l = body_text.lower()
     meta_l = " ".join((kind_s, method, desc)).lower()
     hay = " ".join(x for x in (
-        kind_s, method, url, url_dec, path, filename, desc, body_text) if x)
-    return {"method": method, "url": url, "path": path, "host": host,
-            "filename": filename, "hay": hay, "hay_l": hay.lower(),
+        kind_s, method, role_s, url, url_dec, path, " ".join(filenames), desc, body_text) if x)
+    pviews = scope_util.normalize_path_views(path)
+    canon_path = pviews["canonical"] if pviews.get("ok") else path
+    return {"method": method, "url": url, "path": canon_path, "host": host,
+            "filename": filename, "filenames": filenames, "role": role_s,
+            "hay": hay, "hay_l": hay.lower(),
             "query": query, "body": body_text,
             "path_l": path_l, "query_l": query_l,
-            "body_l": body_l, "meta_l": meta_l}
+            "body_l": body_l, "meta_l": meta_l,
+            "_raw_path": path, "_path_ok": bool(pviews.get("ok")),
+            "_path_suspicious": bool(pviews.get("suspicious"))}
 
 
 def _keyword_in(value, text_l):
@@ -450,15 +486,57 @@ def _match(rule, f):
             hit = f["path"] == want_path
         return hit, "方法 %s + 路径 %s 命中 %s" % (f["method"], f["path"], want_path)
     if kind == "filename":
-        if not f["filename"]:
-            return False, ""          # 动作不带文件名，这条规则不适用
-        return value.lower() in f["filename"].lower(), \
-            "文件名 %s 命中 %s" % (f["filename"], value)
+        fns = f.get("filenames") or ([f["filename"]] if f.get("filename") else [])
+        if not fns:
+            return False, ""
+        for fn in fns:
+            if value.lower() in str(fn).lower():
+                return True, "文件名 %s 命中 %s" % (fn, value)
+        return False, ""
+    if kind == "role":
+        rs = str(f.get("role") or "").strip().lower()
+        return bool(rs) and rs == value.strip().lower(), "角色 %s 命中 %s" % (f.get("role"), value)
     if kind == "host":
-        return fnmatch.fnmatch(f["host"], value.lower()), \
-            "主机 %s 命中 %s" % (f["host"], value)
+        # 端口语义：value 不带端口时匹配该主机任意端口；value 带显式 host:port 时严格匹配端口。
+        v_clean = value.lower().strip()
+        if "://" in v_clean:
+            try:
+                _vu = urlsplit(v_clean)
+                _vh = (_vu.hostname or "").lower()
+                _vp = _vu.port or (443 if _vu.scheme == "https" else 80)
+                v_clean = ("%s:%s" % (_vh, _vp)) if ":" not in _vh else ("[%s]:%s" % (_vh, _vp))
+            except Exception:
+                pass
+        fh = ""
+        fp = None
+        try:
+            pu = urlsplit(f.get("url") or "")
+            fh = (pu.hostname or "").strip("[]").lower()
+            fp = pu.port or (443 if (pu.scheme or "").lower() == "https" else 80)
+        except Exception:
+            fh = str(f.get("host") or "").lower().split(":")[0]
+            fp = None
+        fhost_for_pat = f.get("host") or fh
+        has_vport = False
+        if v_clean.startswith("["):
+            has_vport = "]:" in v_clean
+        else:
+            has_vport = v_clean.count(":") == 1
+        if has_vport and not any(ch in v_clean for ch in "*?["):
+            vh_raw, vp_raw = v_clean.rsplit(":", 1)
+            vh = vh_raw.strip("[]")
+            try:
+                vp = int(vp_raw)
+            except Exception:
+                return False, ""
+            ok = (fh == vh and fp == vp)
+            return ok, "主机 %s 端口匹配规则 %s" % (fhost_for_pat, v_clean)
+        ok = fnmatch.fnmatch(fhost_for_pat, v_clean) or fnmatch.fnmatch(fh, v_clean)
+        return ok, "主机 %s 命中 %s" % (fhost_for_pat, value)
     if kind == "path":
-        return f["path"].startswith(value), "路径 %s 前缀 %s" % (f["path"], value)
+        if scope_util.path_prefix_matches(f["path"], value):
+            return True, "路径 %s 命中路径前缀 %s" % (f["path"], value)
+        return False, ""
     hit = _keyword_in(value, f["hay_l"])
     return hit, ("文本含 %s" % value) if hit else ""
 
@@ -471,7 +549,9 @@ def _applicable(rule, f):
     """
     kind = rule.get("kind") or "keyword"
     if kind == "filename":
-        return bool(f["filename"])
+        return bool(f.get("filename") or f.get("filenames"))
+    if kind == "role":
+        return bool(f.get("role"))
     if kind == "host":
         return bool(f["host"])
     if kind == "path":
@@ -579,6 +659,21 @@ def evaluate(target, action):
                 "reason": "constraints.json 无法解析", "rule": None,
                 "fix": _deny_fix(target, "CONSTRAINT", None, {}, data)}
     f = _action_fields(action)
+    if not f.get("_path_ok", True):
+        return {"allowed": False, "code": "PATH_INVALID", "side": "deny",
+                "reason": "请求路径包含控制字符/NUL/非法 UTF-8 编码",
+                "rule": None, "fix": "修正请求路径"}
+    if f.get("_path_suspicious"):
+        rules_all = list(data.get("allow") or []) + list(data.get("deny") or [])
+        has_path_rule = any(
+            (isinstance(r, dict) and r.get("kind") in ("path", "http"))
+            or (isinstance(r, str) and r.strip().startswith("/"))
+            for r in rules_all)
+        if has_path_rule:
+            return {"allowed": False, "code": "PATH_TRAVERSAL_DENIED", "side": "deny",
+                    "reason": "路径存在编码分隔符/点段遍历混淆，且配置了路径约束，保守拒绝",
+                    "rule": None,
+                    "fix": "改用不含编码分隔符/点段遍历的规范路径"}
     # P2-21：未裁决的 allow/deny 冲突按“先别动”处理，直到控制面 resolve。
     for c in _load_pending(target):
         for side in SIDES:

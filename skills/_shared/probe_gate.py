@@ -16,11 +16,15 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-_ROOT = Path(__file__).resolve().parents[2]
-if str(_ROOT) not in sys.path:
-    sys.path.insert(0, str(_ROOT))
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+_ROOT = str(Path(__file__).resolve().parents[2])
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 import runtime_env  # noqa: E402
+import http_lease  # noqa: E402  唯一租约头/强制代理共享实现
 
 _TARGET = ""
 
@@ -42,11 +46,26 @@ def configure(target=""):
 
 
 def current_target():
-    if not _TARGET:
-        raise ProbeGateError(
-            "技能脚本必须绑定 target：传 --target <target_dir>、--project <共享库 slug>，"
-            "或设置 APF_TARGET / APF_PROJECT；没有 scope 的请求不允许出网")
-    return _TARGET
+    raw = _TARGET
+    if not raw:
+        for en in ("APF_TARGET", "ARMAMENT_TARGET_DIR", "ARMAMENT_TARGET_DIR_WIN"):
+            v = str(os.environ.get(en) or "").strip()
+            if v:
+                raw = v
+                break
+    if raw:
+        return str(Path(raw).expanduser().resolve())
+    project = str(os.environ.get("APF_PROJECT") or "").strip()
+    if project:
+        try:
+            resolved = runtime_env.resolve_target_arg(project=project)
+        except Exception:
+            resolved = None
+        if resolved:
+            return str(Path(resolved).resolve())
+    raise ProbeGateError(
+        "技能脚本必须绑定 target：传 --target <target_dir>、--project <共享库 slug>，"
+        "或设置 APF_TARGET / APF_PROJECT；没有 scope 的请求不允许出网")
 
 
 class Response(object):
@@ -110,41 +129,20 @@ class _NoFollow(urllib.request.HTTPRedirectHandler):
 
 
 def _proxy_config(target):
-    p = Path(target) / "inventory" / "proxy-logs" / "recorder.json"
-    try:
-        rec = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
+    proxy, ca_cert = http_lease.proxy_config(target)
+    if not proxy:
         raise ProbeGateError(
-            "未找到本项目 mproxy recorder.json；先执行 capture.py --target <T> ensure")
-    port = int((rec or {}).get("port") or 0)
-    if port <= 0:
-        raise ProbeGateError("本项目 mproxy 未监听（recorder.json 无 port）；先检查 capture.py")
-    return "http://127.0.0.1:%d" % port, str((rec or {}).get("ca_cert") or "")
+            "未配置可用的 mproxy 代理（env HTTP_PROXY 与项目 recorder.json 均无有效端口），"
+            "拒绝直连目标；先执行 capture.py --target <T> ensure")
+    return proxy, ca_cert
 
 
 def _lease_headers(headers):
-    out = {}
-    for k, v in (headers or {}).items():
-        if v is not None:
-            out[str(k)] = str(v)
-    lower = {k.lower() for k in out}
-    for env_name, hdr in (
-        ("APF_INTENT", "X-APF-Intent"),
-        ("APF_INTENT_ID", "X-APF-Intent"),
-        ("APF_ATTEMPT", "X-APF-Attempt"),
-        ("APF_ATTEMPT_ID", "X-APF-Attempt"),
-        ("APF_FENCING", "X-APF-Fencing"),
-        ("APF_FENCING_TOKEN", "X-APF-Fencing"),
-    ):
-        val = str(os.environ.get(env_name) or "").strip()
-        if val and hdr.lower() not in lower:
-            out[hdr] = val
-            lower.add(hdr.lower())
-    return out
+    return http_lease.lease_headers(headers)
 
 
 def fetch(url, method="GET", headers=None, body=None, timeout=None, no_follow=False):
-    """经项目 mproxy 发一条请求并返回最小响应对象。"""
+    """经项目 mproxy 发一条请求并返回最小响应对象（任何网络/代理失败抛 ProbeGateError）。"""
     target = current_target()
     if not url:
         raise ProbeGateError("fetch 缺少 url")
@@ -159,17 +157,9 @@ def fetch(url, method="GET", headers=None, body=None, timeout=None, no_follow=Fa
         str(url), data=data, headers=_lease_headers(headers),
         method=str(method or "GET").upper())
     try:
-        ctx = ssl.create_default_context(cafile=ca_cert) if ca_cert and Path(ca_cert).exists() \
-            else ssl.create_default_context()
+        opener = http_lease.build_forced_proxy_opener(proxy, ca_cert, no_follow=no_follow)
     except Exception as exc:
-        raise ProbeGateError("加载项目 mproxy CA 失败: %s" % exc)
-    handlers = [
-        urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-        urllib.request.HTTPSHandler(context=ctx),
-    ]
-    if no_follow:
-        handlers.append(_NoFollow())
-    opener = urllib.request.build_opener(*handlers)
+        raise ProbeGateError("构造 mproxy opener 失败: %s" % exc)
     try:
         try:
             with opener.open(req, timeout=float(timeout or 15.0)) as r:

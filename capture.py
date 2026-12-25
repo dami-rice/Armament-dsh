@@ -35,6 +35,8 @@ def _print(obj):
 def main():
     ap = argparse.ArgumentParser(description="宿主工具旁路流量采集（mproxy / HAR）")
     ap.add_argument("--target", required=True)
+    ap.add_argument("--stdio-keys", action="store_true",
+                    help="从 stdin 首行 JSON 读取 {\"lease_key\": hex} 到本进程 lease_auth（钥匙不进 argv/env）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     pe = sub.add_parser("ensure", help="自动启动 mproxy 并安装透明代理钩子（幂等）")
@@ -42,7 +44,9 @@ def main():
     pe.add_argument("--port", type=int, default=recorder.DEFAULT_PORT)
     pe.add_argument("--force-hooks", action="store_true")
     pe.add_argument("--no-system-hooks", action="store_true",
-                    help="只安装 curl/python 钩子，不改 Windows 系统 PAC/CA")
+                    help="兼容旧参数：只启动 mproxy，不安装任何系统钩子（当前默认行为）")
+    pe.add_argument("--install-system", action="store_true",
+                    help="显式授权安装系统 PAC/CA/curl/sitecustomize 钩子（默认不安装）")
     sub.add_parser("auto", help="ensure 的别名")
 
     ps = sub.add_parser("start")
@@ -91,10 +95,51 @@ def main():
     sub.add_parser("doctor", help="旁路取证自检：代理/钩子/端口/捕获活性与直连绕过风险")
 
     args = ap.parse_args()
+    if args.stdio_keys:
+        import threading as _th_ks
+        import lease_auth as lease_auth
+        _buf_ks = {}
+
+        def _read_key_line_ks():
+            try:
+                _buf_ks["line"] = sys.stdin.readline()
+            except Exception:
+                _buf_ks["line"] = ""
+
+        _t_ks = _th_ks.Thread(target=_read_key_line_ks, daemon=True)
+        _t_ks.start()
+        _t_ks.join(timeout=0.6)
+        _line_ks = _buf_ks.get("line") or ""
+        try:
+            _obj_ks = json.loads(_line_ks) if _line_ks.strip() else {}
+            if isinstance(_obj_ks, dict) and str(_obj_ks.get("lease_key") or "").strip():
+                lease_auth.set_lease_key(str(_obj_ks["lease_key"]).strip())
+        except Exception:
+            pass
+
+    if args.cmd in ("ensure", "auto", "start"):
+        # 在拉起 mproxy 之前，对磁盘上尚未签名的 v4 scope.json 补签 scope_mac（仅当本进程持有 lease_key）；
+        # 已有 _integrity.scope_mac 字段但值不匹配的绝不自动重签（防把篡改内容洗白成有效签名）。
+        try:
+            import lease_auth as _la_ks2
+            if _la_ks2.has_lease_key():
+                import scope_schema as _ss_ks
+                _sc_p = Path(str(args.target)).resolve() / "scope.json"
+                if _sc_p.is_file():
+                    _raw_sc = _sc_p.read_text(encoding="utf-8-sig").strip()
+                    _doc_sc = json.loads(_raw_sc) if _raw_sc else None
+                    if isinstance(_doc_sc, dict) and str(_doc_sc.get("schema_version") or "") == "scope/v4":
+                        if not str((_doc_sc.get("_integrity") or {}).get("scope_mac") or "").strip():
+                            _ss_ks.sign_and_write_scope(
+                                str(_sc_p.parent), _doc_sc, lease_key=_la_ks2.get_lease_key_hex())
+        except Exception:
+            pass
+
     if args.cmd in ("ensure", "auto"):
         out = autostart.ensure(args.target, host=args.host, port=args.port,
                                force_hooks=bool(getattr(args, "force_hooks", False)),
-                               install_system=not bool(getattr(args, "no_system_hooks", False)))
+                               install_system=bool(getattr(args, "install_system", False)
+                                                   and not bool(getattr(args, "no_system_hooks", False))))
     elif args.cmd == "start":
         out = recorder.start(args.target, host=args.host, port=args.port)
         if not args.no_hooks:

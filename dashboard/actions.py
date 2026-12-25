@@ -174,7 +174,8 @@ def _write_spawn_pending(target, role, card, action="add_worker"):
     return saved
 
 
-def adjust_budget(target, intent_id, extend=100, reason="用户从控制台追加", resume=False):
+def adjust_budget(target, intent_id, extend=100, reason="用户从控制台追加", resume=False, grant_id=""):
+    import grants as _grants
     iid = str(intent_id or "").strip()
     if not iid:
         raise ValueError("缺少 intent_id")
@@ -184,16 +185,20 @@ def adjust_budget(target, intent_id, extend=100, reason="用户从控制台追�
         raise ValueError("追加数量必须是整数")
     if ext <= 0:
         raise ValueError("追加数量必须 > 0")
-    out = body_api.intent_budget_adjust(
-        str(target), iid, extend=ext,
-        reason=(str(reason or "").strip() or "用户从控制台追加"),
-        by="dashboard-user", resume=bool(resume))
-    _audit(target, "budget_adjust", {"intent_id": iid, "extend": ext,
-                                     "reason": reason, "resume": bool(resume)})
-    return {"schema": "dashboard-action/v1", "ok": True, "action": "budget_adjust",
-            "intent_id": iid, "old_quota": out.get("old_quota"),
-            "quota": out.get("quota"), "delta": out.get("delta"),
-            "state": out.get("state")}
+
+    def _do_adjust():
+        out = body_api.intent_budget_adjust(
+            str(target), iid, extend=ext,
+            reason=(str(reason or "").strip() or "用户从控制台追加"),
+            by="dashboard-user", resume=bool(resume))
+        _audit(target, "budget_adjust", {"intent_id": iid, "extend": ext,
+                                         "reason": reason, "resume": bool(resume)})
+        return {"schema": "dashboard-action/v1", "ok": True, "action": "budget_adjust",
+                "intent_id": iid, "old_quota": out.get("old_quota"),
+                "quota": out.get("quota"), "delta": out.get("delta"),
+                "state": out.get("state")}
+
+    return _grants.run_budget_grant_transaction(str(target), grant_id, iid, ext, _do_adjust)
 
 
 def pause_intent(target, intent_id, reason="用户从控制台暂停"):
@@ -625,13 +630,14 @@ def _dsh_assignment_view(target, node, include_token=False):
     }
 
 
-def dsh_assign(target, intent_id, planner="", request_id="", worker_hint=""):
-    """Planner 单写者派单：在 spawn Worker 前原子占用 intent（不再由 Worker 抢单）。"""
+def dsh_assign(target, intent_id, planner="", request_id="", worker_hint="", intent_scope=None):
+    """Planner 单写者派单：在 spawn Worker 前原子占用 intent（支持 intent_scope 子集强制）。"""
     target = str(target)
     iid = _dsh_intent_id(intent_id)
     planner_s = _dsh_agent(planner or "dsh:planner")
     out = body_api.intent_assign(target, iid, planner_s,
-                                 request_id=request_id, worker_hint=worker_hint)
+                                 request_id=request_id, worker_hint=worker_hint,
+                                 intent_scope=intent_scope)
     node = out.get("node") or {}
     view = _dsh_assignment_view(target, node)
     _audit(target, "dsh_assign", {"intent_id": iid, "planner": planner_s,

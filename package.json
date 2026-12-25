@@ -1,6 +1,6 @@
 {
   "name": "dsh-armament",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "type": "module",
   "description": "DeepSeek Harness (DSH) 专用 Armament 插件：会话级项目隔离、Router/Worker 子代理、Worker 回写、自动派单、单包内置框架、实时控制台、更新摘要弹窗与面板一键更新。仅限已获授权的安全测试。",
   "repository": {
@@ -13,6 +13,13 @@
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
+  },
+  "scripts": {
+    "test": "node scripts/run-tests.mjs --integration",
+    "test:unit": "node scripts/run-tests.mjs --unit-only",
+    "test:integration": "node scripts/run-tests.mjs --integration-only",
+    "test:self": "node scripts/run-tests.mjs --self-test",
+    "sync:version": "node scripts/sync-version.mjs"
   },
   "files": [
     "index.js",
@@ -35,6 +42,7 @@
     "*.sh",
     "*.md",
     "requirements.txt",
+    "requirements-lock.txt",
     "VERSION",
     "adapters",
     "agent",
@@ -47,7 +55,6 @@
     "knowledge",
     "oracles",
     "proto",
-    "archive",
     "prompts",
     "recon",
     "references",
@@ -56,8 +63,11 @@
     "scripts",
     "sidecar",
     "skills",
-    "runtime",
-    "!**/__pycache__/**"
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+    "!tests/**",
+    "worker_guidance.js",
+    "scope_v4.js"
   ],
   "dsh": {
     "bundle": {
@@ -66,7 +76,9 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
   }
 }
