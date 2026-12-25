@@ -1,3 +1,10 @@
+## DSH 插件 0.8.3：mproxy 空闲自动停、退出收尾与只读录制状态（2026-12-25）
+
+- **mproxy 空闲自动停（看门狗）**：新增 `capture/idle_stop.py`；`dashboard/server.py` 启动后台线程（默认每 60 秒检查，`APF_MPROXY_IDLE_CHECK_SEC` 可调）扫描各目标 `inventory/proxy-logs/recorder.json`，当运行中的 mproxy 连续 `APF_MPROXY_IDLE_STOP_SEC` 秒（默认 600，设 `0/off` 关闭）无任何活动时调用 `recorder.stop` 正常收尾并写 `inventory/proxy-logs/idle-stop.jsonl` 审计记录；下次 `armament_exec`/`capture.py ensure` 会自动重新拉起。活动信号包括：`activity.json` 的 `exec_inflight` / `browser_sessions` / `exec_last_at`、`flows.jsonl` / `url_index.jsonl` / `failed_index.jsonl` 的 mtime、`recorder.json` 的 `started_at`；在途 `armament_exec` 与活跃受管浏览器会话期间不会停（陈旧计数分别 1 小时 / 2 小时后失效，防崩溃残留永久阻塞）。
+- **活动标记与退出收尾（service.js）**：`dshExec` 在途时原子递增/递减 `inventory/proxy-logs/activity.json` 的 `exec_inflight` 并刷新 `exec_last_at`；`createBrowserSession` / `closeBrowserSession` 维护 `browser_sessions`；`dispose()` 退出时遍历目标清单（并回退扫描 workspace 目录）对所有运行中的 mproxy 调 `capture.py stop`，随后再停止受管仪表盘；仪表盘 `main()` 的 `finally` 也做一次尽力收尾（POSIX 正常退出路径）。
+- **只读状态展示**：`dashboard/dal.py::_collect_capture_status` 增加 `idle_timeout_sec` / `last_activity_at` / `busy` / `busy_reason`；`service.js` 归一化透传；`client.js` 顶部控制条新增只读徽标「流量录制 开/关 · :端口」，悬停显示空闲自动停规则、当前活跃原因与最近活动时间（不新增任何写入口/控制面）。
+- **测试**：新增 `tests/unit/test_mproxy_idle_stop.py`（15 项：环境变量解析、空闲/活跃判定、陈旧计数失效、批量 sweep 与禁用开关、server 扫描钩子与快照字段）与 `tests/unit/mproxy_idle_activity.test.mjs`（3 项：活动标记读写、dispose 收尾与失败隔离）。
+
 ## DSH 插件 0.8.2：Windows 测试基架修复与非活跃旧快照清理（2026-12-25）
 
 - **Windows 测试基架修复**：`tests/unit/runner_and_track.test.mjs` 的 `runNpm` 按大小写无关合并原 `PATH`/`Path` 后再统一写回，修复普通对象展开产生双键导致内层 npm 取到残缺 `PATH`（`pwsh`/`powershell` 找不到）的问题；`portable_exec_lifecycle.test.mjs` 与 `_sandbox.mjs` 的测试探针增加 `agent: false` / `Connection: close`，避免 keep-alive 复用半关闭连接触发 `ECONNRESET`。

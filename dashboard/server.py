@@ -258,6 +258,85 @@ def _stop_project_capture(src: Path):
         return {"ok": False, "error": str(exc)}
 
 
+def _idle_capture_candidate_paths():
+    """收集可能仍有 mproxy 在跑的目标目录：当前 target + 目标清单。"""
+    paths = []
+    seen = set()
+
+    def _add(raw):
+        try:
+            s = str(raw or "").strip()
+            if not s:
+                return
+            rp = Path(s).expanduser().resolve()
+            key = str(rp).lower() if os.name == "nt" else str(rp)
+            if key in seen:
+                return
+            seen.add(key)
+            paths.append(rp)
+        except Exception:
+            return
+
+    if _CONFIG.get("target"):
+        _add(_CONFIG.get("target"))
+    try:
+        for item in (_list_targets(include_stats=False) or []):
+            _add(item.get("path") if isinstance(item, dict) else item)
+    except Exception:
+        pass
+    return paths
+
+
+def _mproxy_idle_sweep_once(now=None, stop_fn=None):
+    """执行一次 mproxy 空闲自动停扫描（供看门狗线程与单测调用）。"""
+    try:
+        from capture import idle_stop as _idle_stop
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": "idle_stop_unavailable: %s" % exc}
+    if _idle_stop.timeout_sec() <= 0:
+        return {"ok": True, "skipped": "disabled", "timeout_sec": 0}
+    return _idle_stop.sweep_targets(_idle_capture_candidate_paths(), now=now, stop_fn=stop_fn)
+
+
+def _mproxy_idle_watchdog_loop():
+    """后台看门狗：周期性把空闲超时的 mproxy 停掉，避免 armament 不用时进程长期残留。"""
+    try:
+        from capture import idle_stop as _idle_stop
+    except Exception:
+        return
+    interval = _idle_stop.check_interval_sec()
+    while not _SHUTDOWN.is_set():
+        if _SHUTDOWN.wait(interval):
+            break
+        try:
+            res = _mproxy_idle_sweep_once()
+            if res.get("stopped"):
+                for item in res["stopped"]:
+                    try:
+                        sys.stderr.write("[apf-dashboard] mproxy 空闲自动停止：%s (port=%s, idle=%ss)\n" % (
+                            item.get("target"), item.get("port"), item.get("idle_sec")))
+                    except Exception:
+                        pass
+        except Exception as exc:  # noqa: BLE001
+            try:
+                sys.stderr.write("[apf-dashboard] mproxy 空闲看门狗异常：%s\n" % exc)
+            except Exception:
+                pass
+
+
+def _stop_all_project_captures():
+    """仪表盘退出时尽力停掉仍运行的 mproxy（正常关闭路径；Windows 强杀路径由插件 dispose 兜底）。"""
+    results = []
+    for p in _idle_capture_candidate_paths():
+        try:
+            rec = p / "inventory" / "proxy-logs" / "recorder.json"
+            if rec.is_file():
+                results.append({"target": str(p), "result": _stop_project_capture(p)})
+        except Exception as exc:  # noqa: BLE001
+            results.append({"target": str(p), "error": str(exc)})
+    return results
+
+
 def _project_roots():
     """允许的项目根目录：workspace + projects.json roots (+ 内存 extra_roots)。"""
     roots = []
@@ -1670,12 +1749,21 @@ def main(argv=None):
     except Exception:
         pass
     try:
+        threading.Thread(target=_mproxy_idle_watchdog_loop, name="mproxy-idle-watchdog",
+                         daemon=True).start()
+    except Exception:
+        pass
+    try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n正在停止 APF Dashboard...")
     finally:
         _SHUTDOWN.set()
         httpd.server_close()
+        try:
+            _stop_all_project_captures()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

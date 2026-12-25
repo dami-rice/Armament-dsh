@@ -60,6 +60,10 @@ def _collect_capture_status(tpath: Path, active_path: Path | None = None) -> dic
         "budget_source_cn": "仅 DSH 估算（used_reported，不扣配额）",
         "detail": "未检测到匹配当前目标的 mproxy 捕获代理；当前只有 DSH 估算，不构成实测闭环",
         "recorder_status": "",
+        "idle_timeout_sec": 0,
+        "last_activity_at": "",
+        "busy": False,
+        "busy_reason": "",
     }
     rec = _read_json(tpath / "inventory" / "proxy-logs" / "recorder.json", {}) or {}
     rec_running = False
@@ -108,6 +112,18 @@ def _collect_capture_status(tpath: Path, active_path: Path | None = None) -> dic
         out["detail"] = "mproxy %s 正在监听，预算按旁路实际流量扣减" % out["listen"]
     elif port > 0:
         out["detail"] = "本目标 mproxy 端口 %s 未监听（mproxy 可能已崩溃）；当前预算退化为仅估算" % out["listen"]
+    # mproxy 空闲自动停信息（看门狗状态展示用；失败不影响快照主流程）。
+    try:
+        from capture import idle_stop as _idle_stop
+        ev = _idle_stop.evaluate(tpath)
+        out["idle_timeout_sec"] = int(ev.get("timeout_sec") or 0)
+        out["busy"] = bool(ev.get("busy"))
+        out["busy_reason"] = str(ev.get("busy_reason") or "")
+        last_ts = float(ev.get("last_activity_at") or 0)
+        if last_ts > 0:
+            out["last_activity_at"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(last_ts))
+    except Exception:
+        pass
     return out
 
 

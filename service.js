@@ -8,7 +8,7 @@
  */
 import { execFile, spawn } from 'node:child_process'
 import { createHash, randomBytes, X509Certificate } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { access, appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import net from 'node:net'
@@ -670,6 +670,10 @@ export function normalizeSnapshot(snap, meta = {}) {
     budget_source: text(captureRaw.budget_source ?? '', 60),
     budget_source_cn: text(captureRaw.budget_source_cn ?? '', 120),
     detail: text(captureRaw.detail ?? '', 400),
+    idle_timeout_sec: num(captureRaw.idle_timeout_sec),
+    last_activity_at: text(captureRaw.last_activity_at ?? '', 60),
+    busy: bool(captureRaw.busy),
+    busy_reason: text(captureRaw.busy_reason ?? '', 60),
   }
 
   return {
@@ -1949,6 +1953,45 @@ export class ArmamentService {
     return null
   }
 
+  /** mproxy 空闲看门狗活动文件：记录 armament_exec 在途/时间与受管浏览器会话数。 */
+  _mproxyActivityPath(targetPath) {
+    return join(resolve(String(targetPath || '')), 'inventory', 'proxy-logs', 'activity.json')
+  }
+
+  _readMproxyActivity(targetPath) {
+    try {
+      const raw = JSON.parse(readFileSync(this._mproxyActivityPath(targetPath), 'utf8'))
+      if (raw && typeof raw === 'object') {
+        return {
+          exec_last_at: Number(raw.exec_last_at) > 0 ? Number(raw.exec_last_at) : 0,
+          exec_inflight: Math.max(0, Math.floor(Number(raw.exec_inflight) || 0)),
+          browser_sessions: Math.max(0, Math.floor(Number(raw.browser_sessions) || 0)),
+          updated_at: Number(raw.updated_at) > 0 ? Number(raw.updated_at) : 0,
+        }
+      }
+    } catch {}
+    return { exec_last_at: 0, exec_inflight: 0, browser_sessions: 0, updated_at: 0 }
+  }
+
+  /** 更新活动标记（供 dashboard 空闲看门狗判断 mproxy 是否仍在使用）。写失败静默，不影响执行。 */
+  _touchMproxyActivity(targetPath, { execDelta = 0, browserDelta = 0, markExec = false } = {}) {
+    try {
+      if (!targetPath) return null
+      const file = this._mproxyActivityPath(targetPath)
+      const cur = this._readMproxyActivity(targetPath)
+      const now = Date.now() / 1000
+      cur.exec_inflight = Math.max(0, cur.exec_inflight + Number(execDelta || 0))
+      cur.browser_sessions = Math.max(0, cur.browser_sessions + Number(browserDelta || 0))
+      if (markExec || Number(execDelta || 0) !== 0) cur.exec_last_at = now
+      cur.updated_at = now
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, JSON.stringify(cur, null, 2), 'utf8')
+      return cur
+    } catch {
+      return null
+    }
+  }
+
   /** 检查并缓存 portable 运行时（bash + python + mitmdump）。 */
   async _portableRuntime({ force = false } = {}) {
     const key = `${this.frameworkDir}|${this.dataDir}|${this.pythonPath || ''}`
@@ -2047,6 +2090,41 @@ export class ArmamentService {
     return this._toolingCache
   }
 
+  /** DSH 插件退出时收尾：停掉仍在本机运行的各目标 mproxy（避免残留进程/端口/文件锁）。 */
+  async _stopAllTargetCaptures() {
+    const paths = []
+    const seen = new Set()
+    const add = (raw) => {
+      const value = text(raw, 1000).trim()
+      if (!value) return
+      let key = value.toLowerCase()
+      try { key = resolve(value).toLowerCase() } catch {}
+      if (seen.has(key)) return
+      seen.add(key)
+      paths.push(value)
+    }
+    try {
+      const list = await this.targets()
+      for (const item of (list?.targets || [])) add(item?.path)
+    } catch {}
+    try {
+      for (const ent of readdirSync(this.workspaceDir, { withFileTypes: true })) {
+        if (ent && typeof ent.isDirectory === 'function' && ent.isDirectory()) {
+          add(join(this.workspaceDir, ent.name))
+        }
+      }
+    } catch {}
+    const results = []
+    for (const p of paths) {
+      try {
+        if (!this._readRecorderState(p)) continue
+        const ok = await this._stopProjectCapture(p)
+        results.push({ target: p, ok: Boolean(ok) })
+      } catch {}
+    }
+    return results
+  }
+
   async dispose() {
     if (this._dshHeartbeatTimer) {
       clearInterval(this._dshHeartbeatTimer)
@@ -2059,6 +2137,11 @@ export class ArmamentService {
     if (this._dshCloseRetryTimer) {
       clearTimeout(this._dshCloseRetryTimer)
       this._dshCloseRetryTimer = null
+    }
+    try {
+      await this._stopAllTargetCaptures()
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 退出时停止 mproxy 未完成：${error?.message ?? error}`)
     }
     try {
       await this.dashboardHost?.dispose?.()
@@ -3065,6 +3148,7 @@ export class ArmamentService {
       child, intent_id: String(run.intentId || cleanIntent), target_dir: targetPath, port: mpPort, bridge_key: bridgeKey,
       exp: Date.now() / 1000 + ttl,
     })
+    this._touchMproxyActivity(targetPath, { browserDelta: 1 })
     return {
       ok: true,
       session_id: sessionId,
@@ -3109,6 +3193,7 @@ export class ArmamentService {
       await new Promise(r => setTimeout(r, 40 * (attempt + 1)))
     }
     storeMap.delete(sid)
+    this._touchMproxyActivity(entry.target_dir, { browserDelta: -1 })
     return { ok: true, session_id: sid, removed_temp_dir: !existsSync(dirToRemove) }
   }
 
@@ -3215,10 +3300,14 @@ export class ArmamentService {
       ACTIVE_DSH_EXEC_HANDLES.set(run, handleSet)
     }
     handleSet.add(execHandle)
+    let execActivityMarked = false
     try {
       if (run.assignmentClosed) {
         throw new BridgeError('ASSIGNMENT_STALE', '当前派单在执行前已关闭，拒绝继续下发。', 409)
       }
+      // mproxy 空闲看门狗：在途 exec 期间视为忙，避免长命令执行中途被自动停掉。
+      this._touchMproxyActivity(run.targetPath, { execDelta: 1, markExec: true })
+      execActivityMarked = true
       out = await executePortableScript({
         runtime,
         script: scriptText,
@@ -3239,6 +3328,7 @@ export class ArmamentService {
       }
       throw error
     } finally {
+      if (execActivityMarked) this._touchMproxyActivity(run.targetPath, { execDelta: -1 })
       handleSet.delete(execHandle)
       if (handleSet.size === 0) ACTIVE_DSH_EXEC_HANDLES.delete(run)
     }

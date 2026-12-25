@@ -1533,6 +1533,20 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                 h('span', { className: 'ds-ha-dot ' + (health.ok ? 'is-online' : 'is-offline') }),
                 health.ok ? '仪表盘在线' : '仪表盘离线',
               ) : null,
+              snap && snap.capture ? h('span', {
+                className: 'ds-ha-status-inline ' + (snap.capture.active ? 'ok' : ''),
+                title: [
+                  snap.capture.detail || '',
+                  snap.capture.idle_timeout_sec > 0
+                    ? ('空闲 ' + Math.max(1, Math.round(snap.capture.idle_timeout_sec / 60)) + ' 分钟自动停止')
+                    : '空闲自动停止已关闭',
+                  snap.capture.busy && snap.capture.busy_reason ? ('当前活跃：' + snap.capture.busy_reason) : '',
+                  snap.capture.last_activity_at ? ('最近活动 ' + snap.capture.last_activity_at) : '',
+                ].filter(Boolean).join(' · '),
+              },
+                h('span', { className: 'ds-ha-dot ' + (snap.capture.active ? 'is-online' : 'is-offline') }),
+                '流量录制 ' + (snap.capture.active ? ('开' + (snap.capture.proxy_port ? ' · :' + snap.capture.proxy_port : '')) : '关'),
+              ) : null,
               sessionId && autoDispatch ? h('span', {
                 className: 'ds-ha-status-inline ' + (autoDispatch.enabled ? 'ok' : ''),
                 title: autoDispatch.enabled
