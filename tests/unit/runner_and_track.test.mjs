@@ -43,7 +43,11 @@ function resolveNpmCli() {
 function runNpm(args, { cwd, env, timeoutMs = 600000 } = {}) {
   const baseEnv = { ...(env || process.env) }
   delete baseEnv.NODE_TEST_CONTEXT
-  baseEnv.PATH = `${dirname(process.execPath)}${delimiter}${baseEnv.PATH || ''}`
+  // Windows 环境变量键大小写不敏感：普通对象展开会保留原生的 'Path'，再写 'PATH' 会产生两个键，npm 取到截断的 PATH
+  const existingPathKey = Object.keys(baseEnv).find(k => k.toLowerCase() === 'path')
+  const prevPath = existingPathKey ? baseEnv[existingPathKey] : ''
+  if (existingPathKey) delete baseEnv[existingPathKey]
+  baseEnv.PATH = `${dirname(process.execPath)}${delimiter}${prevPath || ''}`
   const npmCli = resolveNpmCli()
   if (npmCli) {
     return spawnSync(process.execPath, [npmCli, ...args], {

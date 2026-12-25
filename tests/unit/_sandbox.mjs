@@ -355,7 +355,7 @@ export function waitPortListen(port, timeoutMs = 20000, host = '127.0.0.1') {
       import('node:http').then(httpMod => {
         const req = httpMod.get({
           host, port, path: 'http://apf-control.internal/__ping',
-          headers: { Host: 'apf-control.internal', Connection: 'close' }, timeout: 1500,
+          headers: { Host: 'apf-control.internal', Connection: 'close' }, timeout: 1500, agent: false,
         }, (resHttp) => {
           resHttp.resume()
           resHttp.once('end', () => res())

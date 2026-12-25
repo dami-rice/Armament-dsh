@@ -109,7 +109,8 @@ function rawConnectAbsolute(port, method, absUrl, headers = {}) {
     const u = new URL(absUrl)
     const req = http.request({
       host: '127.0.0.1', port, method, path: absUrl,
-      headers: { Host: u.host, ...headers }, timeout: 10000,
+      // agent:false + Connection:close：mproxy 本地控制端点常主动关连接，禁止复用 globalAgent 半关闭 socket（Node 19+ keepAlive 默认开启会偶发 ECONNRESET）
+      headers: { Host: u.host, Connection: 'close', ...headers }, timeout: 10000, agent: false,
     }, (res) => {
       const chunks = []
       res.on('data', c => chunks.push(c))
