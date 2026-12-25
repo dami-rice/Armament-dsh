@@ -1,3 +1,9 @@
+## DSH 插件 0.8.2：Windows 测试基架修复与非活跃旧快照清理（2026-12-25）
+
+- **Windows 测试基架修复**：`tests/unit/runner_and_track.test.mjs` 的 `runNpm` 按大小写无关合并原 `PATH`/`Path` 后再统一写回，修复普通对象展开产生双键导致内层 npm 取到残缺 `PATH`（`pwsh`/`powershell` 找不到）的问题；`portable_exec_lifecycle.test.mjs` 与 `_sandbox.mjs` 的测试探针增加 `agent: false` / `Connection: close`，避免 keep-alive 复用半关闭连接触发 `ECONNRESET`。
+- **非活跃旧快照清理**：`capture/recorder.py` 新增 `cleanup_inactive_addon_snapshots()`，`start()` 在启动锁外尽力清理 `<target>/inventory/proxy-logs/mitm-addon-snapshot/` 下不被当前 `recorder.json` 引用的超龄快照目录（默认 1 小时保留期，保护活动引用与 `keep` 显式路径，跳过普通文件/symlink/junction，失败不影响已启动 mproxy）；新增 `tests/unit/test_recorder_snapshot_cleanup.py`（12 个单测）。
+- **全量门禁**：根目录 `npm test` 4/4 套件通过（外层 `node-unit`、`python-unit` 22/22、`node-integration`、内层 `node-gate-clean-set`），`exit 0`。
+
 ## DSH 插件 0.8.1：浏览器票据、mproxy 真伪与卫生、提示词单源与运行时锁定（2026-12-24）
 
 - **Worker 无密码浏览器票据**：`createBrowserSession` 签发限时绑定 `(intent_id, attempt_id, fencing_token)` 的会话票据（`X-APF-Session-Ticket`）与限定 `127.0.0.1` 代理（SPKI 固定、临时 user-data-dir），mproxy 本地验证票据并覆盖权威租约头；票据注册/撤销与 `apf-control.internal/__ping`、`__ticket` 本地处理、bridge key 鉴权且不写流量账本；关闭会话或租约 close 后旧票据与旧租约立即失效。
