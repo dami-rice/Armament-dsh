@@ -6,11 +6,11 @@
 
 <p align="center">
   <b>把 Armament 渗透测试编排装进 DeepSeek Harness。</b><br>
-  <sub>DSH 专用插件：会话级项目隔离 · Router / Worker 子代理 · Portable 统一执行 · 实时控制台 · 单包安装 · 面板内检查与一键更新</sub>
+  <sub>DSH 专用插件：会话级项目隔离 · Router / Worker 子代理 · Portable 统一执行 · 全局代理池 · 评分手册与 AI 评级 · 实时控制台 · 单包安装 · 面板内检查与一键更新</sub>
 </p>
 
 <p align="center">
-  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.8.8-7C3AED?style=flat-square">
+  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.9.4-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="update" src="https://img.shields.io/badge/%E6%9B%B4%E6%96%B0-%E9%9D%A2%E6%9D%BF%E4%B8%80%E9%94%AE%E5%8D%87%E7%BA%A7-22C55E?style=flat-square">
@@ -31,7 +31,7 @@
 
 ---
 
-> **项目状态**：`dsh-armament` **0.8.8**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；Armament 纯框架运行时文件已随本插件单包内置，无需另外安装。
+> **项目状态**：`dsh-armament` **0.9.4**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；Armament 纯框架运行时文件已随本插件单包内置，无需另外安装。
 
 ## 免责声明
 
@@ -62,6 +62,8 @@
 | **全局共享代理池** | 面板可添加/编辑/删除/测试代理（http/https/socks5/socks5h/socks4）并设默认出口（含「直连」）；所有项目/会话共享，存储于 `<dataDir>/proxy-pool.json`。Worker 可在 `armament_exec(proxy=...)` 临时选择代理或直连。 |
 | **AI 主动继续确认** | Worker 判断可能无法继续突破（但不过度保守）时调用 `armament_ask_continue`，面板弹窗让用户选择「继续执行 / 换方向 / 停止」；超时或未选择默认停止，结果写入审计。 |
 | **DSH 漏洞标准与自定义** | 默认使用平台无关的「Armament DSH 通用漏洞标准 v1.0」：confirmed 需独立复核，entry / controllability / sink 三段证据齐全、证据文件真实存在且等级不低于 low 才标记可报告；不再默认套用 EDUSRC 水洞词表。用户可在对话中让 Router 用 `armament_standard` 校验、设置或重置目标级 `<target>/vuln-standard.json`，未写字段继承 DSH 默认并留审计；详见 [VULN_STANDARD.md](VULN_STANDARD.md)。 |
+| **评分手册（仅本机数据目录）** | 面板「评分手册」卡片可查看、新建、编辑、复制、删除、导入/导出 JSON 并设为默认；手册包含 `code/title/criteria/score_min/score_max/severity` 与单选/多选模式，保存于 `<dataDir>/rubrics.json`。手册不随 git 仓库或 npm 包分发；EDUSRC 手册仅预置在本机数据目录，可通过 JSON 导入/导出备份。 |
+| **AI 评级（DSH 自身模型）** | 漏洞详情新增「AI 评级」按钮，经 `POST /api/armament/grade` 独立识别：优先使用 DSH 共享辅助模型（`auxiliaryModel.resolve`），否则回退 DSH 已配置模型目录，不新增插件级 LLM/API Key 配置。服务端严格校验未知/重复 code、分数区间、单选模式最多命中 1 条（EDUSRC 不累加）、总分与严重度一致；结果仅作参考存入 finding，不覆盖正式严重等级。 |
 | **Worker 回写与发现入账** | DSH Worker 的结果通过回环 HTTP 路由写入 Armament 官方 `body_api`（`/api/dsh/claim`、`/record`、`/heartbeat`、`/finish`、`/release`），不依赖 Worker 直接改状态文件；服务端对候选/确认发现按指纹做幂等去重，并支持 `related_intent_id` 归因；finding 的三段证据随 `segments` 持久化到 gate 判定中。 |
 | **人工确认与审计** | Scope 变更、写操作等继续由工具 `armament_action` 经 DSH 原生确认弹窗或插件面板弹窗取得用户确认；不再签发一次性 `actionRef`/Scope Grant 令牌，确认后直接执行并记录审计。 |
 | **宿主侧自动派单（默认开启）** | `AutoDispatchManager` 默认随项目创建/同步开启，通过 DSH Schedule 条件投递唤醒 Router；仅当用户在对话中明确要求关闭时持久化 `disabled_by_user`，之后不会被自动重开。 |
@@ -76,7 +78,7 @@
 
 ## 安装
 
-要求：DSH Desktop；控制面与仪表盘需要本机 Python **3.8+**（也可用 `pythonPath` 或环境变量 `ARMAMENT_PYTHON` 指定）；Worker 的 `armament_exec` 便携运行时需要一次脚本安装（Git for Windows 的便携 bash/curl + 已装 PyYAML/mitmproxy 的 venv，脚本会自动探测/创建）；能访问 GitHub；系统 `tar`（Windows 10+ 自带 `bsdtar`，供一键更新解压使用）。当前正式支持路径为 **Windows 10/11 x64**（PowerShell / pwsh）；POSIX 分支尚未作为发行物验收。
+要求：DSH Desktop；控制面与仪表盘需要本机 Python **3.8+**（也可用 `pythonPath` 或环境变量 `ARMAMENT_PYTHON` 指定）；Worker 的 `armament_exec` 便携运行时需要一次脚本安装（Git for Windows 的便携 bash/curl + 已装 PyYAML 的 venv，脚本会自动探测/创建，不再需要 mitmproxy）；能访问 GitHub；系统 `tar`（Windows 10+ 自带 `bsdtar`，供一键更新解压使用）。当前正式支持路径为 **Windows 10/11 x64**（PowerShell / pwsh）；POSIX 分支尚未作为发行物验收。
 
 1. 先**完全退出 DSH Desktop**。
 2. 在终端安装插件（任选一种）：
@@ -87,8 +89,8 @@ git clone https://github.com/dami-rice/Armament-dsh.git
 dsh plugin --profile desktop add D:\path\to\Armament-dsh
 
 # 方式 B：使用 npm pack 产物或发布 tarball
-npm pack                              # 产出 dsh-armament-0.8.8.tgz，不含 tests/缓存/运行数据
-dsh plugin --profile desktop add D:\path\to\dsh-armament-0.8.8.tgz
+npm pack                              # 产出 dsh-armament-0.9.4.tgz，不含 tests/缓存/运行数据
+dsh plugin --profile desktop add D:\path\to\dsh-armament-0.9.4.tgz
 ```
 
 3. 在插件仓库根目录安装便携运行时（只需一次，不需要管理员权限，不改系统 PATH/PAC/注册表）：
@@ -121,9 +123,9 @@ pwsh -NoProfile -File .\scripts\install-portable-runtime.ps1
 ## 可视化控制台
 
 - **页签位置**：DSH 会话内「Armament」页签，由 `client.js` 注册到 `conversation.view` 插槽。
-- **展示内容**：当前绑定项目、项目状态与更新时间、DSH Worker 运行状态、今日 DSH 测试记录（可点击查看事件详情）、意图队列、全局代理池（增删改/测试/设默认含直连）、确认发现详情、当前生效漏洞标准、近期时间线；AI 请求继续时弹出「继续执行 / 换方向 / 停止」确认框。
+- **展示内容**：当前绑定项目、项目状态与更新时间、DSH Worker 运行状态、今日 DSH 测试记录（可点击查看事件详情）、意图队列、全局代理池（增删改/测试/设默认含直连）、评分手册与编辑/导入导出、确认发现详情（含 AI 评级参考）、当前生效漏洞标准、近期时间线；AI 请求继续时弹出「继续执行 / 换方向 / 停止」确认框。
 - **已移除的噪音显示**：配额/预算、覆盖率与盲区、流量录制徽标、Planner 提醒相关面板项；后台仍照常执行自动派单，但不在面板提醒。
-- **面板交互**：代理池管理和继续确认在面板内直接完成；其余控制动作（暂停意图、增加 Worker、修改任务书等）仍通过对话中的 `armament_action` 经原生确认弹窗执行，确认后直接生效并写审计。
+- **面板交互**：代理池管理、评分手册管理、漏洞 AI 评级和继续确认在面板内直接完成；其余控制动作（暂停意图、增加 Worker、修改任务书等）仍通过对话中的 `armament_action` 经原生确认弹窗执行，确认后直接生效并写审计。
 - **本地仪表盘**：插件默认自动探测/复用或拉起内置仪表盘，仅监听 `127.0.0.1`；退出 DSH 时只停止插件自己拉起的子进程，不会杀掉外部已有仪表盘。
 
 ---
@@ -162,8 +164,10 @@ pwsh -NoProfile -File .\scripts\install-portable-runtime.ps1
           ├─ armament_exec（portable_exec.js / portable_runtime.js）
           │      → 便携 POSIX bash + 直接发包（按全局代理池注入 HTTP(S)_PROXY / NO_PROXY）
           ├─ proxy_pool.js      → 全局共享代理池（默认出口/直连切换、连通性测试）
+          ├─ rubric_store.js    → 本机评分手册库（<dataDir>/rubrics.json，导入/导出/默认）
+          ├─ llm_grader.js      → DSH 模型 AI 评级（辅助模型优先、Prompt、严格校验）
           ├─ dashboard_host.js → 内置 Python 仪表盘 127.0.0.1:8799
-          │      └─ 只读态势快照（无流量录制、无 mproxy 看门狗）
+          │      └─ 只读态势快照（无流量录制、无 mproxy 看门狗；finding 透传 rubric_grade）
           ├─ autodispatch.js   → DSH Schedule 条件唤醒 Router（默认开启）
           └─ updater.js        → GitHub commit SHA 解析（API/限流回退）、校验、备份与一键更新
           ▼
@@ -215,13 +219,15 @@ Armament-dsh/
 ├── service.js                # 桥接服务：目标/会话/工具/控制动作/快照裁剪/任务执行
 ├── portable_exec.js          # armament_exec 执行器：便携 bash、代理 env 注入、直接发包
 ├── proxy_pool.js             # 全局共享代理池（默认出口/直连/测试）
+├── rubric_store.js           # 本机评分手册存储（<dataDir>/rubrics.json，不随包分发手册数据）
+├── llm_grader.js             # DSH 宿主模型 AI 评级与严格输出校验
 ├── portable_runtime.js       # 便携运行时发现与 curlrc（无 mitmproxy 依赖）
 ├── dashboard_host.js         # 内置仪表盘托管：Python 发现与进程生命周期
 ├── updater.js                # 版本检查（commit SHA 钉死/回退）、下载校验、备份与一键更新
 ├── autodispatch.js           # 宿主侧条件自动派单（DSH Schedule，默认开启）
 ├── tools.js                  # Router / Worker 工具注册与提示词
 ├── worker_prompt.js          # Worker 提示词单一事实源
-├── client.js                 # 会话「Armament」页签与面板视图（代理池、继续确认弹窗）
+├── client.js                 # 会话「Armament」页签与面板视图（代理池、评分手册、AI 评级、继续确认弹窗）
 ├── cordis.patch.yml          # 插件 bundle 配置与 Agent 预设
 ├── scripts/                  # sync-version / build_prompts / install-portable-runtime.ps1 等
 ├── docs/                     # DSH_PLUGIN.md / PORTABLE.md / PROMPT_MAP.md 等
@@ -236,7 +242,7 @@ Armament-dsh/
 ## 校验
 
 ```powershell
-node --check index.js; node --check service.js; node --check updater.js; node --check dashboard_host.js; node --check autodispatch.js; node --check proxy_pool.js; node --check tools.js; node --check client.js
+node --check index.js; node --check service.js; node --check updater.js; node --check dashboard_host.js; node --check autodispatch.js; node --check proxy_pool.js; node --check rubric_store.js; node --check llm_grader.js; node --check tools.js; node --check client.js
 npm pack --dry-run --json    # 确认包内只有运行文件与文档，不含 tests/eval/缓存
 ```
 
@@ -247,6 +253,7 @@ npm pack --dry-run --json    # 确认包内只有运行文件与文档，不含 
 - **仅限授权目标**：只对用户明确授权且写入 `scope.hosts` 的精确 `host:port` 行动；不猜子域、不扩 CIDR、不跟跨 host 302。
 - **默认只读、显式放行写操作**：目标初始化默认只允许 GET/HEAD/OPTIONS；写/上传/状态变更与扩大 hosts/方法必须经人工确认（工具原生确认弹窗或面板弹窗），确认后直接执行并记入审计日志。
 - **出站直接发包 + 全局代理池**：Worker 所有目标请求经 `armament_exec` 发出的进程环境变量决定出口：默认走代理池中设为默认的代理，可显式 `proxy="direct"` 直连；代理池全局共享，不依赖 mproxy 流量录制或网络层硬拦截。
+- **AI 评级仅作参考**：评分手册保存在本机数据目录，不随仓库或安装包分发；AI 评级只写入 finding 的参考字段，不自动修改正式 `severity`/`severity_final`，模型输出必须通过严格 JSON 与手册规则校验才落库。
 - **证据门槛**：候选发现需经证据与独立复核才能成为确认发现；401/403/500、静态无泄露、本地闸门 403 不计为漏洞。
 - **本地回环**：仪表盘只监听 `127.0.0.1`；桥接路由要求已认证 peer；控制动作必须经 DSH 原生确认。
 - **不代签批准**：AI 不能代替用户签署授权或关闭目标；`close=true` 仅表示当前打法走完。
@@ -259,18 +266,18 @@ npm pack --dry-run --json    # 确认包内只有运行文件与文档，不含 
 | 文档 | 说明 |
 |---|---|
 | [docs/DSH_PLUGIN.md](docs/DSH_PLUGIN.md) | DSH 插件完整文档：版本历史、路由、配置、安装与更新细节 |
-| [docs/PORTABLE.md](docs/PORTABLE.md) | Portable 执行层 `armament_exec`：安装、运行时布局、代理/租约注入、排障 |
+| [docs/PORTABLE.md](docs/PORTABLE.md) | Portable 执行层 `armament_exec`：安装、运行时布局、全局代理池出口选择、错误码与排障 |
 | [VULN_STANDARD.md](VULN_STANDARD.md) | DSH 默认漏洞标准、三段证据、定级与可报告门槛、用户自定义标准方法 |
 | [docs/vuln-standard.schema.json](docs/vuln-standard.schema.json) | 自定义漏洞标准 JSON Schema |
 | [CHANGELOG.md](CHANGELOG.md) | 版本变更历史（含 DSH 各版本） |
 | [CONSTRAINTS.md](CONSTRAINTS.md) | 安全边界与约束红线 |
-| [使用说明.md](使用说明.md) | Armament 框架完整操作手册（底层命令与状态语义参考） |
+| [使用说明.md](使用说明.md) | Armament 框架完整操作手册（底层命令与状态语义参考；DSH 0.9+ 出站差异见顶部同步说明） |
 | [docs/BODY_API.md](docs/BODY_API.md) | Armament 控制面与状态 API 参考 |
-| [docs/R7-CAPTURE-LOOP.md](docs/R7-CAPTURE-LOOP.md) | 流量采集、覆盖度与 host next 契约 |
+| [docs/R7-CAPTURE-LOOP.md](docs/R7-CAPTURE-LOOP.md) | 框架历史流量采集与覆盖度契约（DSH 0.9+ 已移除 mproxy/流量录制） |
 | 内置 Armament 运行时 | 已随插件单包分发；底层框架语义可参考 [使用说明.md](使用说明.md) 与 `docs/` |
 
 ---
 
 <p align="center">
-  <sub>dsh-armament 0.8.8 · DeepSeek Harness 专用插件 · 仅限已获授权的安全测试与防御研究</sub>
+  <sub>dsh-armament 0.9.4 · DeepSeek Harness 专用插件 · 仅限已获授权的安全测试与防御研究</sub>
 </p>

@@ -1,6 +1,6 @@
 ---
 name: armament
-description: Armament —— 用 ai-pentest-framework（APF）驱动授权渗透测试。适用于受委托的授权渗透、漏洞验证、安全评估、红队作业等场景：需要按 Leader/Planner/Worker/Verifier 四角色分工、用任意 HTTP 工具测试并由旁路自动采集流量与记账、把结论落成可复算证据时使用。当用户提到 Armament、APF、ai-pentest-framework、授权渗透测试、渗透测试框架、漏洞复现取证时使用。不适用于未授权的目标探测，也不适用于纯代码审计或纯被动信息收集。
+description: Armament —— 用 ai-pentest-framework（APF）驱动授权渗透测试。适用于受委托的授权渗透、漏洞验证、安全评估、红队作业等场景：需要按 Leader/Planner/Worker/Verifier 四角色分工、经 armament_exec 直接发包（全局代理池）测试、把结论落成可复算证据时使用。当用户提到 Armament、APF、ai-pentest-framework、授权渗透测试、渗透测试框架、漏洞复现取证时使用。不适用于未授权的目标探测，也不适用于纯代码审计或纯被动信息收集。
 agent_created: true
 when_to_use: 用户要求用 APF 框架做授权渗透测试、需要多角色协作的漏洞验证、需要可复算证据的报告、或要按框架流程跑完整闭环时
 effort: high
@@ -10,7 +10,7 @@ license: 随框架原始许可
 
 # Armament —— APF 授权渗透测试（宿主版）
 
-> 宿主是大脑，框架是盔甲。框架不做 LLM 决策：它管范围锁、约束、预算、旁路取证、角色隔离和收口闸门；
+> 宿主是大脑，框架是盔甲。框架不做 LLM 决策：它管范围锁、约束、直接发包执行、角色隔离和收口闸门；
 > 你负责按框架返回的动作派角色、跑流程。完整参考在 `references/`，**开工不需要先把它们读完**。
 
 版本以 `framework/VERSION` 为准，具体字段以 `body.py --help` / `body.py <子命令> --help` 为准。
@@ -51,18 +51,16 @@ python body.py --target ./eng host next --brief --json
 - `WAIT`：等，别重复派单；`REPAIR_ORPHAN` / `CLOSE_GOAL` / `ACK_DIRECTIVE` / `REPORT_TO_USER`：照返回的 `command(s)` 执行。
 - `BLOCKED_REQUEST`：角色向用户/Leader 要授权或输入，转告用户，不要绕过。
 
-稳定契约只有三条：① `host next` 给下一步；② 流量走旁路 mproxy 自动采集与硬闸；③ `can-close.close=true` 只代表当前打法走完，不代表能交付。
+稳定契约只有三条：① `host next` 给下一步；② 发包经 `armament_exec` 直接发出、默认按全局代理池选出口（0.9+ 无 mproxy/流量录制/租约头）；③ `can-close.close=true` 只代表当前打法走完，不代表能交付。
 **遇到文档与实现不一致，以 `--help` 和返回 JSON 为准，并反馈差异，不要为迁就文档改框架。**
 
 ## 三、不能破的底线
 
 1. **授权与 scope**：只打用户给出、写进 scope 的精确 `host:port`；不跨 scope、不扫网段、不碰未授权 host。**默认只读（GET/HEAD/OPTIONS）**；写/上传/删除/状态变更必须用户明确授权后加 `--allow-write` 或扩展 `scope.allowed_methods`。破坏性动作须写清恢复方案。
 2. **四角色隔离**：Planner 只派单不下场发包；Worker 按意图干活；Verifier 独立复核证据（`agent_id_only` 等于没复核）。Leader 负责编排与对用户汇报。
-3. **旁路取证**：所有 HTTP 尽量走框架自动拉起的 mproxy 旁路（`body.py` 的 target 命令会自动 ensure；需要时 `capture.py --target <T> ensure`）。
-   Worker 直接用 curl / Python / 浏览器等任意工具访问目标即可，框架按 running intent 自动记配额并在代理层硬拦越界/超限（403 + `X-APF-Guard`）。
-   多意图并行时必须带 `X-APF-Intent: <intent_id>` 请求头归属流量与配额。旧 `probe.py` 已彻底移除，不再有直连出口。
-4. **预算**：每个 intent 配额默认 200、硬下限 100（侦察 100–150，利用/验证 150–300，利用链 300+），**没有全渗透总请求上限**；
-   接近 70% 且有正信号由 Planner 追加预算；`min_gap` 最小 1.0 秒防手滑。
+3. **直接发包与证据链**：DSH 0.9+ 已移除 mproxy/流量录制；Worker 所有 shell 命令与目标请求统一通过 `armament_exec` 在便携 bash 中直接发包，出口由面板「代理池」全局决定（默认走默认代理，可显式 `proxy="direct"` 直连），不再需要租约请求头/CA。
+   不靠网络层硬闸拦截越界：授权范围以 mission/scope 与用户确认为准，写/上传/删除/状态变更及扩权必须先获得用户确认；证据仍通过 `armament_record`/证据目录写入并独立复核。
+4. **预算与继续确认**：DSH 0.9+ 已从控制面移除配额/预算展示与强制统计，不要因“配额/预算”字样自行停止正常测试；认真尝试主要方向仍判断可能无法突破（但不过度保守）时调用 `armament_ask_continue` 请用户选择继续/换方向/停止。
 5. **诚实收口**：没有可复现证据与独立复核不得写 `confirmed`；确实没洞就如实 ruled_out / 写缺口。`can-close` 的硬阻塞不要绕过。
 
 ## 四、命令速查
@@ -72,7 +70,7 @@ python body.py --target ./eng host next --brief --json
 python body.py --target ./eng status
 python body.py --target ./eng state
 python body.py --target ./eng can-close
-python body.py --target ./eng doctor          # 环境/旁路/角色健康
+python body.py --target ./eng doctor          # 环境/角色健康
 
 # 角色/消息（通常 host next 会直接给命令，照抄即可）
 python body.py --target ./eng --role Leader role status
