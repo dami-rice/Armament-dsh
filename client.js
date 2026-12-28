@@ -13,6 +13,19 @@ window.__ModuleLoader__.load({
 .ds-ha-title { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.2px; line-height: 1.25; }
 .ds-ha-sub { margin: 5px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; }
 .ds-ha-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; width: 100%; }
+.ds-ha-tabs { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 2px; overflow-x: auto; padding: 4px 0 0; margin: -4px 0 -2px; border-bottom: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-base); scrollbar-width: none; }
+.ds-ha-tabs::-webkit-scrollbar { display: none; }
+.ds-ha-tab { position: relative; flex: none; display: inline-flex; align-items: center; gap: 6px; height: 38px; padding: 0 14px; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent; border-radius: 8px 8px 0 0; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: color .12s ease, background-color .12s ease, border-color .12s ease; }
+.ds-ha-tab:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.ds-ha-tab:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -2px; }
+.ds-ha-tab.is-active { color: var(--dsw-alias-state-business-primary); border-bottom-color: var(--dsw-alias-state-business-primary); font-weight: 650; }
+.ds-ha-tab-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; box-sizing: border-box; padding: 0 5px; border-radius: 999px; background: var(--dsw-alias-bg-layer-3); color: var(--dsw-alias-label-secondary); font-size: 10.5px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
+.ds-ha-tab.is-active .ds-ha-tab-badge { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 15%, transparent); color: var(--dsw-alias-state-business-primary); }
+.ds-ha-tab-badge.is-warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-label) 16%, transparent); color: var(--dsw-alias-state-warn-label); }
+.ds-ha-tab-badge.is-danger { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 14%, transparent); color: var(--dsw-alias-state-error-primary); }
+.ds-ha-tab-badge.is-ok { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 14%, transparent); color: var(--dsw-alias-state-success-primary); }
+.ds-ha-tabpanel { display: flex; flex-direction: column; gap: 16px; min-width: 0; outline: none; }
+.ds-ha-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .ds-ha-select, .ds-ha-btn { height: 32px; box-sizing: border-box; border-radius: 9px; border: 0.5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font-size: 12px; padding: 0 12px; }
 .ds-ha-select { max-width: 390px; }
 .ds-ha-target-picker { position: relative; max-width: 430px; }
@@ -530,6 +543,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [selectedEventKey, setSelectedEventKey] = useState('')
       const [findingSeverity, setFindingSeverity] = useState('all')
       const [findingExpanded, setFindingExpanded] = useState(false)
+      const [panelTab, setPanelTab] = useState('overview')
       const [proxyDialog, setProxyDialog] = useState(null)
       const [proxyBusy, setProxyBusy] = useState(false)
       const [proxyError, setProxyError] = useState('')
@@ -1522,245 +1536,301 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
             )
           })),
         ) : null
-        return h(React.Fragment, null,
+        const dangerBlockers = blockers.some(b => b && (b.severity === 'danger' || /critical|high|危险|严重|高危/.test(String(b.severity || ''))))
+        const tabs = [
+          { key: 'overview', label: '概览', badge: blockers.length ? String(blockers.length) : '', tone: dangerBlockers ? 'danger' : (blockers.length ? 'warn' : '') },
+          { key: 'findings', label: '发现', badge: snap.finding_counts.confirmed ? String(snap.finding_counts.confirmed) : '', tone: '' },
+          { key: 'tasks', label: '任务', badge: sortedIntents.length ? String(sortedIntents.length) : '', tone: dshActive.length ? 'ok' : '' },
+          { key: 'config', label: '配置', badge: '', tone: '' },
+        ]
+        const activeTab = tabs.some(t => t.key === panelTab) ? panelTab : 'overview'
+        const tabBar = h('div', { className: 'ds-ha-tabs', role: 'tablist', 'aria-label': 'Armament 功能标签' },
+          tabs.map(t => h('button', {
+            key: t.key,
+            type: 'button',
+            role: 'tab',
+            id: 'ds-ha-tab-' + t.key,
+            'aria-selected': activeTab === t.key ? 'true' : 'false',
+            'aria-controls': 'ds-ha-tabpanel-' + t.key,
+            className: 'ds-ha-tab' + (activeTab === t.key ? ' is-active' : ''),
+            onClick: () => setPanelTab(t.key),
+          },
+            h('span', null, t.label),
+            t.badge !== '' ? h('span', { className: 'ds-ha-tab-badge' + (t.tone ? ' is-' + t.tone : '') }, String(t.badge)) : null,
+          ))
+        )
+
+        const statsPanel = h('div', { className: 'ds-ha-stats' },
+          h('div', { className: 'ds-ha-stat' },
+            h('div', { className: 'ds-ha-stat-label' }, '已确认发现'),
+            h('div', { className: 'ds-ha-stat-row' },
+              h('span', { className: 'ds-ha-stat-value' }, String(snap.finding_counts.confirmed)),
+              h('span', { className: 'ds-ha-stat-sub' }, '共 ' + snap.finding_counts.total + ' 条 · 可报告 ' + snap.finding_counts.reportable + ' 条'),
+            ),
+          ),
+          h('div', { className: 'ds-ha-stat' },
+            h('div', { className: 'ds-ha-stat-label' }, '意图队列'),
+            h('div', { className: 'ds-ha-stat-row' },
+              h('span', { className: 'ds-ha-stat-value' }, String(snap.intent_counts.total)),
+              h('span', { className: 'ds-ha-stat-sub' }, intentStatus.slice(0, 4).map(([k, v]) => k + ' ' + v).join(' · ') || '暂无意图'),
+            ),
+          ),
+          h('div', { className: 'ds-ha-stat' },
+            h('div', { className: 'ds-ha-stat-label' }, '默认出口'),
+            h('div', { className: 'ds-ha-stat-row' },
+              h('span', { className: 'ds-ha-stat-value' }, defaultEgressLabel),
+              h('span', { className: 'ds-ha-stat-sub' }, '全局共享代理池 · 共 ' + proxyList.length + ' 个代理'),
+            ),
+          ),
+        )
+
+        const workerPanel = h('section', { className: 'ds-ha-panel ds-ha-worker-panel' },
+          h('div', { className: 'ds-ha-panel-head' },
+            h('div', { className: 'ds-ha-panel-heading' },
+              h('h3', { className: 'ds-ha-panel-title' }, 'Worker 状态'),
+              h('span', { className: 'ds-ha-panel-meta' }, dshActive.length ? (dshActive.length + ' 个 DSH Worker 执行中') : '暂无执行中的 DSH Worker'),
+            ),
+          ),
+          dshActive.length
+            ? h('div', { className: 'ds-ha-dsh-workers' }, dshActive.map(renderDshWorker))
+            : h('div', { className: 'ds-ha-empty' }, '当前没有运行中的 DSH Worker 子代理'),
+        )
+
+        const dshActiveNotice = dshActive.length ? h('div', { className: 'ds-ha-notice ok' },
+          h('span', { className: 'ds-ha-notice-dot' }),
+          h('div', { className: 'ds-ha-notice-body' },
+            h('div', { className: 'ds-ha-notice-title' }, dshActive.length + ' 个 DSH Worker 正在工作'),
+            h('div', { className: 'ds-ha-notice-detail' }, dshActive.map(w => w.name || 'DSH Worker').join('、') + ' 正在执行 · 结束后自动收起'),
+          ),
+        ) : null
+
+        const overviewPanel = h(React.Fragment, null,
           bannerNotice,
           campaignPanel,
           blockersPanel,
-          h('section', { className: 'ds-ha-panel ds-ha-worker-panel' },
-            h('div', { className: 'ds-ha-panel-head' },
-              h('div', { className: 'ds-ha-panel-heading' },
-                h('h3', { className: 'ds-ha-panel-title' }, 'Worker 状态'),
-                h('span', { className: 'ds-ha-panel-meta' }, dshActive.length ? (dshActive.length + ' 个 DSH Worker 执行中') : '暂无执行中的 DSH Worker'),
-              ),
-            ),
-            dshActive.length
-              ? h('div', { className: 'ds-ha-dsh-workers' }, dshActive.map(renderDshWorker))
-              : h('div', { className: 'ds-ha-empty' }, '当前没有运行中的 DSH Worker 子代理'),
-          ),
+          statsPanel,
+          workerPanel,
+          dshActiveNotice,
+        )
 
-          dshActive.length ? h('div', { className: 'ds-ha-notice ok' },
-            h('span', { className: 'ds-ha-notice-dot' }),
-            h('div', { className: 'ds-ha-notice-body' },
-              h('div', { className: 'ds-ha-notice-title' }, dshActive.length + ' 个 DSH Worker 正在工作'),
-              h('div', { className: 'ds-ha-notice-detail' }, dshActive.map(w => w.name || 'DSH Worker').join('、') + ' 正在执行 · 结束后自动收起'),
-            ),
+        const findingsSection = h('section', { className: 'ds-ha-panel' },
+          h('div', { className: 'ds-ha-panel-head' },
+            h('h3', { className: 'ds-ha-panel-title' }, '确认发现'),
+            h('span', { className: 'ds-ha-panel-meta' }, '已确认 ' + snap.finding_counts.confirmed + ' · 可报告 ' + snap.finding_counts.reportable + ' · 点击查看详情' + (snap.vuln_standard && snap.vuln_standard.name ? ' · 标准：' + snap.vuln_standard.name + (snap.vuln_standard.is_custom ? '（自定义）' : '（默认）') : '')),
+          ),
+          h('div', { className: 'ds-ha-sev-filter', role: 'group', 'aria-label': '按危险等级筛选确认发现' },
+            severityFilters.map(item => {
+              const active = activeFindingSeverity === item.key
+              const count = severityCounts[item.key] || 0
+              return h('button', {
+                type: 'button',
+                key: item.key,
+                className: 'ds-ha-sev-chip sev-' + item.key + (active ? ' is-active' : '') + (count === 0 ? ' is-zero' : ''),
+                'aria-pressed': active ? 'true' : 'false',
+                title: item.key === 'all' ? '显示全部漏洞' : ('只看' + item.label + '级别漏洞'),
+                onClick: () => {
+                  setFindingSeverity(item.key)
+                  setFindingExpanded(false)
+                },
+              },
+                item.key === 'all' ? null : h('span', { className: 'ds-ha-sev-dot', 'aria-hidden': 'true' }),
+                h('span', { className: 'ds-ha-sev-name' }, item.label),
+                h('span', { className: 'ds-ha-sev-count' }, String(count)),
+              )
+            }),
+          ),
+          visibleFindings.length
+            ? h('div', { className: 'ds-ha-list' }, visibleFindings.map(f => h('button', {
+              type: 'button',
+              className: 'ds-ha-finding-row',
+              key: f.id,
+              onClick: () => {
+                setSelectedEventKey('')
+                setSelectedFindingId(f.id)
+              },
+              title: '点击查看漏洞详情',
+            },
+              h('div', { className: 'ds-ha-row-top' },
+                h('div', { className: 'ds-ha-row-title' }, f.title || f.id),
+                h(Tag, { tone: severityTone(f.severity_cn || f.severity) }, (f.severity_cn || f.severity || '未知') + (f.reportable ? ' · 可报告' : '')),
+              ),
+              h('div', { className: 'ds-ha-row-sub dim' }, f.id + ' · ' + (f.state_cn || f.state || '未知') + (f.category ? ' · ' + f.category : '') + (f.cwe ? ' · ' + f.cwe : '')),
+            )))
+            : h('div', { className: 'ds-ha-empty ds-ha-finding-empty' }, findingEmptyText),
+          hiddenFindingCount > 0
+            ? h('button', { type: 'button', className: 'ds-ha-finding-more', onClick: () => setFindingExpanded(true) }, '展开其余 ' + hiddenFindingCount + ' 条')
+            : (findingExpanded && filteredFindings.length > FINDING_PREVIEW_LIMIT
+              ? h('button', { type: 'button', className: 'ds-ha-finding-more', onClick: () => setFindingExpanded(false) }, '收起列表')
+              : null),
+        )
+
+        const findingsPanel = h('div', { className: 'ds-ha-stack' }, findingsSection)
+
+        const todayPanel = h('section', { className: 'ds-ha-panel' },
+          h('div', { className: 'ds-ha-panel-head' },
+            h('h3', { className: 'ds-ha-panel-title' }, '今日 DSH 测试'),
+            h('span', { className: 'ds-ha-panel-meta' }, dshTodayRowsAll.length ? ('今日动作 ' + dshTodayRowsAll.length + ' 条 · 证据 ' + dshEvidenceToday + ' 条 · 点击查看详情') : '今日暂无'),
+          ),
+          dshTodayRows.length
+            ? h('div', { className: 'ds-ha-feed' }, dshTodayRows.map((e, idx) => h('button', {
+              type: 'button',
+              className: 'ds-ha-feed-row',
+              key: eventKey(e) + '-' + idx,
+              title: '点击查看测试事件详情',
+              onClick: () => {
+                setSelectedFindingId('')
+                setSelectedEventKey(eventKey(e))
+              },
+            },
+              h('div', { className: 'ds-ha-feed-meta' },
+                h('span', { className: 'ds-ha-feed-time' }, timelineStamp(e) || e.ts || ''),
+                e.kind ? h('span', { className: 'ds-ha-feed-kind' }, eventKindLabel(e.kind)) : null,
+              ),
+              h('div', { className: 'ds-ha-feed-text' }, cleanEventText(e) || '（无描述）'),
+            )))
+            : h('div', { className: 'ds-ha-empty' }, '今天暂无 DSH 回写。让 DSH Worker 在 Planner 派单后调用 armament_attach 绑定、armament_record / armament_finish 后，这里会显示今日测试记录。'),
+          dshDoneToday.length ? h('div', { className: 'ds-ha-pill-row' },
+            dshDoneToday.slice(0, 3).map(i => h('span', { className: 'ds-ha-pill ok', key: i.id }, '已完成 ' + i.id + ' · ' + (i.verdict || '已收尾')))
           ) : null,
+        )
 
-          h('div', { className: 'ds-ha-stats' },
-            h('div', { className: 'ds-ha-stat' },
-              h('div', { className: 'ds-ha-stat-label' }, '已确认发现'),
-              h('div', { className: 'ds-ha-stat-row' },
-                h('span', { className: 'ds-ha-stat-value' }, String(snap.finding_counts.confirmed)),
-                h('span', { className: 'ds-ha-stat-sub' }, '共 ' + snap.finding_counts.total + ' 条 · 可报告 ' + snap.finding_counts.reportable + ' 条'),
+        const intentsPanel = h('section', { className: 'ds-ha-panel' },
+          h('div', { className: 'ds-ha-panel-head' },
+            h('h3', { className: 'ds-ha-panel-title' }, '意图队列'),
+            h('span', { className: 'ds-ha-panel-meta' }, '共 ' + sortedIntents.length + ' 条 · 显示前 ' + Math.min(8, sortedIntents.length) + ' 条'),
+          ),
+          sortedIntents.length
+            ? h('div', { className: 'ds-ha-list' }, sortedIntents.slice(0, 8).map(i => {
+              return h('div', { className: 'ds-ha-row', key: i.id },
+                h('div', { className: 'ds-ha-intent-head' },
+                  h(Tag, { tone: intentTone(i.status, i.status_cn) }, i.status_cn || i.status || '未知'),
+                  h('span', { className: 'ds-ha-intent-id' }, i.id),
+                  i.test_class ? h('span', { className: 'ds-ha-panel-meta' }, i.test_class) : null,
+                  i.owner ? h('span', { className: 'ds-ha-panel-meta', style: { marginLeft: 'auto' } }, i.owner) : null,
+                ),
+                h('div', { className: 'ds-ha-row-sub' }, i.summary || '（无摘要）'),
+                i.paused_reason ? h('div', { className: 'ds-ha-row-sub dim' }, '暂停原因：' + i.paused_reason) : null,
+                i.quarantine_reason ? h('div', { className: 'ds-ha-row-sub dim' }, '隔离原因：' + i.quarantine_reason) : null,
+              )
+            }))
+            : h('div', { className: 'ds-ha-empty' }, '当前没有意图'),
+        )
+
+        const goalsPanel = h('section', { className: 'ds-ha-panel' },
+          h('div', { className: 'ds-ha-panel-head' },
+            h('h3', { className: 'ds-ha-panel-title' }, '目标'),
+            h('span', { className: 'ds-ha-panel-meta' }, (snap.goals || []).length + ' 个'),
+          ),
+          (snap.goals || []).length
+            ? h('div', { className: 'ds-ha-list' }, snap.goals.slice(0, 5).map(g => h('div', { className: 'ds-ha-row', key: g.id },
+              h('div', { className: 'ds-ha-row-top' },
+                h('div', { className: 'ds-ha-row-title' }, g.text || g.id),
+                h(Tag, { tone: g.state === 'open' ? 'info' : '' }, g.state_cn || g.state || '未知'),
               ),
+              h('div', { className: 'ds-ha-row-sub dim' }, '发现 ' + g.linked_findings + ' · 运行意图 ' + g.running_intents + (g.metric ? ' · ' + g.metric : '')),
+            )))
+            : h('div', { className: 'ds-ha-empty' }, '没有任务目标'),
+        )
+
+        const timelinePanel = h('section', { className: 'ds-ha-panel' },
+          h('div', { className: 'ds-ha-panel-head' },
+            h('h3', { className: 'ds-ha-panel-title' }, '近期时间线'),
+            h('span', { className: 'ds-ha-panel-meta' }, '最近 ' + (snap.timeline || []).length + ' 条'),
+          ),
+          (snap.timeline || []).length
+            ? h('div', { className: 'ds-ha-list' }, snap.timeline.slice().reverse().slice(0, 8).map((e, idx) => h('div', { className: 'ds-ha-timeline-row', key: idx },
+              h('span', { className: 'ds-ha-timeline-ts' }, timelineStamp(e)),
+              h('span', { className: 'ds-ha-timeline-text' }, cleanEventText(e) || e.text || ''),
+            )))
+            : h('div', { className: 'ds-ha-empty' }, '暂无时间线'),
+        )
+
+        const tasksPanel = h('div', { className: 'ds-ha-main' },
+          h('div', { className: 'ds-ha-col' },
+            todayPanel,
+            intentsPanel,
+          ),
+          h('div', { className: 'ds-ha-col' },
+            goalsPanel,
+            timelinePanel,
+          ),
+        )
+
+        const proxySection = h('section', { className: 'ds-ha-panel ds-ha-proxy-panel' },
+          h('div', { className: 'ds-ha-panel-head' },
+            h('div', { className: 'ds-ha-panel-heading' },
+              h('h3', { className: 'ds-ha-panel-title' }, '代理池'),
+              h('span', { className: 'ds-ha-panel-meta' }, '全局共享 · 默认：' + defaultEgressLabel + ' · 共 ' + proxyList.length + ' 个'),
             ),
-            h('div', { className: 'ds-ha-stat' },
-              h('div', { className: 'ds-ha-stat-label' }, '意图队列'),
-              h('div', { className: 'ds-ha-stat-row' },
-                h('span', { className: 'ds-ha-stat-value' }, String(snap.intent_counts.total)),
-                h('span', { className: 'ds-ha-stat-sub' }, intentStatus.slice(0, 4).map(([k, v]) => k + ' ' + v).join(' · ') || '暂无意图'),
-              ),
-            ),
-            h('div', { className: 'ds-ha-stat' },
-              h('div', { className: 'ds-ha-stat-label' }, '默认出口'),
-              h('div', { className: 'ds-ha-stat-row' },
-                h('span', { className: 'ds-ha-stat-value' }, defaultEgressLabel),
-                h('span', { className: 'ds-ha-stat-sub' }, '全局共享代理池 · 共 ' + proxyList.length + ' 个代理'),
-              ),
+            h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+              h('button', { type: 'button', className: 'ds-ha-btn', disabled: proxyBusy, onClick: openAddProxyDialog }, '+ 添加代理'),
+              h('button', {
+                type: 'button',
+                className: 'ds-ha-btn' + (proxyPool.default_id === 'direct' ? ' is-primary' : ''),
+                disabled: proxyBusy || proxyPool.default_id === 'direct',
+                onClick: () => proxyAction('set_default', { id: 'direct' }),
+              }, '默认直连'),
             ),
           ),
-
-          h('div', { className: 'ds-ha-main' },
-            h('div', { className: 'ds-ha-col' },
-              h('section', { className: 'ds-ha-panel' },
-                h('div', { className: 'ds-ha-panel-head' },
-                  h('h3', { className: 'ds-ha-panel-title' }, '今日 DSH 测试'),
-                  h('span', { className: 'ds-ha-panel-meta' }, dshTodayRowsAll.length ? ('今日动作 ' + dshTodayRowsAll.length + ' 条 · 证据 ' + dshEvidenceToday + ' 条 · 点击查看详情') : '今日暂无'),
-                ),
-                dshTodayRows.length
-                  ? h('div', { className: 'ds-ha-feed' }, dshTodayRows.map((e, idx) => h('button', {
-                    type: 'button',
-                    className: 'ds-ha-feed-row',
-                    key: eventKey(e) + '-' + idx,
-                    title: '点击查看测试事件详情',
-                    onClick: () => {
-                      setSelectedFindingId('')
-                      setSelectedEventKey(eventKey(e))
-                    },
-                  },
-                    h('div', { className: 'ds-ha-feed-meta' },
-                      h('span', { className: 'ds-ha-feed-time' }, timelineStamp(e) || e.ts || ''),
-                      e.kind ? h('span', { className: 'ds-ha-feed-kind' }, eventKindLabel(e.kind)) : null,
-                    ),
-                    h('div', { className: 'ds-ha-feed-text' }, cleanEventText(e) || '（无描述）'),
-                  )))
-                  : h('div', { className: 'ds-ha-empty' }, '今天暂无 DSH 回写。让 DSH Worker 在 Planner 派单后调用 armament_attach 绑定、armament_record / armament_finish 后，这里会显示今日测试记录。'),
-                dshDoneToday.length ? h('div', { className: 'ds-ha-pill-row' },
-                  dshDoneToday.slice(0, 3).map(i => h('span', { className: 'ds-ha-pill ok', key: i.id }, '已完成 ' + i.id + ' · ' + (i.verdict || '已收尾')))
-                ) : null,
-              ),
-
-              h('section', { className: 'ds-ha-panel' },
-                h('div', { className: 'ds-ha-panel-head' },
-                  h('h3', { className: 'ds-ha-panel-title' }, '意图队列'),
-                  h('span', { className: 'ds-ha-panel-meta' }, '共 ' + sortedIntents.length + ' 条 · 显示前 ' + Math.min(8, sortedIntents.length) + ' 条'),
-                ),
-                sortedIntents.length
-                  ? h('div', { className: 'ds-ha-list' }, sortedIntents.slice(0, 8).map(i => {
-                    return h('div', { className: 'ds-ha-row', key: i.id },
-                      h('div', { className: 'ds-ha-intent-head' },
-                        h(Tag, { tone: intentTone(i.status, i.status_cn) }, i.status_cn || i.status || '未知'),
-                        h('span', { className: 'ds-ha-intent-id' }, i.id),
-                        i.test_class ? h('span', { className: 'ds-ha-panel-meta' }, i.test_class) : null,
-                        i.owner ? h('span', { className: 'ds-ha-panel-meta', style: { marginLeft: 'auto' } }, i.owner) : null,
-                      ),
-                      h('div', { className: 'ds-ha-row-sub' }, i.summary || '（无摘要）'),
-                      i.paused_reason ? h('div', { className: 'ds-ha-row-sub dim' }, '暂停原因：' + i.paused_reason) : null,
-                      i.quarantine_reason ? h('div', { className: 'ds-ha-row-sub dim' }, '隔离原因：' + i.quarantine_reason) : null,
-                    )
-                  }))
-                  : h('div', { className: 'ds-ha-empty' }, '当前没有意图'),
-              ),
-
-              h('section', { className: 'ds-ha-panel' },
-                h('div', { className: 'ds-ha-panel-head' },
-                  h('h3', { className: 'ds-ha-panel-title' }, '目标'),
-                  h('span', { className: 'ds-ha-panel-meta' }, (snap.goals || []).length + ' 个'),
-                ),
-                (snap.goals || []).length
-                  ? h('div', { className: 'ds-ha-list' }, snap.goals.slice(0, 5).map(g => h('div', { className: 'ds-ha-row', key: g.id },
-                    h('div', { className: 'ds-ha-row-top' },
-                      h('div', { className: 'ds-ha-row-title' }, g.text || g.id),
-                      h(Tag, { tone: g.state === 'open' ? 'info' : '' }, g.state_cn || g.state || '未知'),
-                    ),
-                    h('div', { className: 'ds-ha-row-sub dim' }, '发现 ' + g.linked_findings + ' · 运行意图 ' + g.running_intents + (g.metric ? ' · ' + g.metric : '')),
-                  )))
-                  : h('div', { className: 'ds-ha-empty' }, '没有任务目标'),
-              ),
-            ),
-
-            h('div', { className: 'ds-ha-col' },
-              h('section', { className: 'ds-ha-panel' },
-                h('div', { className: 'ds-ha-panel-head' },
-                  h('h3', { className: 'ds-ha-panel-title' }, '确认发现'),
-                  h('span', { className: 'ds-ha-panel-meta' }, '已确认 ' + snap.finding_counts.confirmed + ' · 可报告 ' + snap.finding_counts.reportable + ' · 点击查看详情' + (snap.vuln_standard && snap.vuln_standard.name ? ' · 标准：' + snap.vuln_standard.name + (snap.vuln_standard.is_custom ? '（自定义）' : '（默认）') : '')),
-                ),
-                h('div', { className: 'ds-ha-sev-filter', role: 'group', 'aria-label': '按危险等级筛选确认发现' },
-                  severityFilters.map(item => {
-                    const active = activeFindingSeverity === item.key
-                    const count = severityCounts[item.key] || 0
-                    return h('button', {
-                      type: 'button',
-                      key: item.key,
-                      className: 'ds-ha-sev-chip sev-' + item.key + (active ? ' is-active' : '') + (count === 0 ? ' is-zero' : ''),
-                      'aria-pressed': active ? 'true' : 'false',
-                      title: item.key === 'all' ? '显示全部漏洞' : ('只看' + item.label + '级别漏洞'),
-                      onClick: () => {
-                        setFindingSeverity(item.key)
-                        setFindingExpanded(false)
-                      },
-                    },
-                      item.key === 'all' ? null : h('span', { className: 'ds-ha-sev-dot', 'aria-hidden': 'true' }),
-                      h('span', { className: 'ds-ha-sev-name' }, item.label),
-                      h('span', { className: 'ds-ha-sev-count' }, String(count)),
-                    )
-                  }),
-                ),
-                visibleFindings.length
-                  ? h('div', { className: 'ds-ha-list' }, visibleFindings.map(f => h('button', {
-                    type: 'button',
-                    className: 'ds-ha-finding-row',
-                    key: f.id,
-                    onClick: () => {
-                      setSelectedEventKey('')
-                      setSelectedFindingId(f.id)
-                    },
-                    title: '点击查看漏洞详情',
-                  },
-                    h('div', { className: 'ds-ha-row-top' },
-                      h('div', { className: 'ds-ha-row-title' }, f.title || f.id),
-                      h(Tag, { tone: severityTone(f.severity_cn || f.severity) }, (f.severity_cn || f.severity || '未知') + (f.reportable ? ' · 可报告' : '')),
-                    ),
-                    h('div', { className: 'ds-ha-row-sub dim' }, f.id + ' · ' + (f.state_cn || f.state || '未知') + (f.category ? ' · ' + f.category : '') + (f.cwe ? ' · ' + f.cwe : '')),
-                  )))
-                  : h('div', { className: 'ds-ha-empty ds-ha-finding-empty' }, findingEmptyText),
-                hiddenFindingCount > 0
-                  ? h('button', { type: 'button', className: 'ds-ha-finding-more', onClick: () => setFindingExpanded(true) }, '展开其余 ' + hiddenFindingCount + ' 条')
-                  : (findingExpanded && filteredFindings.length > FINDING_PREVIEW_LIMIT
-                    ? h('button', { type: 'button', className: 'ds-ha-finding-more', onClick: () => setFindingExpanded(false) }, '收起列表')
-                    : null),
-              ),
-
-              h('section', { className: 'ds-ha-panel ds-ha-proxy-panel' },
-                h('div', { className: 'ds-ha-panel-head' },
-                  h('div', { className: 'ds-ha-panel-heading' },
-                    h('h3', { className: 'ds-ha-panel-title' }, '代理池'),
-                    h('span', { className: 'ds-ha-panel-meta' }, '全局共享 · 默认：' + defaultEgressLabel + ' · 共 ' + proxyList.length + ' 个'),
+          proxyNotice ? h('div', { className: 'ds-ha-campaign-hint' }, proxyNotice) : null,
+          proxyError ? h('div', { className: 'ds-ha-campaign-warning danger' }, proxyError) : null,
+          !proxyList.length
+            ? h('div', { className: 'ds-ha-empty' }, '尚未配置代理：Worker 默认直连；添加代理后可设为默认出口，Worker 也可在 armament_exec 用 proxy 参数临时选代理或直连。')
+            : h('div', { className: 'ds-ha-list' }, proxyList.map(p => {
+              const isDefault = proxyPool.default_id === p.id
+              const checkOk = p.last_check_ok === true
+              const checkFail = Boolean(p.last_check_at) && p.last_check_ok === false
+              const checkLabel = checkOk ? '测试可用' : (checkFail ? '测试失败' : '未测试')
+              return h('div', { className: 'ds-ha-row', key: p.id },
+                h('div', { className: 'ds-ha-row-top' },
+                  h('div', { className: 'ds-ha-row-title' },
+                    (p.name || p.id) + ' ',
+                    isDefault ? h(Tag, { tone: 'info' }, '默认') : null,
+                    p.enabled === false ? h(Tag, { tone: 'danger' }, '已禁用') : null,
+                    h(Tag, { tone: checkOk ? 'ok' : (checkFail ? 'danger' : '') }, checkLabel),
                   ),
-                  h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
-                    h('button', { type: 'button', className: 'ds-ha-btn', disabled: proxyBusy, onClick: openAddProxyDialog }, '+ 添加代理'),
+                  h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
+                    !isDefault && p.enabled !== false ? h('button', {
+                      type: 'button', className: 'ds-ha-btn', disabled: proxyBusy,
+                      onClick: () => proxyAction('set_default', { id: p.id }),
+                    }, '设为默认') : null,
+                    h('button', { type: 'button', className: 'ds-ha-btn', disabled: proxyBusy, onClick: () => proxyAction('test', { id: p.id }) }, '测试'),
+                    h('button', { type: 'button', className: 'ds-ha-btn', disabled: proxyBusy, onClick: () => openEditProxyDialog(p) }, '编辑'),
                     h('button', {
-                      type: 'button',
-                      className: 'ds-ha-btn' + (proxyPool.default_id === 'direct' ? ' is-primary' : ''),
-                      disabled: proxyBusy || proxyPool.default_id === 'direct',
-                      onClick: () => proxyAction('set_default', { id: 'direct' }),
-                    }, '默认直连'),
+                      type: 'button', className: 'ds-ha-btn is-danger', disabled: proxyBusy,
+                      onClick: () => proxyAction('delete', { id: p.id }),
+                    }, '删除'),
                   ),
                 ),
-                proxyNotice ? h('div', { className: 'ds-ha-campaign-hint' }, proxyNotice) : null,
-                proxyError ? h('div', { className: 'ds-ha-campaign-warning danger' }, proxyError) : null,
-                !proxyList.length
-                  ? h('div', { className: 'ds-ha-empty' }, '尚未配置代理：Worker 默认直连；添加代理后可设为默认出口，Worker 也可在 armament_exec 用 proxy 参数临时选代理或直连。')
-                  : h('div', { className: 'ds-ha-list' }, proxyList.map(p => {
-                    const isDefault = proxyPool.default_id === p.id
-                    const checkOk = p.last_check_ok === true
-                    const checkFail = Boolean(p.last_check_at) && p.last_check_ok === false
-                    const checkLabel = checkOk ? '测试可用' : (checkFail ? '测试失败' : '未测试')
-                    return h('div', { className: 'ds-ha-row', key: p.id },
-                      h('div', { className: 'ds-ha-row-top' },
-                        h('div', { className: 'ds-ha-row-title' },
-                          (p.name || p.id) + ' ',
-                          isDefault ? h(Tag, { tone: 'info' }, '默认') : null,
-                          p.enabled === false ? h(Tag, { tone: 'danger' }, '已禁用') : null,
-                          h(Tag, { tone: checkOk ? 'ok' : (checkFail ? 'danger' : '') }, checkLabel),
-                        ),
-                        h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
-                          !isDefault && p.enabled !== false ? h('button', {
-                            type: 'button', className: 'ds-ha-btn', disabled: proxyBusy,
-                            onClick: () => proxyAction('set_default', { id: p.id }),
-                          }, '设为默认') : null,
-                          h('button', { type: 'button', className: 'ds-ha-btn', disabled: proxyBusy, onClick: () => proxyAction('test', { id: p.id }) }, '测试'),
-                          h('button', { type: 'button', className: 'ds-ha-btn', disabled: proxyBusy, onClick: () => openEditProxyDialog(p) }, '编辑'),
-                          h('button', {
-                            type: 'button', className: 'ds-ha-btn is-danger', disabled: proxyBusy,
-                            onClick: () => proxyAction('delete', { id: p.id }),
-                          }, '删除'),
-                        ),
-                      ),
-                      h('div', { className: 'ds-ha-row-sub' }, (p.display_url || p.id) + (p.protocol ? ' · ' + p.protocol : '')),
-                      p.note ? h('div', { className: 'ds-ha-row-sub dim' }, p.note) : null,
-                      p.last_check_error ? h('div', { className: 'ds-ha-row-sub dim' }, '最近测试错误：' + p.last_check_error) : null,
-                    )
-                  })),
-              ),
+                h('div', { className: 'ds-ha-row-sub' }, (p.display_url || p.id) + (p.protocol ? ' · ' + p.protocol : '')),
+                p.note ? h('div', { className: 'ds-ha-row-sub dim' }, p.note) : null,
+                p.last_check_error ? h('div', { className: 'ds-ha-row-sub dim' }, '最近测试错误：' + p.last_check_error) : null,
+              )
+            })),
+        )
 
-              renderRubricsPanel(),
+        const configPanel = h('div', { className: 'ds-ha-stack' },
+          proxySection,
+          renderRubricsPanel(),
+        )
 
-              h('section', { className: 'ds-ha-panel' },
-                h('div', { className: 'ds-ha-panel-head' },
-                  h('h3', { className: 'ds-ha-panel-title' }, '近期时间线'),
-                  h('span', { className: 'ds-ha-panel-meta' }, '最近 ' + (snap.timeline || []).length + ' 条'),
-                ),
-                (snap.timeline || []).length
-                  ? h('div', { className: 'ds-ha-list' }, snap.timeline.slice().reverse().slice(0, 8).map((e, idx) => h('div', { className: 'ds-ha-timeline-row', key: idx },
-                    h('span', { className: 'ds-ha-timeline-ts' }, timelineStamp(e)),
-                    h('span', { className: 'ds-ha-timeline-text' }, cleanEventText(e) || e.text || ''),
-                  )))
-                  : h('div', { className: 'ds-ha-empty' }, '暂无时间线'),
-              ),
-            ),
-          ),
+        const activeContent = activeTab === 'findings'
+          ? findingsPanel
+          : activeTab === 'tasks'
+            ? tasksPanel
+            : activeTab === 'config'
+              ? configPanel
+              : overviewPanel
 
+        return h(React.Fragment, null,
+          tabBar,
+          h('div', {
+            className: 'ds-ha-tabpanel',
+            role: 'tabpanel',
+            id: 'ds-ha-tabpanel-' + activeTab,
+            'aria-labelledby': 'ds-ha-tab-' + activeTab,
+            tabIndex: 0,
+          }, activeContent),
           debug.next_action ? h('div', { className: 'ds-ha-next-action' }, '下一步提示：' + debug.next_action) : null,
         )
       }

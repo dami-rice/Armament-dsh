@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.9.4-7C3AED?style=flat-square">
+  <img alt="DSH plugin" src="https://img.shields.io/badge/DSH%20%E6%8F%92%E4%BB%B6-0.9.5-7C3AED?style=flat-square">
   <img alt="single package" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-%E5%8D%95%E5%8C%85%E5%8D%B3%E7%94%A8-0EA5E9?style=flat-square">
   <img alt="python" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white">
   <img alt="update" src="https://img.shields.io/badge/%E6%9B%B4%E6%96%B0-%E9%9D%A2%E6%9D%BF%E4%B8%80%E9%94%AE%E5%8D%87%E7%BA%A7-22C55E?style=flat-square">
@@ -31,7 +31,7 @@
 
 ---
 
-> **项目状态**：`dsh-armament` **0.9.4**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；Armament 纯框架运行时文件已随本插件单包内置，无需另外安装。
+> **项目状态**：`dsh-armament` **0.9.5**（内置 Armament `v8.4.6` 运行文件）。本仓库 `dami-rice/Armament-dsh` 是 **DeepSeek Harness（DSH）专用插件仓库**；Armament 纯框架运行时文件已随本插件单包内置，无需另外安装。
 
 ## 免责声明
 
@@ -68,7 +68,7 @@
 | **人工确认与审计** | Scope 变更、写操作等继续由工具 `armament_action` 经 DSH 原生确认弹窗或插件面板弹窗取得用户确认；不再签发一次性 `actionRef`/Scope Grant 令牌，确认后直接执行并记录审计。 |
 | **宿主侧自动派单（默认开启）** | `AutoDispatchManager` 默认随项目创建/同步开启，通过 DSH Schedule 条件投递唤醒 Router；仅当用户在对话中明确要求关闭时持久化 `disabled_by_user`，之后不会被自动重开。 |
 | **单包安装与零路径配置** | 仓库根目录即单包根：`package.json` 同时打包 JS 插件与运行所需的 Python 框架。`frameworkDir` 默认基于 `import.meta.url` 定位；Python 3.8+ 自动发现；`autoStartDashboard` 首次请求时探测已有健康仪表盘并复用，否则用内置 Python 拉起本地仪表盘（默认 `127.0.0.1:8799`，只监听本机；端口占用自动换空闲端口）。便携运行时只需执行一次 `scripts/install-portable-runtime.ps1` 链接 Git for Windows 与 Python 便携运行时（不再需要 mitmproxy）。 |
-| **会话内 Armament 控制台** | 在 DSH 会话页签注册「Armament」视图：展示当前对话绑定项目、Worker 状态、意图队列、代理池、确认发现详情、时间线；待决定弹窗处理 AI 的继续确认；已移除配额/预算、覆盖率、流量录制与 Planner 提醒显示。 |
+| **会话内 Armament 控制台** | 在 DSH 会话页签注册「Armament」视图：按「概览 / 发现 / 任务 / 配置」四个功能标签切换，避免所有模块平铺一页；覆盖绑定项目、Worker 状态、意图队列、代理池、评分手册、确认发现详情与时间线；待决定弹窗处理 AI 的继续确认；已移除配额/预算、覆盖率、流量录制与 Planner 提醒显示。 |
 | **面板内检查与一键更新** | 控制台标题右侧显示「当前 vX → 最新 vY」；检查时先把远端引用解析并钉死为 40 位 commit SHA（GitHub API 不可用/未认证限流时自动回退 Git smart HTTP `info/refs` 与 `git ls-remote`，不接受浮动分支下载）；有更新时弹窗展示更新摘要，点击「立即升级」从 GitHub 下载并校验 tarball，自动备份当前版本并精确镜像覆盖安装（跳过 `tests/` 等开发文件），完成后提示重启 DSH 生效。仓库公开，匿名可检查；私有 fork 或限流场景可配置 Token。 |
 | **凭据与数据裁剪** | GitHub Token 只存在于进程内存，不写入状态文件、日志或 API 响应；桥接快照按白名单裁剪，返回前移除证据路径、角色 token 等内部字段；仪表盘只监听回环地址。 |
 
@@ -89,8 +89,8 @@ git clone https://github.com/dami-rice/Armament-dsh.git
 dsh plugin --profile desktop add D:\path\to\Armament-dsh
 
 # 方式 B：使用 npm pack 产物或发布 tarball
-npm pack                              # 产出 dsh-armament-0.9.4.tgz，不含 tests/缓存/运行数据
-dsh plugin --profile desktop add D:\path\to\dsh-armament-0.9.4.tgz
+npm pack                              # 产出 dsh-armament-0.9.5.tgz，不含 tests/缓存/运行数据
+dsh plugin --profile desktop add D:\path\to\dsh-armament-0.9.5.tgz
 ```
 
 3. 在插件仓库根目录安装便携运行时（只需一次，不需要管理员权限，不改系统 PATH/PAC/注册表）：
@@ -123,7 +123,7 @@ pwsh -NoProfile -File .\scripts\install-portable-runtime.ps1
 ## 可视化控制台
 
 - **页签位置**：DSH 会话内「Armament」页签，由 `client.js` 注册到 `conversation.view` 插槽。
-- **展示内容**：当前绑定项目、项目状态与更新时间、DSH Worker 运行状态、今日 DSH 测试记录（可点击查看事件详情）、意图队列、全局代理池（增删改/测试/设默认含直连）、评分手册与编辑/导入导出、确认发现详情（含 AI 评级参考）、当前生效漏洞标准、近期时间线；AI 请求继续时弹出「继续执行 / 换方向 / 停止」确认框。
+- **展示内容**：控制台分为四个功能标签——**概览**（状态横幅、Campaign 时间盒、待处理事项、统计、Worker 状态）、**发现**（确认发现与严重度筛选、AI 评级详情）、**任务**（今日 DSH 测试记录、意图队列、目标、近期时间线）、**配置**（全局代理池、评分手册管理与编辑/导入导出）；标签上带待处理/已确认/意图数量徽标，AI 请求继续时独立弹出「继续执行 / 换方向 / 停止」确认框。
 - **已移除的噪音显示**：配额/预算、覆盖率与盲区、流量录制徽标、Planner 提醒相关面板项；后台仍照常执行自动派单，但不在面板提醒。
 - **面板交互**：代理池管理、评分手册管理、漏洞 AI 评级和继续确认在面板内直接完成；其余控制动作（暂停意图、增加 Worker、修改任务书等）仍通过对话中的 `armament_action` 经原生确认弹窗执行，确认后直接生效并写审计。
 - **本地仪表盘**：插件默认自动探测/复用或拉起内置仪表盘，仅监听 `127.0.0.1`；退出 DSH 时只停止插件自己拉起的子进程，不会杀掉外部已有仪表盘。
@@ -279,5 +279,5 @@ npm pack --dry-run --json    # 确认包内只有运行文件与文档，不含 
 ---
 
 <p align="center">
-  <sub>dsh-armament 0.9.4 · DeepSeek Harness 专用插件 · 仅限已获授权的安全测试与防御研究</sub>
+  <sub>dsh-armament 0.9.5 · DeepSeek Harness 专用插件 · 仅限已获授权的安全测试与防御研究</sub>
 </p>

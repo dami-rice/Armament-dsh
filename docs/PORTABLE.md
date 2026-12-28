@@ -91,6 +91,8 @@ P=$(mktemp "${TMPDIR:-/tmp}/apf-pf.XXXXXX") && printf ok > "$P" && cat "$P" && r
 
 成功调用 `armament_preflight(ok=true)`；失败传 `ok=false, detail="报错摘要"` 并结束，不要 attach。
 
+便携 bash 启动时带 `__selfcheck` 标记做运行环境检查；默认不装系统钩子、不修改系统代理/PAC，仅按进程内 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 环境变量出口。
+
 ### 3.2 绑定派单
 
 调用 `armament_attach(intent_id=..., assignment_id=...)` 绑定 Planner 派单（禁止自行 `armament_claim`/抢单）。托管 Worker 可省略工具 `target` 参数，自动使用派单目标；显式传入不同目标会返回 `403 TARGET_SCOPE_MISMATCH`。
