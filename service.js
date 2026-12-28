@@ -916,6 +916,11 @@ export class ArmamentService {
     this.proxyPool = new ProxyPool(options.proxyPoolFile || join(this.dataDir, 'proxy-pool.json'))
     this.rubrics = options.rubrics || new RubricStore(options.rubricsFile || join(this.dataDir, 'rubrics.json'))
     this.llmGrader = options.llmGrader || null
+    // 发现写入后自动触发 AI 评级（后台单并发队列，按 target+finding 去重）。
+    this._autoGradeQueue = []
+    this._autoGradeQueued = new Set()
+    this._autoGradeTimer = null
+    this._autoGradeRunning = false
     this._continueRequests = new Map()
     this._continueWaiters = new Map()
     this._channels = {}
@@ -973,6 +978,12 @@ export class ArmamentService {
     if (!sid) return ''
     await this._loadBindings()
     return this._sessionBindings.get(sid) || ''
+  }
+
+  /** List all persisted session→target bindings for host-side scheduler reconciliation. */
+  async listSessionBindings() {
+    await this._loadBindings()
+    return [...this._sessionBindings.entries()].map(([sessionId, target]) => ({ sessionId, target }))
   }
 
   /**
@@ -2894,6 +2905,81 @@ export class ArmamentService {
     return out
   }
 
+  /**
+   * 将 finding 的 AI 评级排入后台队列。每次写入 finding（含去重合并）都会触发；
+   * 同一 finding 队列内去重，失败只审计不打断 record 调用。
+   */
+  _scheduleAutoGrade({ target = '', findingId = '', sessionId = '', trigger = 'record' } = {}) {
+    const fid = text(findingId, 160).trim()
+    if (!fid) return false
+    if (!this.llmGrader || typeof this.llmGrader.grade !== 'function') return false
+    const key = `${text(target, 160)}::${fid}`
+    if (this._autoGradeQueued.has(key)) return true
+    this._autoGradeQueued.add(key)
+    this._autoGradeQueue.push({
+      key,
+      target: text(target, 160),
+      findingId: fid,
+      sessionId: text(sessionId, 200),
+      trigger: text(trigger, 40) || 'record',
+    })
+    if (!this._autoGradeTimer) {
+      this._autoGradeTimer = setTimeout(() => {
+        this._autoGradeTimer = null
+        void this._drainAutoGrades()
+      }, 250)
+      this._autoGradeTimer.unref?.()
+    }
+    return true
+  }
+
+  async _drainAutoGrades() {
+    if (this._autoGradeRunning) return
+    this._autoGradeRunning = true
+    try {
+      while (this._autoGradeQueue.length) {
+        const job = this._autoGradeQueue.shift()
+        try {
+          const out = await this.gradeFinding({
+            target: job.target,
+            findingId: job.findingId,
+            sessionId: job.sessionId,
+          })
+          try {
+            await this._audit({
+              kind: 'finding_auto_grade',
+              ok: true,
+              trigger: job.trigger,
+              target: out.target,
+              finding_id: out.finding_id,
+              rubric_id: out.rubric?.id || '',
+              severity: out.severity_applied,
+              severity_locked: Boolean(out.severity_locked),
+            })
+          } catch {}
+          this.logger?.info?.(`dsh-armament: 自动 AI 评级完成 ${out.finding_id} -> ${out.severity_applied}`)
+        } catch (error) {
+          const message = text(error?.message ?? error, 500)
+          try {
+            await this._audit({
+              kind: 'finding_auto_grade',
+              ok: false,
+              trigger: job.trigger,
+              target: job.target,
+              finding_id: job.findingId,
+              error: message,
+            })
+          } catch {}
+          this.logger?.warn?.(`dsh-armament: 自动 AI 评级失败 ${job.findingId}：${message}`)
+        } finally {
+          this._autoGradeQueued.delete(job.key)
+        }
+      }
+    } finally {
+      this._autoGradeRunning = false
+    }
+  }
+
   /** 用 DSH 自身已配置的模型对单条 finding 做独立 AI 评级，并覆盖其正式定级。 */
   async gradeFinding({ target = '', findingId = '', rubricId = '', sessionId = '' } = {}) {
     this.ensureWritable()
@@ -3364,6 +3450,15 @@ export class ArmamentService {
       force_new_finding: Boolean(forceNewFinding),
       agent: worker, agent_pid: process.pid, kind: k, payload: cleanPayload,
     }, { target: resolved.name, action: 'dsh_record', intent_id: id, related_intent_id: relId, agent: worker, kind: k })
+    const findingIdOut = text(result.finding_id ?? (k === 'finding' ? result.evidence_id : '') ?? '', 120)
+    const autoGrade = k === 'finding' && findingIdOut
+      ? this._scheduleAutoGrade({
+          target: resolved.name,
+          findingId: findingIdOut,
+          sessionId,
+          trigger: result.merged ? 'record_merged' : 'record',
+        })
+      : false
     return {
       ok: result.ok !== false,
       target: resolved.name,
@@ -3371,12 +3466,13 @@ export class ArmamentService {
       related_intent_id: text(result.related_intent_id ?? relId, 120),
       kind: text(result.kind ?? k, 20),
       evidence_id: text(result.evidence_id ?? '', 120),
-      finding_id: text(result.finding_id ?? (k === 'finding' ? result.evidence_id : '') ?? '', 120),
+      finding_id: findingIdOut,
       duplicate_of: text(result.duplicate_of ?? '', 120),
       merged: Boolean(result.merged),
       evidence_ref: text(result.evidence_ref ?? '', 300),
       graph_state: text(result.graph_state ?? '', 40),
       downgraded: text(result.downgraded ?? '', 80),
+      auto_grade: autoGrade ? 'queued' : '',
     }
   }
 

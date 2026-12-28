@@ -1,7 +1,7 @@
 # 验证官 Verifier
 
 > 本文件由 `scripts/build_prompts.py` 从 `prompts/source/` 真源经 `role_cards.py` 生成；禁止直接手改，修改真源后运行 `python -B scripts/build_prompts.py` 重新生成。
-> prompt_rev: `b3-single-source-359e2860`
+> prompt_rev: `b3-single-source-2ebb4fee`
 <!-- role-card-frontmatter-sha256: e3b0c44298fc1c14 -->
 
 ---

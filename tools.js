@@ -17,7 +17,7 @@ import {
 } from './service.js'
 
 // <AUTO-GEN:EXEC_RULES>
-// @generated-file-sha256: 9206b9a6d7769ece65bc814cb7918db698d111031c3a55bf40bc4f2d8fbe2e5c
+// @generated-file-sha256: adfca38cd0405a523c4e49b14babcfb53332a859328f4e7643e48290b10ca7af
 const MANAGED_EXEC_RULES_B3 = "## 统一出站执行与边界规则（单一真源）\n\n### 1. 发包方式：armament_exec 直接发包 + 全局代理池\n- 所有 shell 命令与目标请求统一通过 `armament_exec(script=\"...\")` 执行（POSIX bash，工作目录默认为目标目录）。Worker 不要绕过 `armament_exec` 用未受管的 shell 直接访问目标，也不要在脚本里手写固定代理地址。\n- `armament_exec` 直接发包，不再经过 mproxy 流量录制，也没有租约请求头、CA 证书或网络层硬闸。执行器按全局共享代理池的默认出口自动注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（curl 与 Python 均生效）。\n- 出口选择：省略 `proxy` 参数时走插件面板设置的默认出口；需要临时换出口时传 `proxy=\"<代理 id 或名称>\"`；需要本次不走代理、直接出口时传 `proxy=\"direct\"`（中文“直连”也可）。代理池为空或默认代理失效时执行器会回退直连并在输出里给出提示。`PROXY_INVALID` 表示显式指定的代理不存在/已禁用/地址非法，核对代理池后再试，不要反复猜 id。\n- 不要在脚本里硬编码 `HTTP_PROXY`/`--proxy` 覆盖执行器注入；想换出口就用 `proxy` 参数。若需要真实浏览器访问目标，使用 `createBrowserSession` 创建隔离浏览器会话（同样遵循代理池默认出口/显式 `direct` 选择），用完调用 `closeBrowserSession`。\n\n### 2. 启动自检与 attach 顺序\n1. 第一步本地自检：在 `armament_exec` 内执行临时文件 `mktemp` 读写（例如 `P=$(mktemp \"${TMPDIR:-/tmp}/apf-pf.XXXXXX\") && printf ok > \"$P\" && cat \"$P\" && rm -f \"$P\"`），成功调用 `armament_preflight(ok=true)`；失败传 `ok=false, detail=\"报错摘要\"` 并结束，不要 attach。\n2. 第二步绑定派单：调用 `armament_attach(intent_id=..., assignment_id=...)` 绑定 Planner 派单（禁止调用 `armament_claim` 自行抢单或重领）。attach 成功后插件每 60 秒自动心跳；派单没有 TTL 租约，也不注入 fencing 请求头。正常收尾必须调用 `armament_finish`。\n3. 目标绑定：托管 Worker 可省略工具 `target` 参数（自动使用派单目标）；显式传入必须等于派单目标，否则返回 `TARGET_SCOPE_MISMATCH`。不要在脚本里读取 `.worker_token`、`.tokens` 等凭据文件，不要直接改 Armament 数据目录文件（统一走宿主工具回写）。\n\n### 3. 授权边界与人工流程（不靠网络层硬拦）\n- 授权范围以 mission/scope 与用户明确确认为准：默认仅做只读测试（GET/HEAD/OPTIONS）。需要写/上传/删除、改状态或扩大 hosts/端口范围时，先向用户说明业务理由并申请；由用户确认后通过 `armament_action(action=\"mission_update\", ...)` 更新 scope/任务合同，或由用户在面板确认扩权。插件已取消一次性 `actionRef` / Grant 令牌：用户确认后直接执行并写入审计日志。\n- 代理直连（`proxy=\"direct\"`）只是出口选择，不代表可以越过授权范围；不要因为删掉了网络层硬拦截就擅自扩大目标、方法或进行破坏性操作。破坏性/越权行为仍以授权边界与用户确认为准。\n- 不再统计请求配额或预算；不要因为“预算/配额”字眼自行停止或减少正常测试。真正需要判断是否继续投入时，按第 4 节走继续确认。\n\n### 4. AI 主动继续确认（armament_ask_continue）\n- 当你认真尝试过主要思路、连续多轮没有进展、判断当前方向可能无法突破时，调用 `armament_ask_continue(reason=\"...\", progress=\"...\")`：插件会在用户面板弹窗询问“继续 / 换方向 / 停止”，并阻塞等待用户选择；超时未响应默认按停止处理。\n- 不要一遇到小失败、小挫折或单条思路暂时不通就调用；也不要过度保守。只有方向试得差不多、确需用户决定是否继续投入或换方向时才问，并写清已试过什么、卡在哪里、剩余可能性与不确定性。\n- 用户选择【继续】：调整思路继续尝试，不要原样重复失败请求。用户选择【换方向】：停止当前死路，转向其它测试思路/漏洞类型/入口。用户选择【停止】：停止发新请求，整理已得结果并调用 `armament_finish` 收尾（按实际选 `exhausted` / `blocked` / `stopped`）。\n\n### 5. 常见错误处理\n- `TARGET_SCOPE_MISMATCH`：显式传入的 target 与派单目标不一致；省略 target 或改成一致的目标名。\n- `TARGET_NOT_FOUND` / `TARGET_OUTSIDE_WORKSPACE`：目标目录不存在或不在允许工作区；报告 Planner，不要自行切换目录。\n- `ASSIGNMENT_STALE` / `WORKER_NOT_FOUND`：当前派单已关闭/隔离/重派或未 attach；停止发请求并报告 Planner，等待新派单。\n- `PORTABLE_RUNTIME_INCOMPLETE`：便携运行时缺少 bash/python；把原始报错报告 Planner，不要伪造执行结果。\n- `PROXY_INVALID`：显式指定的代理不存在/已禁用/格式非法；省略 `proxy` 用默认出口或改用 `direct`。\n- `INTENT_NOT_ACTIVE`：浏览器会话或派单未处于 active attached 状态；先检查 attach 与派单状态。\n- 目标返回的 HTTP 4xx/5xx 是测试观察结果，不是插件拦截；按测试计划判断是否需要记录证据或调整策略，不要冒充插件错误码。\n\n## 错误码与处理对照（直接发包模式）\n\n`armament_exec` 不再经 mproxy 裁决，也没有租约/预算/网络层拦截错误码。下面只列当前仍可能出现的插件错误；目标业务响应按真实 HTTP 状态处理。\n\n| code | 含义与处理 |\n| --- | --- |\n| `TARGET_SCOPE_MISMATCH` | 显式传入的 target 与当前派单目标不一致；省略 target 自动使用派单目标。 |\n| `TARGET_NOT_FOUND` | 派单记录的目标目录不存在；停止执行并报告 Planner 核对目标。 |\n| `TARGET_OUTSIDE_WORKSPACE` | 目标路径不在允许的工作区根下；报告 Planner，不要放到系统路径。 |\n| `ASSIGNMENT_STALE` | 当前派单已关闭/隔离/重派，旧派单不能再执行；停止请求，等 Planner 重新派单。 |\n| `WORKER_NOT_FOUND` | 当前会话没有运行中的托管 Worker 派单；确认先由 Planner 派发并 attach。 |\n| `INTENT_NOT_ACTIVE` | 创建浏览器会话等操作需要 active attached 的派单；先完成 attach 或等待新派单。 |\n| `PORTABLE_RUNTIME_INCOMPLETE` | 便携 bash/python 运行时缺失；把报错摘要报告 Planner，不要伪造成功结果。 |\n| `PROXY_INVALID` | 显式指定的代理 id/名称不存在、已禁用或 URL 非法；省略 proxy 用默认出口，或改用 `proxy=\"direct\"`。 |\n| `INVALID_PARAMS` | 工具参数缺失或不合法（如 `armament_ask_continue` 缺 reason、decision 非法）；按报错修正参数。 |\n| `CONTINUE_NOT_FOUND` | 继续确认请求已处理或已过期（面板弹窗已关闭）；不要重复提交同一个决定。 |\n| `CONTROL_DISABLED` | 插件配置禁止控制动作（allowControl=false）；只做只读执行并报告 Planner。 |\n\n### 继续确认（armament_ask_continue）语义\n- 工具会阻塞等待面板弹窗结果：`decision=continue`（继续）、`decision=redirect`（换方向）、`decision=stop`（停止）；`status=timeout` 表示用户未在时限内响应，按 `stop` 处理。\n- 不要滥用：只在主要方向已认真尝试、连续无进展、判断可能无法继续突破时询问；小失败自行调整，不要一遇挫折就问。\n- 收到 `stop` 后不要再发目标请求，整理证据并 `armament_finish`；收到 `redirect` 后换方向；收到 `continue` 后换思路继续。"
 // </AUTO-GEN:EXEC_RULES>
 
@@ -473,7 +473,7 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_record',
       host: 'independent',
-      description: '把你在测试中得到的观察/证据正式写入 Armament 证据库（kind=evidence）、事实记录（kind=fact）或漏洞候选（kind=finding，进入待复核，由 Verifier 独立复核后转为已确认）。必须由已通过 armament_attach 绑定该意图的 DSH Worker 调用；只写真实做过的测试与结果，不写推测或未执行内容。按 DSH 漏洞标准，finding 候选需在 segments 中给出 entry（入口与可控输入）/controllability（可控性与复现差分）/sink（影响汇聚与后果证明）三段，否则只能停在待补证、不计入可报告漏洞。',
+      description: '把你在测试中得到的观察/证据正式写入 Armament 证据库（kind=evidence）、事实记录（kind=fact）或漏洞候选（kind=finding，进入待复核，由 Verifier 独立复核后转为已确认），写入 finding 后自动触发 AI 评级并覆盖正式定级。必须由已通过 armament_attach 绑定该意图的 DSH Worker 调用；只写真实做过的测试与结果，不写推测或未执行内容。按 DSH 漏洞标准，finding 候选需在 segments 中给出 entry（入口与可控输入）/controllability（可控性与复现差分）/sink（影响汇聚与后果证明）三段，否则只能停在待补证、不计入可报告漏洞。低价值观察（版本号/堆栈/验证码强度/TRACE/目录列表/通用头信息等）不要单独立 finding，记为 evidence/fact，除非已组成可利用链或用户明确要求。',
       parameters: {
         intent_id: { type: 'string', required: true, description: '你已 attach 绑定的意图 id。' },
         title: { type: 'string', required: true, description: '标题（简短中文，如「支付签名可伪造」或「I22 时间盲注确认首字符」）。' },
@@ -500,7 +500,8 @@ export function apply(ctx, config = {}) {
             const mergeNote = out.merged ? `（已按指纹合并到已有候选 finding_id=${out.duplicate_of || out.finding_id}，未新增重复行）` : ''
             const segCount = Object.keys(payload.segments || {}).length
             const segNote = segCount ? `｜三段证据 ${segCount}/3` : '｜⚠ 未提交三段证据，确认后仍会停在报告不可收录（待补证）'
-            return `已写入 Armament 漏洞候选：intent=${out.intent_id}｜kind=finding｜finding_id=${out.finding_id}${mergeNote}｜状态=待复核(open_proof_gap)｜证据数 ${parseJsonObject(args.data).evidence?.length ?? 0}${segNote}。该发现已进入漏洞列表，但“已确认发现”计数需要 Router/Verifier 独立复核（armament_finding_verify）后才增加；可报告状态还取决于 DSH 漏洞标准（三段证据、证据文件、等级门槛），可由 Router 用 armament_standard 查看。`
+            const autoGradeNote = out.auto_grade === 'queued' ? '｜已触发 AI 自动评级（后台完成，结果自动覆盖正式定级）' : ''
+            return `已写入 Armament 漏洞候选：intent=${out.intent_id}｜kind=finding｜finding_id=${out.finding_id}${mergeNote}｜状态=待复核(open_proof_gap)｜证据数 ${parseJsonObject(args.data).evidence?.length ?? 0}${segNote}${autoGradeNote}。该发现已进入漏洞列表，但“已确认发现”计数需要 Router/Verifier 独立复核（armament_finding_verify）后才增加；可报告状态还取决于 DSH 漏洞标准（三段证据、证据文件、等级门槛），可由 Router 用 armament_standard 查看。`
           }
           return `已写入 Armament 证据：intent=${out.intent_id}｜kind=${out.kind}｜evidence_id=${out.evidence_id}｜evidence_ref=${out.evidence_ref}。收尾时把 evidence_ref 传给 armament_finish 的 evidence_refs；若是漏洞发现，请再用 armament_record(kind="finding", data 里带 evidence=["证据 ref"]、segments={entry/controllability/sink}) 写入漏洞候选。`
         } catch (error) {
@@ -1122,7 +1123,7 @@ export function apply(ctx, config = {}) {
         action: { type: 'string', required: true, description: 'status | enable | disable' },
         target: { type: 'string', description: '目标名称；省略则使用当前对话绑定的项目。' },
         interval_seconds: { type: 'integer', description: '两次自动唤醒之间的最短秒数，60..3600，默认 60。' },
-        max_workers: { type: 'integer', description: '自动派发的并发 DSH Worker 上限，1..6，默认 2。' },
+        max_workers: { type: 'integer', description: '自动派发的并发 DSH Worker 上限，1..16，默认 2；用户要求开放更多并发时随之调整。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args, exec) {
@@ -1138,7 +1139,7 @@ export function apply(ctx, config = {}) {
           ? Math.max(60, Math.min(3600, Math.floor(Number(args.interval_seconds))))
           : 60
         const maxWorkers = Number.isFinite(Number(args.max_workers))
-          ? Math.max(1, Math.min(6, Math.floor(Number(args.max_workers))))
+          ? Math.max(1, Math.min(16, Math.floor(Number(args.max_workers))))
           : 2
         try {
           if (action === 'status') {
@@ -1189,7 +1190,7 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_finding_record',
       host: 'independent',
-      description: '由 Router 把实测确认或待复核的漏洞写入 Armament 漏洞列表（finding 候选，状态固定为待复核 open_proof_gap）。不需要领取 Worker 意图；可附已有证据 refs。写入后控制台漏洞列表可见，但“已确认发现”计数要再调用 armament_finding_verify 经 Verifier 独立复核确认后才增加。按 DSH 漏洞标准，默认需要 entry/controllability/sink 三段证据才会标记 reportable；若未传三段，可用 armament_record 追加证据或按当前标准调整要求。',
+      description: '由 Router 把实测确认或待复核的漏洞写入 Armament 漏洞列表（finding 候选，状态固定为待复核 open_proof_gap），写入后自动触发 AI 评级并覆盖正式定级。不需要领取 Worker 意图；可附已有证据 refs。写入后控制台漏洞列表可见，但“已确认发现”计数要再调用 armament_finding_verify 经 Verifier 独立复核确认后才增加。按 DSH 漏洞标准，默认需要 entry/controllability/sink 三段证据才会标记 reportable；若未传三段，可用 armament_record 追加证据或按当前标准调整要求。低价值观察（版本号/堆栈/验证码强度/TRACE/目录列表/通用头信息等）不要单独立 finding，记为 evidence/fact，除非已组成可利用链或用户明确要求。',
       parameters: {
         title: { type: 'string', required: true, description: '漏洞标题（中文，简短明确，如「充值回调签名可伪造导致任意金额入账」）。' },
         summary: { type: 'string', required: true, description: '漏洞详情：端点、请求/响应、实测复现步骤、影响与修复建议。只写真实做过的测试结果。' },
@@ -1235,7 +1236,8 @@ export function apply(ctx, config = {}) {
           const mergeNote = out.merged ? `｜去重合并=已合并到 ${out.duplicate_of || out.finding_id}（未新增重复行）` : ''
           const segCount = Object.keys(payload.segments || {}).length
           const segNote = segCount ? `｜三段证据 ${segCount}/3` : '｜⚠ 未传三段证据（entry/controllability/sink），复核确认后仍会停在报告不可收录（待补证）'
-          return `已写入 Armament 漏洞候选：finding_id=${out.finding_id}${mergeNote}｜状态=待复核(open_proof_gap)｜证据引用 ${payload.evidence.length} 条${segNote}${out.related_intent_id ? `｜归因意图=${out.related_intent_id}` : ''}。下一步：Router 独立复核后调用 armament_finding_verify(result="confirm", repro_summary="...") 才会进入“已确认发现”计数；可报告状态按当前 DSH 漏洞标准（armament_standard 查看）。`
+          const autoGradeNote = out.auto_grade === 'queued' ? '｜已触发 AI 自动评级（后台完成，结果自动覆盖正式定级）' : ''
+          return `已写入 Armament 漏洞候选：finding_id=${out.finding_id}${mergeNote}｜状态=待复核(open_proof_gap)｜证据引用 ${payload.evidence.length} 条${segNote}${autoGradeNote}${out.related_intent_id ? `｜归因意图=${out.related_intent_id}` : ''}。下一步：Router 独立复核后调用 armament_finding_verify(result="confirm", repro_summary="...") 才会进入“已确认发现”计数；可报告状态按当前 DSH 漏洞标准（armament_standard 查看）。`
         } catch (error) {
           throw new Error(errorText(error))
         }
@@ -1425,6 +1427,13 @@ export function apply(ctx, config = {}) {
             reason: args.reason ?? '',
             sessionId: sessionIdOf(exec),
           })
+          // 项目 Worker 池扩容后同步放大自动派单并发上限，避免池 8 个而自动唤醒仍按 2 个派单。
+          if (String(args.action) === 'worker_add') {
+            const poolSize = Number(outcome?.result?.worker_pool_size ?? outcome?.result?.data?.worker_pool_size ?? 0)
+            if (Number.isFinite(poolSize) && poolSize > 0 && typeof svc.autoDispatch?.setMaxWorkers === 'function') {
+              try { await svc.autoDispatch.setMaxWorkers(sessionIdOf(exec), poolSize) } catch {}
+            }
+          }
           const payload = JSON.stringify(outcome.result ?? {}).slice(0, 1200)
           return `已执行：${prepared.summary}\nArmament 返回：${payload}`
         } catch (error) {

@@ -1,3 +1,11 @@
+## DSH 插件 0.10.0：自动 AI 评级、默认自动派单与 Planner/Worker 渗透思维升级（2026-12-28）
+
+- **finding 自动 AI 评级**：`ArmamentService.dshRecord` 每次写入 `kind=finding`（含去重合并）都会把 `target::finding_id` 加入后台串行队列，250ms 防抖后调用 `gradeFinding` 按默认评分手册（如 `edusrc`）评级并覆盖正式 `severity`/`severity_final`；成功/失败写入 `finding_auto_grade` 审计，失败不影响 `armament_record` 返回。工具输出与描述同步提示“写入 finding 后自动触发 AI 评级并覆盖正式定级”。
+- **自动派单不再空转**：`AutoDispatchManager._evaluate` 去掉“0 条待领取意图就直接 return”；只要有空闲槽位就唤醒，队列为空时提交 `event="planner_review"`，要求 Router/Planner 基于未测面主动分析并创建/派发高价值意图；状态哈希纳入 intents 与 findings 变化，相同状态指数退避避免刷模型。插件启动时会为最近 6 小时活跃的已绑定会话补建默认自动派单任务（最多 5 个，尊重用户已关闭记录），`buildAutoDispatchPrompt` 重写为完整 Planner 周期规则（用户线索优先、匿名可达业务接口优先、反水洞、必须传 skills、不得只回“无待领取意图”）。
+- **并发同步与扩容**：自动派单 `max_workers` 上限从 6 提到 16；新增 `setMaxWorkers` 持久化；`armament_action(worker_add)` 扩容 Worker 池后自动把新池大小同步为自动派单并发上限。
+- **Planner / Worker 提示词单一真源升级**：`prompts/source/planner_role.md`、`worker_role.md` 与 `cordis.patch.yml` 双子代理 persona 同步重写：Planner 增加匿名攻击面测绘优先、初始意图不锁死登录表单、线索转化与反水洞纪律；Worker 增加“先建攻击面再做题”、门禁立即转向同业务匿名入口、SQLi 全参数源成对差分、把新端点/新参数/鉴权差异写入 evidence/fact 并回报 Planner；清除 Worker persona 里已过期的 mproxy/CA/租约头描述，统一为 `armament_exec` 直接发包 + 全局代理池；`worker_prompt.js` 增加渗透思维纪律段。
+- **测试**：新增 `tests/unit/planner_autodispatch_autograde.test.mjs`（自动评级入队/去重/失败隔离、`planner_review` 空队列唤醒与退避、`setMaxWorkers` 持久化与 1..16 钳制、Planner 提示词关键约束），并重新生成 prompts/agents/worker_prompt/tools/cordis 完整性哈希。
+
 ## DSH 插件 0.9.8：修复项目创建后列表校验命中旧缓存导致 PROJECT_CREATE_FAILED（2026-12-28）
 
 - **根因**：仪表盘 `/api/targets` 有 5 秒 TTL 内存缓存；未绑定项目时面板每 2 秒用 `?fresh=1` 轮询一次，而 `service.targets({fresh:true})` 之前只是绕过插件自己的缓存、仍会命中仪表盘的 5 秒缓存，并且可能复用旧的 in-flight 请求。`armament_project_create` 在 `target.py init` 刚写完 `target.json` 后立即校验列表时，容易读到初始化中途（目录已建但 `target.json` 未写完）被轮询缓存下来的旧列表，从而稳定报“项目已初始化但未出现在 Armament 项目列表中”。

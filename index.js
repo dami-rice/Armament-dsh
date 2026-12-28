@@ -433,7 +433,7 @@ export function apply(ctx, config = {}) {
     },
   }, 'armament: /api/armament/rubrics')
 
-  // AI 评级：使用 DSH 宿主已配置模型独立识别，仅作参考，不覆盖正式严重等级。
+  // AI 评级：使用 DSH 宿主已配置模型独立识别，结果覆盖 finding 的正式严重等级并锁定。
   register({
     kind: 'exact',
     path: '/api/armament/grade',
