@@ -1,3 +1,8 @@
+## DSH 插件 0.9.2：修复代理池测试结果误报失败（2026-12-28）
+
+- **修复代理测试 Toast 误报**：`client.js::proxyAction` 在 `op="test"` 时误读不存在的 `resp.proxy.ok` / `resp.proxy.error`，导致后端已经成功写入 `last_check_ok: true`、列表显示「测试可用」时，顶部仍弹出「代理测试失败：连接失败」。现改为读取后端真实字段 `last_check_ok` 与 `last_check_error`，成功显示「代理可用（TCP 连接成功）」，失败显示具体错误原因。
+- **说明**：后端代理测试为 TCP 连通性探测（2500ms 超时），不是完整 SOCKS 握手/出口 IP 校验；列表状态与测试结果一致。
+
 ## DSH 插件 0.9.1：修复 Worker spawn 阶段常量重赋值崩溃（2026-12-28）
 
 - **修复 `Assignment to constant variable`**：`tools.js::armament_worker_run` 中 `targetName` 原为 `const`，在 `/api/dsh/assign` 成功返回规范化目标名后执行 `targetName = String(assigned.target)` 时抛出 `TypeError: Assignment to constant variable`，导致意图已被原子占用、Worker 却未 spawn，7 个意图卡在运行中且自动派单持续空转。现改为 `let`，并在返回 `assigned.target` 与本地预解析目标不同的场景下正常继续 spawn。

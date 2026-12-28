@@ -936,7 +936,8 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
           const resp = await postJson('/api/armament/proxy-pool', Object.assign({ op }, payload || {}))
           if (op === 'test') {
             const p = resp && resp.proxy ? resp.proxy : {}
-            setProxyNotice(p.ok ? ('代理可用（TCP 连接成功）') : ('代理测试失败：' + (p.error || '连接失败')))
+            const testOk = p.last_check_ok === true
+            setProxyNotice(testOk ? '代理可用（TCP 连接成功）' : ('代理测试失败：' + (p.last_check_error || 'TCP 连接失败或超时')))
           } else {
             setProxyNotice('已更新代理池（全局共享）')
           }
