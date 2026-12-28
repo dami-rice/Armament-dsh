@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""runtime_http.py —— 框架内部辅助请求的唯一出口（强制经项目 mproxy）。
+"""runtime_http.py —— 框架内部辅助请求出口（直连，遵守环境变量代理）。
 
-替代历史直连探针出口：
-- 不直连目标；只读目标 `inventory/proxy-logs/recorder.json` 里的本机代理端口；
-- 不写 ledger（账本由 mproxy 旁路统一记 actual，避免双记）；
-- 保存与旧 probe 兼容的 evidence/resp 文件，供 retest / mutate / baseline 等读正文；
-- 支持从环境变量读取 DSH 租约三头（APF_INTENT/APF_ATTEMPT/APF_FENCING），
-  不把 fencing_token 写进证据文件。
+- 不再强制经过 mproxy：请求通过 urllib 默认 opener 发出，遵循 HTTP(S)_PROXY / NO_PROXY；
+  在 Armament Worker 内由 armament_exec 按全局代理池注入出口环境变量（默认代理出口，
+  直连时 NO_PROXY=*）。
+- 不写 ledger（只保存 evidence/resp 文件，供 retest / mutate / baseline 等读正文）。
 """
 import hashlib
 import json
 import os
-import ssl
 import sys
 import time
 import urllib.error
@@ -24,11 +21,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-_SHARED = str(ROOT / "skills" / "_shared")
-if _SHARED not in sys.path:
-    sys.path.insert(0, _SHARED)
-
-import http_lease  # noqa: E402  唯一租约头/强制代理共享实现
 
 
 def _fail(code, error, status=None):
@@ -37,19 +29,6 @@ def _fail(code, error, status=None):
 
 def _root_of(target):
     return Path(getattr(target, "root", target)).resolve()
-
-
-def _recorder(root):
-    p = root / "inventory" / "proxy-logs" / "recorder.json"
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _merge_lease_headers(headers):
-    return http_lease.lease_headers(headers)
 
 
 def _safe_headers(headers):
@@ -71,11 +50,10 @@ def _prune_runtime_http_evidence(ev_dir, keep=2000, max_age_seconds=14 * 86400, 
     严格保护其它模块/非 runtime_http kind 文件（先读 json kind 校验）；按文件名时间戳前缀排序保留最新 keep 组；
     按 mtime 清理超过 max_age_seconds 的超期组。使用 os.scandir 单次遍历。
     """
-    import time as _t
     ev = Path(str(ev_dir))
     if not ev.is_dir():
         return {"removed": 0, "kept": 0}
-    now_ts = float(_t.time() if now is None else now)
+    now_ts = float(time.time() if now is None else now)
     cands = []
     try:
         entries = list(os.scandir(str(ev)))
@@ -145,18 +123,9 @@ def _maybe_prune_runtime_http_evidence(ev_dir, keep=2000, max_age_seconds=14 * 8
 
 def do_request(target, url, method="GET", headers=None, body=None,
                timeout=15.0, note="", via="runtime_http", **kwargs):
-    """通过项目 mproxy 发一条请求；保持 retest/mutate/baseline 所需的返回字段口径。"""
+    """发一条 HTTP 请求（默认 opener，按环境变量走代理或直连）；保持 retest/mutate/baseline 返回字段口径。"""
     root = _root_of(target)
-    proxy, ca_cert = http_lease.proxy_config(root)
-    if not proxy:
-        return _fail("PROXY_NOT_CONFIGURED",
-                     "未配置可用的 mproxy 代理（env HTTP_PROXY 与 recorder.json 均无有效端口），拒绝直连目标")
-    try:
-        opener = http_lease.build_forced_proxy_opener(proxy, ca_cert)
-    except Exception as exc:
-        return _fail("PROXY_SETUP_ERROR", "构造 mproxy opener 失败: %s" % exc)
-
-    hdrs = _merge_lease_headers(headers)
+    hdrs = dict(headers or {})
     data = body
     if isinstance(data, str):
         data = data.encode("utf-8")
@@ -165,6 +134,7 @@ def do_request(target, url, method="GET", headers=None, body=None,
     status, rheaders, raw = None, {}, b""
     t0 = time.time()
     try:
+        opener = urllib.request.build_opener()
         try:
             with opener.open(req, timeout=float(timeout or 15.0)) as resp:
                 status = int(getattr(resp, "status", 0) or resp.getcode() or 0)
@@ -175,15 +145,9 @@ def do_request(target, url, method="GET", headers=None, body=None,
             rheaders = dict(exc.headers.items()) if exc.headers else {}
             raw = exc.read(2_000_000)
     except Exception as exc:
-        return _fail("PROXY_REQUEST_FAILED",
-                     "%s: %s" % (type(exc).__name__, exc))
+        return _fail("REQUEST_FAILED", "%s: %s" % (type(exc).__name__, exc))
     elapsed_ms = round((time.time() - t0) * 1000.0, 1)
     text = (raw or b"").decode("utf-8", "replace")
-    guard_hdr = ""
-    for k, v in rheaders.items():
-        if str(k).lower() == "x-apf-guard":
-            guard_hdr = str(v)
-            break
 
     ev_dir = root / "evidence" / "action"
     ev_dir.mkdir(parents=True, exist_ok=True)
@@ -208,13 +172,9 @@ def do_request(target, url, method="GET", headers=None, body=None,
     except Exception:
         pass
     sha = hashlib.sha256(raw or b"").hexdigest()
-    out = {
+    return {
         "ok": True, "status": status, "headers": _safe_headers(rheaders),
         "resp": resp_rel, "evidence": ev_rel,
         "body_excerpt": text[:4000], "bytes": len(raw or b""),
         "resp_sha256": sha, "elapsed_ms": elapsed_ms,
     }
-    if guard_hdr:
-        out.update({"ok": False, "code": guard_hdr[:60], "gate": "mproxy",
-                    "error": "mproxy 拒绝请求（%s）: %s" % (guard_hdr[:60], text[:300])})
-    return out

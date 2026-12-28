@@ -1,16 +1,11 @@
 # -*- coding: utf-8 -*-
-"""skills 脚本的唯一出网通道（强制经项目 mproxy）。
+"""skills 脚本的统一出网通道（直连，遵守环境变量代理）。
 
-旧版直连探针已删除；所有请求强制经项目 mproxy 发送。
-现在 fetch()/build_opener() 直接使用项目 recorder.json 记录的本机代理端口
-和 mitm CA，经 mproxy 发送请求，由 mproxy 的统一硬闸完成 scope/配额/
-campaign/fencing 校验与流量记账。没有任何直连兜底路径。
-
-target 由 --target 或 APF_TARGET 提供；没有 target 或没有项目代理配置就拒绝出网。
+- 不再强制经过 mproxy：在 Armament Worker 中由 armament_exec 按全局代理池注入
+  HTTP(S)_PROXY / NO_PROXY 环境变量；直连时 NO_PROXY=*。
+- 仍要求绑定 target（--target / APF_TARGET / APF_PROJECT），避免无项目上下文裸跑。
 """
-import json
 import os
-import ssl
 import sys
 import urllib.error
 import urllib.request
@@ -24,13 +19,12 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 import runtime_env  # noqa: E402
-import http_lease  # noqa: E402  唯一租约头/强制代理共享实现
 
 _TARGET = ""
 
 
 class ProbeGateError(RuntimeError):
-    """代理通道拒绝或失败：脚本应把它当成"没有观测"，不是"目标无漏洞"。"""
+    """网络请求失败或缺少目标上下文：脚本应把它当成“没有观测”，不是“目标无漏洞”。"""
 
 
 def configure(target=""):
@@ -65,7 +59,7 @@ def current_target():
             return str(Path(resolved).resolve())
     raise ProbeGateError(
         "技能脚本必须绑定 target：传 --target <target_dir>、--project <共享库 slug>，"
-        "或设置 APF_TARGET / APF_PROJECT；没有 scope 的请求不允许出网")
+        "或设置 APF_TARGET / APF_PROJECT；没有项目上下文的请求不允许出网")
 
 
 class Response(object):
@@ -104,7 +98,7 @@ class Response(object):
 
 
 class Opener(object):
-    """urllib opener 替身：open(Request) 经项目 mproxy 发送。"""
+    """urllib opener 替身：open(Request) 直接发出 HTTP 请求。"""
 
     def __init__(self, no_follow=False):
         self.no_follow = no_follow
@@ -128,25 +122,11 @@ class _NoFollow(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _proxy_config(target):
-    proxy, ca_cert = http_lease.proxy_config(target)
-    if not proxy:
-        raise ProbeGateError(
-            "未配置可用的 mproxy 代理（env HTTP_PROXY 与项目 recorder.json 均无有效端口），"
-            "拒绝直连目标；先执行 capture.py --target <T> ensure")
-    return proxy, ca_cert
-
-
-def _lease_headers(headers):
-    return http_lease.lease_headers(headers)
-
-
 def fetch(url, method="GET", headers=None, body=None, timeout=None, no_follow=False):
-    """经项目 mproxy 发一条请求并返回最小响应对象（任何网络/代理失败抛 ProbeGateError）。"""
-    target = current_target()
+    """发一条 HTTP 请求并返回最小响应对象（网络失败抛 ProbeGateError）。"""
+    current_target()
     if not url:
         raise ProbeGateError("fetch 缺少 url")
-    proxy, ca_cert = _proxy_config(target)
     if isinstance(body, str):
         data = body.encode("utf-8")
     elif isinstance(body, bytearray):
@@ -154,13 +134,13 @@ def fetch(url, method="GET", headers=None, body=None, timeout=None, no_follow=Fa
     else:
         data = body
     req = urllib.request.Request(
-        str(url), data=data, headers=_lease_headers(headers),
+        str(url), data=data, headers=dict(headers or {}),
         method=str(method or "GET").upper())
+    handlers = []
+    if no_follow:
+        handlers.append(_NoFollow())
     try:
-        opener = http_lease.build_forced_proxy_opener(proxy, ca_cert, no_follow=no_follow)
-    except Exception as exc:
-        raise ProbeGateError("构造 mproxy opener 失败: %s" % exc)
-    try:
+        opener = urllib.request.build_opener(*handlers)
         try:
             with opener.open(req, timeout=float(timeout or 15.0)) as r:
                 status = int(getattr(r, "status", 0) or r.getcode() or 0)
@@ -171,9 +151,5 @@ def fetch(url, method="GET", headers=None, body=None, timeout=None, no_follow=Fa
             rh = dict(exc.headers.items()) if exc.headers else {}
             raw = exc.read(2_000_000)
     except Exception as exc:
-        raise ProbeGateError("mproxy 转发失败（%s）: %s" % (url, exc))
-    if str(rh.get("X-APF-Guard") or rh.get("x-apf-guard") or ""):
-        code = str(rh.get("X-APF-Guard") or rh.get("x-apf-guard"))
-        detail = (raw or b"").decode("utf-8", "replace")[:300]
-        raise ProbeGateError("mproxy 拒绝请求（%s）: %s" % (code, detail))
+        raise ProbeGateError("请求失败（%s）: %s" % (url, exc))
     return Response(status, rh, raw, "", url)

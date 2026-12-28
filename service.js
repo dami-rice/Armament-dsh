@@ -7,18 +7,18 @@
  * runtime configuration cannot leak.
  */
 import { execFile, spawn } from 'node:child_process'
-import { createHash, randomBytes, X509Certificate } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { access, appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import net from 'node:net'
 import { dirname, join, resolve } from 'node:path'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 
 import { DashboardHost, DashboardHostError, PACKAGE_ROOT, defaultArmamentDataDir, resolvePython } from './dashboard_host.js'
 import { executePortableScript, inspectPortableRuntime, killPortableProcessTreeSync, PortableExecError } from './portable_exec.js'
-import { hasProxyBypass } from './outbound_policy.js'
+import { DIRECT_ID, ProxyPool } from './proxy_pool.js'
 import { normalizeScope as normalizeScopeV4 } from './scope_v4.js'
 
 const execFileAsync = promisify(execFile)
@@ -39,7 +39,6 @@ export const NORMALIZED_SCHEMA = 'dsh-armament/v1'
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 const DEFAULT_TIMEOUT_MS = 15000
 const DEFAULT_CACHE_MS = 1200
-const ACTION_REF_TTL_MS = 600_000
 const MAX_TEXT = 2000
 const MAX_DETAIL = 12000
 const MAX_DSH_WORKER_RUNS = 32
@@ -80,10 +79,8 @@ export class BridgeError extends Error {
 
 /** Whitelisted dashboard control actions. Role rotation, trash and project mutations are intentionally excluded. */
 export const CONTROL_ACTIONS = Object.freeze({
-  intent_budget: { path: '/api/intent/budget', label: '为意图追加预算' },
   intent_pause: { path: '/api/intent/pause', label: '暂停意图' },
   worker_add: { path: '/api/worker/add', label: '增加 Worker 槽位' },
-  planner_remind: { path: '/api/planner/remind', label: '提醒 Planner' },
   mission_update: { path: '/api/mission/update', label: '更新任务合同' },
   campaign_start: { path: '/api/campaign/start', label: '启用时间盒' },
   campaign_resume: { path: '/api/campaign/resume', label: '恢复/续期 campaign' },
@@ -316,7 +313,6 @@ function normalizeActions(actions) {
 
 export function pickTarget(raw) {
   const t = obj(raw)
-  const budget = obj(t.intent_budget)
   return {
     name: text(t.name, 120),
     base_name: text(t.base_name ?? t.name, 120),
@@ -330,14 +326,6 @@ export function pickTarget(raw) {
     finding_counts: {
       confirmed: num(obj(t.finding_counts).confirmed),
       reportable: num(obj(t.finding_counts).reportable),
-    },
-    intent_budget: {
-      used: num(budget.used_actual ?? budget.used),
-      used_actual: num(budget.used_actual ?? budget.used),
-      used_reported: num(budget.used_reported),
-      allocated: num(budget.allocated),
-      pct: num(budget.pct),
-      intent_count: num(budget.intent_count),
     },
   }
 }
@@ -454,13 +442,6 @@ export function normalizeSnapshot(snap, meta = {}) {
       test_class: text(item.test_class, 80),
       priority: num(item.priority),
       owner: text(item.owner, 80),
-      budget: num(item.budget ?? item.quota),
-      quota: num(item.quota ?? item.budget),
-      used: num(item.used_actual ?? item.used),
-      used_actual: num(item.used_actual ?? item.used),
-      used_reported: num(item.used_reported),
-      used_evidence: num(item.used_evidence),
-      reconcile_warning: text(item.reconcile_warning, 300),
       assignment_id: text(item.assignment_id, 120),
       assignment_state: text(item.assignment_state, 30),
       assignment_request_id: text(item.assignment_request_id, 120),
@@ -545,41 +526,7 @@ export function normalizeSnapshot(snap, meta = {}) {
     },
   }
 
-  const covRaw = obj(s.coverage)
-  const coverage = {
-    observed: num(covRaw.observed),
-    tested: num(covRaw.tested),
-    verified: num(covRaw.verified),
-    blind_spot_count: num(covRaw.blind_spot_count),
-    top_hosts: arr(covRaw.top_hosts).slice(0, 10).map((h) => {
-      const item = obj(h)
-      return {
-        host: text(item.host ?? item.name ?? '', 160),
-        observed: num(item.observed),
-        tested: num(item.tested),
-        verified: num(item.verified),
-      }
-    }).filter(h => h.host),
-    gaps: arr(covRaw.gaps).slice(0, 8).map((g) => {
-      const item = obj(g)
-      return {
-        reason: text(item.reason ?? '', 120),
-        ref: text(item.ref ?? item.url ?? item.endpoint ?? '', 300),
-        next: text(item.next ?? '', 240),
-        host: text(item.host ?? '', 160),
-      }
-    }),
-    blind_spots: arr(covRaw.blind_spots).slice(0, 8).map((b) => {
-      if (typeof b === 'string') return { text: text(b, 300) }
-      const item = obj(b)
-      return {
-        text: text(item.reason ?? item.text ?? item.title ?? item.endpoint ?? item.ref ?? JSON.stringify(item), 300),
-        ref: text(item.ref ?? item.endpoint ?? item.url ?? '', 300),
-      }
-    }),
-  }
-
-  const blockers = arr(s.blockers).slice(0, 12).map((b) => {
+  const rawBlockers = arr(s.blockers).map((b) => {
     const item = obj(b)
     return {
       id: text(item.id, 120),
@@ -590,6 +537,12 @@ export function normalizeSnapshot(snap, meta = {}) {
       actions: normalizeActions(item.actions),
     }
   })
+  // 面板不再显示 Planner 提醒/换人/补单类 blocker。
+  const blockers = rawBlockers.filter((b) => {
+    const hay = `${b.id} ${b.kind} ${b.title} ${b.detail}`.toLowerCase()
+    if (/planner|rotate|remind|自动派单|补单|换方向/.test(hay)) return false
+    return !b.actions.some(a => a.id === 'rotate')
+  }).slice(0, 12)
 
   // Armament 快照的 timeline 是新→旧排序；先取最新 16 条，再转为旧→新，供前端 reverse 后展示最新在前。
   const timeline = arr(s.timeline).slice(0, 16).reverse().map((e) => {
@@ -637,13 +590,19 @@ export function normalizeSnapshot(snap, meta = {}) {
     is_stale: bool(projectRaw.is_stale),
   }
 
-  const banner = {
-    kind: text(bannerRaw.kind ?? 'info', 40),
-    title: text(bannerRaw.title ?? '', 300),
-    detail: text(bannerRaw.detail ?? '', 800),
-    primary: text(bannerRaw.primary ?? '', 240),
-    primary_action: actionRefText(bannerRaw.primary_action ?? ''),
-  }
+  const bannerRawObj = obj(s.banner)
+  const bannerIsPlanner = /planner|rotate|自动派单|补单|重置.*角色/i.test(
+    `${bannerRawObj.kind || ''} ${bannerRawObj.title || ''} ${bannerRawObj.detail || ''} ${actionRefText(bannerRawObj.primary_action || '')}`,
+  )
+  const banner = bannerIsPlanner
+    ? { kind: 'info', title: '', detail: '', primary: '', primary_action: '' }
+    : {
+        kind: text(bannerRaw.kind ?? 'info', 40),
+        title: text(bannerRaw.title ?? '', 300),
+        detail: text(bannerRaw.detail ?? '', 800),
+        primary: text(bannerRaw.primary ?? '', 240),
+        primary_action: actionRefText(bannerRaw.primary_action ?? ''),
+      }
 
   const missionRaw = obj(s.mission)
   const mission = {
@@ -673,33 +632,6 @@ export function normalizeSnapshot(snap, meta = {}) {
       }
     : {}
 
-  const budgetRaw = obj(s.budget)
-  const globalRaw = obj(budgetRaw.global_soft_cap || s.budget_global)
-  const budgetGlobal = {
-    factor: num(globalRaw.factor, 1.5),
-    running_quota: num(globalRaw.running_quota),
-    used_actual: num(globalRaw.used_actual),
-    soft_cap: num(globalRaw.soft_cap),
-    ratio: num(globalRaw.ratio),
-    warn: bool(globalRaw.warn),
-    exceeded: bool(globalRaw.exceeded),
-    hint: text(globalRaw.hint ?? '', 500),
-  }
-  const captureRaw = obj(s.capture)
-  const capture = {
-    active: bool(captureRaw.active),
-    proxy_port: num(captureRaw.proxy_port),
-    listen: text(captureRaw.listen ?? '', 120),
-    target: text(captureRaw.target ?? '', 300),
-    budget_source: text(captureRaw.budget_source ?? '', 60),
-    budget_source_cn: text(captureRaw.budget_source_cn ?? '', 120),
-    detail: text(captureRaw.detail ?? '', 400),
-    idle_timeout_sec: num(captureRaw.idle_timeout_sec),
-    last_activity_at: text(captureRaw.last_activity_at ?? '', 60),
-    busy: bool(captureRaw.busy),
-    busy_reason: text(captureRaw.busy_reason ?? '', 60),
-  }
-
   return {
     schema: NORMALIZED_SCHEMA,
     source_schema: text(s.schema ?? '', 60),
@@ -715,12 +647,9 @@ export function normalizeSnapshot(snap, meta = {}) {
     active_intent: activeIntent,
     goals,
     roles,
-    coverage,
     blockers,
     timeline,
     dsh_workers: [],
-    budget_global: budgetGlobal,
-    capture,
     mission,
     vuln_standard: vulnStandard,
     debug: {
@@ -742,19 +671,6 @@ function validateParams(action, rawParams) {
   const p = obj(rawParams)
   const out = {}
   switch (action) {
-    case 'intent_budget': {
-      const intentId = text(p.intent_id ?? p.intentId, 120).trim()
-      if (!intentId) throw new BridgeError('INVALID_PARAMS', 'intent_budget 需要 intent_id', 400)
-      const extend = Math.floor(num(p.extend, 100))
-      if (!(extend >= 1 && extend <= 10000)) {
-        throw new BridgeError('INVALID_PARAMS', 'extend 必须在 1..10000 之间', 400)
-      }
-      out.intent_id = intentId
-      out.extend = extend
-      if (p.reason !== undefined) out.reason = text(p.reason, 400)
-      out.resume = bool(p.resume)
-      return out
-    }
     case 'intent_pause': {
       const intentId = text(p.intent_id ?? p.intentId, 120).trim()
       if (!intentId) throw new BridgeError('INVALID_PARAMS', 'intent_pause 需要 intent_id', 400)
@@ -767,11 +683,6 @@ function validateParams(action, rawParams) {
       if (!(n >= 1 && n <= 10)) throw new BridgeError('INVALID_PARAMS', 'worker_add 的 n 必须在 1..10 之间', 400)
       out.n = n
       if (p.session !== undefined) out.session = text(p.session, 120)
-      return out
-    }
-    case 'planner_remind': {
-      if (p.message !== undefined) out.message = text(p.message, 1000)
-      if (p.kind !== undefined) out.kind = text(p.kind, 60)
       return out
     }
     case 'mission_update': {
@@ -940,14 +851,10 @@ export function buildControlRequest(targetPath, action, rawParams) {
 
 function formatActionSummary(action, targetName, params) {
   switch (action) {
-    case 'intent_budget':
-      return `为 ${targetName} 的意图 ${params.intent_id} 追加预算 ${params.extend}${params.resume ? '（并恢复）' : ''}`
     case 'intent_pause':
       return `暂停 ${targetName} 的意图 ${params.intent_id}`
     case 'worker_add':
       return `为 ${targetName} 增加 ${params.n} 个 Worker`
-    case 'planner_remind':
-      return `提醒 ${targetName} 的 Planner`
     case 'mission_update':
       return `更新 ${targetName} 的任务合同`
     case 'campaign_start':
@@ -1004,7 +911,9 @@ export class ArmamentService {
     this._portableCache = null
     this._targetsCache = { at: 0, value: undefined }
     this._snapshotCache = new Map()
-    this._actionRefs = new Map()
+    this.proxyPool = new ProxyPool(options.proxyPoolFile || join(this.dataDir, 'proxy-pool.json'))
+    this._continueRequests = new Map()
+    this._continueWaiters = new Map()
     this._channels = {}
     this._dshWorkers = new Map()
     this._dshWorkerHandles = new Map()
@@ -1098,25 +1007,6 @@ export class ArmamentService {
     return { session_id: sid, target: target.name, target_info: pickTarget(target) }
   }
 
-  async _stopProjectCapture(targetPath) {
-    const path = text(targetPath, 1000).trim()
-    if (!path) return false
-    try {
-      const { bodyPath, python } = await this._resolveTooling('')
-      const capturePath = join(dirname(bodyPath), 'capture.py')
-      await access(capturePath)
-      await this._runTool(python, [capturePath, '--target', path, 'stop'], 20000, {
-        cwd: dirname(bodyPath),
-        code: 'CAPTURE_STOP_FAILED',
-        label: '停止项目 mproxy 录制器失败',
-      })
-      return true
-    } catch (error) {
-      this.logger?.warn?.(`dsh-armament: 删除项目前停止 mproxy 未完成（继续尝试删除）：${error?.message || error}`)
-      return false
-    }
-  }
-
   /**
    * 软删除目标项目：始终按目标名在最新目标列表中解析真实路径，再交给 dashboard
    * `/api/project/trash` 移入回收站；同时清理指向它的会话绑定、自动派单与本插件缓存。
@@ -1142,10 +1032,6 @@ export class ArmamentService {
     if (busy.length) {
       throw new BridgeError('TARGET_BUSY', `项目「${target.name}」仍有 ${busy.length} 个 DSH Worker 在执行，请等待完成或停止后再删除。`, 409)
     }
-
-    // Windows 下目标项目里的 mproxy 录制器会持续持有 inventory/proxy-logs/mitm.log；
-    // 软删除移动目录前必须先停止它，避免 WinError 32 导致 dashboard 移动失败。
-    await this._stopProjectCapture(target.path)
 
     let result
     try {
@@ -1774,48 +1660,6 @@ export class ArmamentService {
     return null
   }
 
-  /**
-   * WP-1：给 tools/pre-execute 出站闸门提供当前 Worker 作用域与 mproxy 端口。
-   * 只读取 ~/.apf/active-proxy.json 这一份代理元数据，不读取任何目标文件内容。
-   */
-  _outboundProxyInfo(targetPath) {
-    if (!targetPath) return { activeProxyPort: 0, activeProxyTarget: '', activeProxyForTarget: false }
-    try {
-      const abs = resolve(String(targetPath))
-      const norm = process.platform === 'win32' ? abs.toLowerCase() : abs
-      const key = createHash('sha1').update(norm).digest('hex').slice(0, 16)
-      const regPath = join(homedir(), '.apf', 'active-proxies', `${key}.json`)
-      let active = null
-      try {
-        active = JSON.parse(readFileSync(regPath, 'utf8'))
-      } catch {}
-      if (!active || !active.target) {
-        // 回退：目标自己的 recorder.json（多项目并行即使注册表未写也能识别）
-        try {
-          const rec = JSON.parse(readFileSync(join(abs, 'inventory', 'proxy-logs', 'recorder.json'), 'utf8'))
-          if (rec && rec.status === 'running' && Number(rec.port) > 0) {
-            active = { target: rec.target || abs, port: Math.floor(Number(rec.port)) }
-          }
-        } catch {}
-      }
-      if (!active || !active.target) {
-        return { activeProxyPort: 0, activeProxyTarget: '', activeProxyForTarget: false }
-      }
-      const activeTarget = resolve(String(active.target))
-      const sameTarget = process.platform === 'win32'
-        ? activeTarget.toLowerCase() === abs.toLowerCase()
-        : activeTarget === abs
-      const port = Math.floor(Number(active.port || 0))
-      return {
-        activeProxyPort: sameTarget && port > 0 && port < 65536 ? port : 0,
-        activeProxyTarget: text(active?.target || '', 500),
-        activeProxyForTarget: sameTarget,
-      }
-    } catch {
-      return { activeProxyPort: 0, activeProxyTarget: '', activeProxyForTarget: false }
-    }
-  }
-
   /** Return endpoint/scope context for a live DSH Worker tool call; null when not managed. */
   outboundContext({ sessionId, agent } = {}) {
     const run = this._findDshWorkerRun({ sessionId, agent })
@@ -1828,14 +1672,11 @@ export class ArmamentService {
         : null
       if (target?.hosts) scopeHosts = normalizeScopeHosts(target.hosts)
     }
-    const proxy = this._outboundProxyInfo(run.targetPath)
     return {
       target: run.target,
       targetPath: run.targetPath,
       intentId: run.intentId,
       scopeHosts,
-      activeProxyPort: proxy.activeProxyPort,
-      activeProxyForTarget: proxy.activeProxyForTarget,
     }
   }
 
@@ -2010,56 +1851,7 @@ export class ArmamentService {
     return result
   }
 
-  /** 读取当前目标 mproxy 的 recorder.json；只返回运行中的状态。 */
-  _readRecorderState(targetPath) {
-    try {
-      const file = join(resolve(String(targetPath || '')), 'inventory', 'proxy-logs', 'recorder.json')
-      const state = JSON.parse(readFileSync(file, 'utf8'))
-      if (state && state.status === 'running' && Number(state.port) > 0) return state
-    } catch {}
-    return null
-  }
-
-  /** mproxy 空闲看门狗活动文件：记录 armament_exec 在途/时间与受管浏览器会话数。 */
-  _mproxyActivityPath(targetPath) {
-    return join(resolve(String(targetPath || '')), 'inventory', 'proxy-logs', 'activity.json')
-  }
-
-  _readMproxyActivity(targetPath) {
-    try {
-      const raw = JSON.parse(readFileSync(this._mproxyActivityPath(targetPath), 'utf8'))
-      if (raw && typeof raw === 'object') {
-        return {
-          exec_last_at: Number(raw.exec_last_at) > 0 ? Number(raw.exec_last_at) : 0,
-          exec_inflight: Math.max(0, Math.floor(Number(raw.exec_inflight) || 0)),
-          browser_sessions: Math.max(0, Math.floor(Number(raw.browser_sessions) || 0)),
-          updated_at: Number(raw.updated_at) > 0 ? Number(raw.updated_at) : 0,
-        }
-      }
-    } catch {}
-    return { exec_last_at: 0, exec_inflight: 0, browser_sessions: 0, updated_at: 0 }
-  }
-
-  /** 更新活动标记（供 dashboard 空闲看门狗判断 mproxy 是否仍在使用）。写失败静默，不影响执行。 */
-  _touchMproxyActivity(targetPath, { execDelta = 0, browserDelta = 0, markExec = false } = {}) {
-    try {
-      if (!targetPath) return null
-      const file = this._mproxyActivityPath(targetPath)
-      const cur = this._readMproxyActivity(targetPath)
-      const now = Date.now() / 1000
-      cur.exec_inflight = Math.max(0, cur.exec_inflight + Number(execDelta || 0))
-      cur.browser_sessions = Math.max(0, cur.browser_sessions + Number(browserDelta || 0))
-      if (markExec || Number(execDelta || 0) !== 0) cur.exec_last_at = now
-      cur.updated_at = now
-      mkdirSync(dirname(file), { recursive: true })
-      writeFileSync(file, JSON.stringify(cur, null, 2), 'utf8')
-      return cur
-    } catch {
-      return null
-    }
-  }
-
-  /** 检查并缓存 portable 运行时（bash + python + mitmdump）。 */
+  /** 检查并缓存 portable 运行时（bash + python）。 */
   async _portableRuntime({ force = false } = {}) {
     const key = `${this.frameworkDir}|${this.dataDir}|${this.pythonPath || ''}`
     const now = Date.now()
@@ -2093,27 +1885,18 @@ export class ArmamentService {
       bash_kind: runtime.bash?.kind || '',
       bash_source: runtime.bash?.source || '',
       python: runtime.python || '',
-      mitmdump: runtime.mitmdump || '',
       missing: runtime.missing || [],
       roots: runtime.roots || [],
       message: runtime.ok
-        ? 'portable 运行时完整：便携 bash、Python、mitmdump 均可用。'
+        ? 'portable 运行时完整：便携 bash 与 Python 可用（直接发包，不启动 mproxy）。'
         : `portable 运行时不完整，缺少：${(runtime.missing || []).join('、') || '未知'}；请运行 scripts/install-portable-runtime.ps1 或设置 ARMAMENT_PORTABLE_RUNTIME。`,
     }
   }
 
-  /** 目标目录与旁路代理/采集脚本的精确路径，供 Worker 直接加载，避免自行搜索。 */
   _targetRuntimeInfo(target) {
     const root = text(typeof target === 'object' ? target?.path : target, 1000).trim()
     if (!root) return {}
-    const proxyDir = join(root, 'inventory', 'proxy-logs')
-    return {
-      target_path: root,
-      proxy_env_ps1: join(proxyDir, 'proxy-env.ps1'),
-      proxy_env_sh: join(proxyDir, 'proxy.env'),
-      curlrc: join(proxyDir, 'curlrc'),
-      capture_script: join(this.frameworkDir, 'capture.py'),
-    }
+    return { target_path: root }
   }
 
   /** Locate body.py and a working Python interpreter for project/intent provisioning. */
@@ -2157,41 +1940,6 @@ export class ArmamentService {
     return this._toolingCache
   }
 
-  /** DSH 插件退出时收尾：停掉仍在本机运行的各目标 mproxy（避免残留进程/端口/文件锁）。 */
-  async _stopAllTargetCaptures() {
-    const paths = []
-    const seen = new Set()
-    const add = (raw) => {
-      const value = text(raw, 1000).trim()
-      if (!value) return
-      let key = value.toLowerCase()
-      try { key = resolve(value).toLowerCase() } catch {}
-      if (seen.has(key)) return
-      seen.add(key)
-      paths.push(value)
-    }
-    try {
-      const list = await this.targets()
-      for (const item of (list?.targets || [])) add(item?.path)
-    } catch {}
-    try {
-      for (const ent of readdirSync(this.workspaceDir, { withFileTypes: true })) {
-        if (ent && typeof ent.isDirectory === 'function' && ent.isDirectory()) {
-          add(join(this.workspaceDir, ent.name))
-        }
-      }
-    } catch {}
-    const results = []
-    for (const p of paths) {
-      try {
-        if (!this._readRecorderState(p)) continue
-        const ok = await this._stopProjectCapture(p)
-        results.push({ target: p, ok: Boolean(ok) })
-      } catch {}
-    }
-    return results
-  }
-
   async dispose() {
     if (this._dshHeartbeatTimer) {
       clearInterval(this._dshHeartbeatTimer)
@@ -2205,10 +1953,14 @@ export class ArmamentService {
       clearTimeout(this._dshCloseRetryTimer)
       this._dshCloseRetryTimer = null
     }
-    try {
-      await this._stopAllTargetCaptures()
-    } catch (error) {
-      this.logger?.warn?.(`dsh-armament: 退出时停止 mproxy 未完成：${error?.message ?? error}`)
+    for (const req of this._continueRequests.values()) {
+      if (req.status === 'pending') {
+        req.status = 'expired'
+        req.decision = 'stop'
+        const waiters = this._continueWaiters.get(req.id) || []
+        for (const fn of waiters) { try { fn(req) } catch {} }
+        this._continueWaiters.delete(req.id)
+      }
     }
     try {
       await this.dashboardHost?.dispose?.()
@@ -2263,53 +2015,6 @@ export class ArmamentService {
       err.stdout = stdout
       err.stderr = stderr
       throw err
-    }
-  }
-
-  /** 经 capture.py --stdio-keys ensure 确保本项目 mproxy 运行且持有 lease_key（钥匙只经 stdin 传递，不进 argv/env）。 */
-  async _ensureCaptureViaTool(targetPath, { python, captureScript, cwd } = {}) {
-    let pyExe = python
-    let capScript = captureScript
-    if (!pyExe || !capScript) {
-      const tooling = await this._resolveTooling(this.workspaceDir)
-      pyExe = pyExe || tooling.python
-      capScript = capScript || join(this.frameworkDir || tooling.frameworkDir || '', 'capture.py')
-    }
-    const leaseKey = text(this.dashboardHost?.leaseKey || '', 200).trim()
-    const bridgeKey = this._bridgeKeyForMproxy()
-    const args = [capScript, '--target', String(targetPath), '--stdio-keys', 'ensure', '--no-system-hooks']
-    const stdinKeys = {}
-    if (leaseKey) stdinKeys.lease_key = leaseKey
-    if (bridgeKey) stdinKeys.bridge_key = bridgeKey
-    const opts = {
-      cwd: cwd || targetPath,
-      code: 'CAPTURE_AUTOSTART_FAILED',
-      label: 'mproxy 自动启动失败',
-      stdinText: JSON.stringify(stdinKeys) + '\n',
-    }
-    try {
-      const run = await this._runTool(pyExe, args, this.projectTimeoutMs, opts)
-      const parsed = parseJsonLoose(run.stdout)
-      if (parsed && typeof parsed === 'object') {
-        const listenStr = text(parsed.listen || (parsed.state && parsed.state.listen) || '', 100)
-        return {
-          ...parsed,
-          ok: parsed.ok === true,
-          listen: listenStr,
-          started: parsed.started === true,
-          already_running: parsed.already_running === true,
-          error: parsed.ok === true ? '' : text(parsed.error || parsed.reason || 'capture.py ensure 未返回 ok:true', 400),
-        }
-      }
-      return { ok: false, error: 'capture.py ensure 未返回 JSON', listen: '', started: false, already_running: false }
-    } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof BridgeError ? error.message : String(error?.message ?? error),
-        listen: '',
-        started: false,
-        already_running: false,
-      }
     }
   }
 
@@ -2397,9 +2102,9 @@ export class ArmamentService {
       if (error instanceof BridgeError) throw error
     }
 
-    // 在拉 mproxy 之前直接构造规范 scope/v4 文档：
+    // 直接构造规范 scope/v4 文档（默认只读）：
     // 1) URL 输入保留 path 作为 include_paths（不放大成整站 '/'）；
-    // 2) allowWrite=true 若无 Grant/actionRef 也不直接给写方法（保持只读默认）。
+    // 2) allowWrite 请求不会绕过人工确认，写方法须后续通过 armament_action(mission_update) 经用户确认后更新。
     const defaultScheme = scopeInfo.scheme || 'http'
     const rawScopeList = Array.isArray(input.scope) ? input.scope : [input.scope]
     const epRaw = []
@@ -2463,7 +2168,7 @@ export class ArmamentService {
       if (error?.code === 'EEXIST') throw new BridgeError('TARGET_EXISTS', `项目目录已存在：${name}`, 409)
       throw new BridgeError('PROJECT_CREATE_FAILED', `创建项目目录失败：${error?.message || error}`, 500)
     }
-    // 先落盘 v4 scope.json，防止 bootstrap 内部任何预检或拉起 mproxy 时无 scope 或按宽口径放行
+    // 先落盘 v4 scope.json，保证 bootstrap/target 初始化阶段读到一致范围
     const scopeFilePath = join(projectPath, 'scope.json')
     const writeV4Scope = () => {
       writeFileSync(scopeFilePath, JSON.stringify(v4ScopeDoc, null, 2) + '\n', 'utf8')
@@ -2472,15 +2177,13 @@ export class ArmamentService {
 
     const args = [bodyPath, '--target', projectPath, 'mission', 'bootstrap']
     for (const host of scopeInfo.hosts) args.push('--scope', host)
-    // DSH 默认不自动启用 120 分钟硬时间盒：由插件面板/控制动作按需启用（campaign_start），
-    // 避免没有常驻 ticker 的宿主里 worker 在时间盒到点后全被硬闸闷杀。
+    // DSH 默认不自动启用 120 分钟硬时间盒：由插件面板/控制动作按需启用（campaign_start）。
     args.push('--scheme', scopeInfo.scheme, '--objective', objective, '--workers', String(workers), '--brief', '--no-campaign')
     if (lab) args.push('--lab')
-    // 注意：绝不向 bootstrap 传 --allow-write（写方法只能后续凭 Grant 走 scope/v4 version 递增写入）
+    // 保持只读默认：写方法须通过 armament_action(mission_update) 经用户确认后更新 scope。
     try {
       const run = await this._runTool(python, args, this.projectTimeoutMs, {
         cwd: projectPath,
-        env: { APF_NO_CAPTURE_AUTOSTART: '1' },
         code: 'PROJECT_CREATE_FAILED',
         label: 'Armament 项目初始化失败',
       })
@@ -2489,9 +2192,8 @@ export class ArmamentService {
         const reason = parsed?.reason || parsed?.message || parsed?.error || 'mission bootstrap 未返回 ok'
         throw new Error(reason)
       }
-      // bootstrap 会写 legacy scope.json：在启动 mproxy 之前重新覆写为 v4 规范 scope.json
-      // 先显式 target.py init 生成 target.json/graph.jsonl（APF_NO_CAPTURE_AUTOSTART=1 禁止此处拉起 mproxy）：
-      // body.py bootstrap 仅在 scope.json 不存在时才调 target.py init，若先写 v4 scope.json 会导致 target.json 缺失、项目不进 /api/targets。
+      // body.py bootstrap 仅在 scope.json 不存在时才调 target.py init，先写 v4 scope.json 会导致 target.json 缺失；
+      // 这里显式执行 target.py init 生成 target.json/graph.jsonl，再覆写为规范 scope/v4。
       const targetScript = join(dirname(bodyPath), 'target.py')
       const initArgs = [targetScript, 'init', '--target', projectPath]
       for (const h of scopeInfo.hosts) initArgs.push('--host', h)
@@ -2499,15 +2201,12 @@ export class ArmamentService {
       if (lab) initArgs.push('--lab')
       const initRun = await this._runTool(python, initArgs, this.projectTimeoutMs, {
         cwd: projectPath, code: 'PROJECT_CREATE_FAILED', label: 'Armament target 初始化失败',
-        env: { APF_NO_CAPTURE_AUTOSTART: '1' },
       })
       const initParsed = parseJsonLoose(initRun.stdout)
       if (initParsed && initParsed.ok === false) {
         throw new Error(initParsed.error || initParsed.reason || 'target.py init 返回 ok=false')
       }
       await access(join(projectPath, 'target.json'))
-
-      // 再覆写为 scope/v4（只读 + URL path 收敛 include_paths + hosts 兼容视图），此时仍未启动 mproxy
       writeV4Scope()
     } catch (error) {
       await rm(projectPath, { recursive: true, force: true }).catch(() => {})
@@ -2517,43 +2216,6 @@ export class ArmamentService {
       throw new BridgeError('PROJECT_CREATE_FAILED', `创建 Armament 项目失败：${error?.message || error}`, 500)
     }
 
-    const captureScript = join(dirname(bodyPath), 'capture.py')
-    const captureRaw = await this._ensureCaptureViaTool(projectPath, {
-      python, captureScript, cwd: projectPath,
-    })
-
-    if (!captureRaw || captureRaw.ok !== true) {
-      const capErr = text(captureRaw?.error || 'capture.py ensure 未返回 ok:true', 400)
-      // mproxy 启动失败：回滚删除可派单的 scope.json，标记 init_failed，绝不绑定会话
-      await rm(scopeFilePath, { force: true }).catch(() => {})
-      try {
-        const targetFile = join(projectPath, 'target.json')
-        let tj = { name, target: scopeInfo.hosts[0] || '' }
-        try { tj = { ...tj, ...JSON.parse(await readFile(targetFile, 'utf8')) } } catch {}
-        tj.init_status = 'init_failed'
-        tj.init_error = capErr
-        await writeFile(targetFile, JSON.stringify(tj, null, 2) + '\n', 'utf8')
-      } catch {}
-      try {
-        await mkdir(join(projectPath, 'state'), { recursive: true })
-        writeFileSync(join(projectPath, 'state', 'init-state.json'), JSON.stringify({
-          status: 'init_failed', reason: capErr, at: new Date().toISOString(),
-        }, null, 2) + '\n', 'utf8')
-      } catch {}
-      await this._audit({
-        kind: 'project_create', ok: false, actor: 'armament-router', session_id: sid || '',
-        scope: scopeInfo.hosts, error: capErr, init_status: 'init_failed',
-      }).catch(() => {})
-      throw new BridgeError('INIT_FAILED', `INIT_FAILED: mproxy 自动启动失败（CAPTURE）：${capErr}；已回滚 scope.json 并标记 init_failed`, 500)
-    }
-
-    const captureSummary = {
-      ok: true,
-      started: captureRaw?.started === true,
-      already_running: captureRaw?.already_running === true,
-      listen: text(captureRaw?.listen || '', 100),
-      error: '',
-    }
     if (displayName) {
       try {
         const targetFile = join(projectPath, 'target.json')
@@ -2593,7 +2255,6 @@ export class ArmamentService {
       allow_write_requested: allowWrite,
       workers,
       objective,
-      capture: captureSummary,
     }
   }
 
@@ -2771,17 +2432,19 @@ export class ArmamentService {
   async snapshot(rawTarget, { fresh = false, sessionId = '', agent = '' } = {}) {
     const sid = text(sessionId, 200).trim()
     const target = await this.resolveCallerTarget(rawTarget, { sessionId: sid, agent })
-    const attachWorkers = (base) => {
+    const attachWorkers = async (base) => {
+      const proxyPool = await this.proxyPool.snapshot()
+      const pending = this.pendingContinue(sid)
+      const extra = { proxy_pool: proxyPool, pending_continue: pending }
       if (!sid) {
-        base.dsh_workers = this.listDshWorkers(target.name)
-        return base
+        return { ...base, ...extra, dsh_workers: this.listDshWorkers(target.name) }
       }
-      return { ...base, session_id: sid, dsh_workers: this.listDshWorkers(target.name, sid) }
+      return { ...base, ...extra, session_id: sid, dsh_workers: this.listDshWorkers(target.name, sid) }
     }
     const now = Date.now()
     const cached = this._snapshotCache.get(target.path)
     if (!fresh && cached && now - cached.at < this.cacheMs) {
-      return attachWorkers(cached.value)
+      return await attachWorkers(cached.value)
     }
     let inflight = this._inflightSnapshots.get(target.path)
     if (!inflight) {
@@ -2793,7 +2456,7 @@ export class ArmamentService {
     const value = await inflight
     value.dsh_workers = this.listDshWorkers(target.name)
     this._snapshotCache.set(target.path, { at: Date.now(), value })
-    return attachWorkers(value)
+    return await attachWorkers(value)
   }
 
   async intentBrief(intentId, rawTarget, sessionId = '', agent = '') {
@@ -2812,13 +2475,6 @@ export class ArmamentService {
       test_class: text(found.test_class, 80),
       priority: num(found.priority),
       owner: text(found.owner, 80),
-      budget: num(found.budget ?? found.quota),
-      used: num(found.used_actual ?? found.used),
-      used_actual: num(found.used_actual ?? found.used),
-      used_reported: num(found.used_reported),
-      used_evidence: num(found.used_evidence),
-      reconcile_warning: text(found.reconcile_warning, 300),
-      remaining: num(found.remaining),
       goal_id: text(found.goal_id, 100),
       why: text(found.why, 3000),
       falsify: text(found.falsify, 3000),
@@ -2986,123 +2642,34 @@ export class ArmamentService {
     }
   }
 
-  _targetHashFor(targetDir) {
-    const abs = resolve(String(targetDir || ''))
-    const norm = process.platform === 'win32' ? abs.toLowerCase().replace(/\//g, '\\') : abs
-    return createHash('sha256').update(Buffer.from(norm, 'utf8')).digest('hex').slice(0, 12)
-  }
-
-  _tcpReachable(host, port, timeoutMs = 600) {
-    return new Promise((resolveP) => {
-      const p = Number(port || 0)
-      if (!(p > 0 && p < 65536)) { resolveP(false); return }
-      let settled = false
-      let sock = null
-      const done = (v) => {
-        if (settled) return
-        settled = true
-        // 已建连 socket 先 end() 走 FIN 优雅关闭，延时兜底 destroy，避免立即 RST 冲击对端 mitmproxy
-        try { if (sock && v && sock.writable) sock.end() } catch {}
-        const s = sock
-        const timer = setTimeout(() => { try { s?.destroy() } catch {} }, v ? 100 : 0)
-        if (typeof timer.unref === 'function') timer.unref()
-        resolveP(v)
-      }
-      try {
-        sock = net.createConnection({ host: String(host || '127.0.0.1'), port: p })
-        sock.setTimeout(Math.max(100, Number(timeoutMs) || 600))
-        sock.once('connect', () => done(true))
-        sock.once('timeout', () => done(false))
-        sock.once('error', () => done(false))
-      } catch {
-        done(false)
-      }
-    })
-  }
-
-  _mproxyHttpRequest(port, method, absUrl, headers = {}, body = '') {
-    return new Promise((resolveP) => {
-      const payload = Buffer.isBuffer(body) ? body : Buffer.from(String(body ?? ''), 'utf8')
-      const hdrs = { Connection: 'close', ...headers }
-      if (payload.length && !Object.keys(hdrs).some(k => k.toLowerCase() === 'content-length')) {
-        hdrs['Content-Length'] = payload.length
-      }
+  async _probeProxyJson(entry, method = 'GET', absUrl = '/') {
+    // 仅用于面板“测试”按钮：通过代理发起一次 HTTP 请求探测代理是否可用。
+    return await new Promise((resolveP) => {
+      const proxyUrl = entry?.proxy_url || ''
+      if (!proxyUrl) { resolveP({ ok: false, status: 0, error: 'direct' }); return }
+      let u
+      try { u = new URL(proxyUrl) } catch { resolveP({ ok: false, status: 0, error: 'bad_proxy_url' }); return }
       const req = http.request({
-        hostname: '127.0.0.1',
-        port: Number(port),
-        method: String(method || 'GET').toUpperCase(),
-        path: absUrl || '/',
-        headers: hdrs,
-        timeout: 2500,
-        agent: false,
+        host: u.hostname,
+        port: Number(u.port) || 80,
+        method,
+        path: absUrl,
+        headers: { Host: u.hostname, Connection: 'close' },
+        timeout: 3000,
       }, (res) => {
-        const chunks = []
-        res.on('data', c => chunks.push(c))
-        res.on('end', () => {
-          const raw = Buffer.concat(chunks).toString('utf8')
-          let json = null
-          try { json = JSON.parse(raw) } catch {}
-          resolveP({ status: Number(res.statusCode || 0), json, body: raw, reachable: true })
-        })
+        res.resume()
+        resolveP({ ok: Number(res.statusCode) > 0, status: Number(res.statusCode), error: '' })
       })
-      req.on('timeout', () => { req.destroy(new Error('timeout')) })
-      req.on('error', (err) => {
-        resolveP({ status: 0, json: null, body: '', reachable: false, error: String(err?.message || err) })
-      })
-      if (payload.length && String(method).toUpperCase() !== 'GET') req.write(payload)
+      req.on('timeout', () => req.destroy(new Error('timeout')))
+      req.on('error', (err) => resolveP({ ok: false, status: 0, error: String(err?.message || err).slice(0, 200) }))
       req.end()
     })
-  }
-
-  _leaseKeyFingerprint() {
-    const leaseKey = text(this.dashboardHost?.leaseKey || '', 200).trim()
-    if (!leaseKey) return ''
-    return createHash('sha256').update(Buffer.from(leaseKey, 'utf8')).digest('hex').slice(0, 16)
-  }
-
-  async _mproxyPing(port) {
-    const p = Number(port || 0)
-    if (!(p > 0 && p < 65536)) return null
-    const r = await this._mproxyHttpRequest(p, 'GET', 'http://apf-control.internal/__ping', { Host: 'apf-control.internal' })
-    if (!r.reachable || r.status !== 200 || !r.json || typeof r.json !== 'object') return null
-    return r.json
-  }
-
-  _mproxyPingLooksLeaseMismatch(ping, targetDir) {
-    if (!ping || ping.apf_mproxy !== true) return false
-    if (String(ping.target_hash || '') !== this._targetHashFor(targetDir)) return false
-    const fp = this._leaseKeyFingerprint()
-    if (!fp) return false
-    return ping.lease_ready !== true || String(ping.lease_key_fp || '') !== fp
-  }
-
-  async _verifyMproxyTarget(targetDir, portOrOpts) {
-    let port = 0
-    if (typeof portOrOpts === 'number') port = portOrOpts
-    else if (portOrOpts && typeof portOrOpts === 'object') port = Number(portOrOpts.port || 0)
-    let recorder = null
-    try { recorder = typeof this._readRecorderState === 'function' ? this._readRecorderState(targetDir) : null } catch {}
-    if (!port) port = Number(recorder?.port || 0)
-    if (!(port > 0 && port < 65536)) return false
-    if (recorder && Number(recorder.port || 0) > 0 && Number(recorder.port) !== Number(port)) {
-      return false
-    }
-    const ping = await this._mproxyPing(port)
-    if (!ping) return false
-    if (ping.apf_mproxy !== true || String(ping.target_hash || '') !== this._targetHashFor(targetDir)) return false
-    const fp = this._leaseKeyFingerprint()
-    if (fp && (ping.lease_ready !== true || String(ping.lease_key_fp || '') !== fp)) return false
-    return true
-  }
-
-  _bridgeKeyForMproxy() {
-    return String(this.dashboardHost?.bridgeKey || this._bridgeKey || '')
   }
 
   async createBrowserSession(input = {}) {
     const {
       target = '', intentId = '', ttlSeconds = 600, launchBrowser = true,
-      spawnImpl = null, browserExe = '',
+      spawnImpl = null, browserExe = '', proxy = undefined,
     } = input
     const cleanIntent = String(intentId || '').trim()
     const runs = this._dshWorkers instanceof Map ? Array.from(this._dshWorkers.values()) : []
@@ -3113,44 +2680,14 @@ export class ArmamentService {
       && !r.assignmentClosed
       && r.fencingToken && r.attemptId)
     if (!run) {
-      throw new BridgeError('INTENT_NOT_ACTIVE', '未找到该 intent 当前 active attached 的托管派单（需先 armament_attach 建立有效租约后再申请浏览器会话）。', 409)
+      throw new BridgeError('INTENT_NOT_ACTIVE', '未找到该 intent 当前 active attached 的托管派单（需先 armament_attach）。', 409)
     }
-
-    const isWorkerRole = String(input.callerRole || input.caller || '').toLowerCase() === 'worker'
-    const limit = isWorkerRole ? 3 : 10
-    const windowMs = 60_000
-    if (!(this._browserTicketRate instanceof Map)) this._browserTicketRate = new Map()
-    const rateKey = `${run.childId || run.sessionId || run.intentId}:${isWorkerRole ? 'worker' : 'planner'}`
-    const nowMs = Date.now()
-    const stamps = (this._browserTicketRate.get(rateKey) || []).filter(ts => nowMs - ts < windowMs)
-    if (stamps.length >= limit) {
-      this._browserTicketRate.set(rateKey, stamps)
-      throw new BridgeError('BROWSER_TICKET_RATE_LIMIT', `浏览器票据申请过于频繁（60s 内最多 ${limit} 次），请稍后重试。`, 429)
-    }
-    stamps.push(nowMs)
-    this._browserTicketRate.set(rateKey, stamps)
-
     const targetPath = resolve(String(target || run.targetPath || ''))
     if (!targetPath || !existsSync(targetPath)) {
       throw new BridgeError('TARGET_NOT_FOUND', '目标目录不存在，无法创建受管浏览器会话。', 404)
     }
-    const recorder = this._readRecorderState(targetPath)
-    const mpPort = Math.floor(Number(recorder?.port || 0))
-    if (!recorder || !(mpPort > 0)) {
-      throw new BridgeError('MPROXY_UNAVAILABLE', '当前目标 mproxy 未处于运行状态，无法创建受管浏览器会话。', 503)
-    }
-    if (await this._verifyMproxyTarget(targetPath, mpPort) !== true) {
-      throw new BridgeError('MPROXY_VERIFY_FAILED', '目标 mproxy __ping/target_hash 校验未通过，拒绝签发浏览器票据。', 503)
-    }
-
     const ttl = Math.max(30, Math.min(3600, Math.floor(Number(ttlSeconds) || 600)))
-    const ticket = `bt_${randomBytes(32).toString('base64url')}`
     const sessionId = `bs_${randomBytes(12).toString('hex')}`
-    const bridgeKey = this._bridgeKeyForMproxy()
-    if (!bridgeKey) {
-      throw new BridgeError('MPROXY_BRIDGE_KEY_MISSING', '未获取到本地 mproxy bridge_key（dashboardHost.bridgeKey），无法安全注册浏览器票据。', 500)
-    }
-
     const scopePath = join(targetPath, 'scope.json')
     let scopeObj = {}
     try { scopeObj = JSON.parse(readFileSync(scopePath, 'utf8')) } catch {}
@@ -3158,82 +2695,23 @@ export class ArmamentService {
     const firstHostPort = String(hosts[0] || '').trim()
     const scheme = String(scopeObj.scheme || 'http').trim() || 'http'
     const targetUrl = firstHostPort ? `${scheme}://${firstHostPort}/` : String(input.url || 'about:blank')
-    const targetHostOnly = (firstHostPort.split(':')[0] || '').toLowerCase()
 
-    const regBody = JSON.stringify({
-      ticket,
-      intent_id: String(run.intentId || cleanIntent),
-      attempt_id: String(run.attemptId || ''),
-      fencing_token: String(run.fencingToken || ''),
-      exp: Date.now() / 1000 + ttl,
-    })
-    const regRes = await this._mproxyHttpRequest(mpPort, 'POST', 'http://apf-control.internal/__ticket', {
-      Host: 'apf-control.internal',
-      'Content-Type': 'application/json',
-      'X-APF-Bridge-Key': bridgeKey,
-    }, regBody)
-    if (!regRes.reachable || regRes.status !== 200 || !regRes.json?.ok) {
-      throw new BridgeError('BROWSER_TICKET_REGISTER_FAILED', `mproxy 票据注册失败（status=${regRes.status}），已中止会话创建。`, 502)
-    }
-
-    const tempDir = await mkdtemp(join(tmpdir(), 'apf-browser-'))
-    const userDataDir = join(tempDir, 'profile')
-    const extDir = join(tempDir, 'ext')
-    await mkdir(userDataDir, { recursive: true })
-    await mkdir(extDir, { recursive: true })
-
-    const caPath = recorder.ca_cert && existsSync(recorder.ca_cert)
-      ? recorder.ca_cert
-      : join(targetPath, 'inventory', 'proxy-logs', 'mitm-conf', 'mitmproxy-ca-cert.pem')
-    let spki = ''
+    let egress
     try {
-      const cert = new X509Certificate(readFileSync(caPath))
-      spki = createHash('sha256').update(cert.publicKey.export({ type: 'spki', format: 'der' })).digest('base64')
-    } catch (e) {
-      await this._revokeTicketQuietly(mpPort, bridgeKey, ticket)
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {})
-      throw new BridgeError('MPROXY_CA_UNAVAILABLE', `读取项目 mproxy CA 证书失败，无法做 SPKI 固定：${e?.message || e}`, 500)
+      egress = await this.proxyPool.resolve(proxy)
+    } catch (error) {
+      throw new BridgeError('PROXY_INVALID', String(error?.message || error), 400)
     }
-
-    const manifest = {
-      manifest_version: 3,
-      name: 'APF Armament Ephemeral Ticket',
-      version: '1.0.0',
-      permissions: ['declarativeNetRequest'],
-      host_permissions: targetHostOnly ? [`http://${targetHostOnly}/*`, `https://${targetHostOnly}/*`] : [],
-      background: { service_worker: 'background.js' },
-    }
-    const bgScript = [
-      `const TICKET = ${JSON.stringify(ticket)};`,
-      `const TARGET_HOST = ${JSON.stringify(targetHostOnly)};`,
-      'const RULE_ID = 1;',
-      'chrome.declarativeNetRequest.updateSessionRules({',
-      '  removeRuleIds: [RULE_ID],',
-      '  addRules: [{',
-      '    id: RULE_ID,',
-      '    priority: 1,',
-      '    action: { type: "modifyHeaders", requestHeaders: [{ operation: "set", header: "X-APF-Session-Ticket", value: TICKET }] },',
-      '    condition: {',
-      '      urlFilter: "||" + TARGET_HOST + "/",',
-      '      resourceTypes: ["main_frame", "sub_frame", "xmlhttprequest", "script", "stylesheet", "image", "font", "other"]',
-      '    }',
-      '  }]',
-      '});',
-      '',
-    ].join('\n')
-    await writeFile(join(extDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
-    await writeFile(join(extDir, 'background.js'), bgScript, 'utf8')
-
+    const tempDir = await mkdtemp(join(tmpdir(), 'armament-browser-'))
+    const userDataDir = join(tempDir, 'profile')
+    await mkdir(userDataDir, { recursive: true })
     const args = [
       `--user-data-dir=${userDataDir}`,
-      `--proxy-server=http://127.0.0.1:${mpPort}`,
-      `--load-extension=${extDir}`,
-      `--disable-extensions-except=${extDir}`,
       '--no-first-run',
       '--no-default-browser-check',
-      `--ignore-certificate-errors-spki-list=${spki}`,
       targetUrl,
     ]
+    if (egress.browser_proxy) args.splice(1, 0, `--proxy-server=${egress.browser_proxy}`)
     let child = null
     if (launchBrowser !== false) {
       const exe = browserExe || String(input.executablePath || '').trim() || 'chrome'
@@ -3242,33 +2720,22 @@ export class ArmamentService {
     }
     if (!(this._managedBrowsers instanceof Map)) this._managedBrowsers = new Map()
     this._managedBrowsers.set(sessionId, {
-      session_id: sessionId, ticket, temp_dir: tempDir, user_data_dir: userDataDir, extension_dir: extDir,
-      child, intent_id: String(run.intentId || cleanIntent), target_dir: targetPath, port: mpPort, bridge_key: bridgeKey,
+      session_id: sessionId, temp_dir: tempDir, user_data_dir: userDataDir,
+      child, intent_id: String(run.intentId || cleanIntent), target_dir: targetPath,
+      proxy_id: egress.id, proxy_label: egress.label,
       exp: Date.now() / 1000 + ttl,
     })
-    this._touchMproxyActivity(targetPath, { browserDelta: 1 })
     return {
       ok: true,
       session_id: sessionId,
-      ticket,
       url: targetUrl,
       ttl_seconds: ttl,
       expires_in: ttl,
       temp_dir: tempDir,
       user_data_dir: userDataDir,
-      extension_dir: extDir,
+      proxy: { mode: egress.mode, id: egress.id, label: egress.label, warning: egress.warning || '' },
       pid: child?.pid || 0,
     }
-  }
-
-  async _revokeTicketQuietly(port, bridgeKey, ticket) {
-    try {
-      await this._mproxyHttpRequest(port, 'DELETE',
-        `http://apf-control.internal/__ticket?ticket=${encodeURIComponent(String(ticket || ''))}`, {
-          Host: 'apf-control.internal',
-          'X-APF-Bridge-Key': String(bridgeKey || ''),
-        })
-    } catch {}
   }
 
   async closeBrowserSession(input = {}) {
@@ -3278,7 +2745,6 @@ export class ArmamentService {
       return { ok: true, session_id: sid, already_closed: true }
     }
     const entry = storeMap.get(sid)
-    await this._revokeTicketQuietly(entry.port, entry.bridge_key || this._bridgeKeyForMproxy(), entry.ticket)
     try {
       if (entry.child && typeof entry.child.kill === 'function') entry.child.kill('SIGKILL')
     } catch {}
@@ -3291,12 +2757,54 @@ export class ArmamentService {
       await new Promise(r => setTimeout(r, 40 * (attempt + 1)))
     }
     storeMap.delete(sid)
-    this._touchMproxyActivity(entry.target_dir, { browserDelta: -1 })
     return { ok: true, session_id: sid, removed_temp_dir: !existsSync(dirToRemove) }
   }
 
-  /** 便携 Worker 统一执行入口：自动注入 mproxy 代理、CA 与当前派单租约头。 */
-  async dshExec({ target = '', sessionId, agent, script = '', cwd = '', timeoutMs = 120000 } = {}) {
+  async proxyPoolSnapshot() {
+    return await this.proxyPool.snapshot()
+  }
+
+  async proxyPoolAdd(input = {}) {
+    try {
+      return { ok: true, proxy: await this.proxyPool.add(input), pool: await this.proxyPool.snapshot() }
+    } catch (error) {
+      throw new BridgeError('PROXY_INVALID', String(error?.message || error), 400)
+    }
+  }
+
+  async proxyPoolUpdate(id, patch = {}) {
+    try {
+      return { ok: true, proxy: await this.proxyPool.update(id, patch), pool: await this.proxyPool.snapshot() }
+    } catch (error) {
+      throw new BridgeError('PROXY_INVALID', String(error?.message || error), 400)
+    }
+  }
+
+  async proxyPoolDelete(id) {
+    try {
+      return { ok: true, ...(await this.proxyPool.remove(id)), pool: await this.proxyPool.snapshot() }
+    } catch (error) {
+      throw new BridgeError('PROXY_INVALID', String(error?.message || error), 400)
+    }
+  }
+
+  async proxyPoolSetDefault(id) {
+    try {
+      return { ok: true, ...(await this.proxyPool.setDefault(id)), pool: await this.proxyPool.snapshot() }
+    } catch (error) {
+      throw new BridgeError('PROXY_INVALID', String(error?.message || error), 400)
+    }
+  }
+
+  async proxyPoolTest(id) {
+    try {
+      return { ok: true, proxy: await this.proxyPool.test(id), pool: await this.proxyPool.snapshot() }
+    } catch (error) {
+      throw new BridgeError('PROXY_INVALID', String(error?.message || error), 400)
+    }
+  }
+  /** 便携 Worker 统一执行入口：直接发包；默认走全局代理池选定出口，也可显式 direct。 */
+  async dshExec({ target = '', sessionId, agent, script = '', cwd = '', timeoutMs = 120000, proxy = undefined } = {}) {
     const worker = this.cleanDshAgent(agent)
     const run = this._findDshWorkerRun({ sessionId, agent: worker })
     if (!run || run.status !== 'running') {
@@ -3344,97 +2852,16 @@ export class ArmamentService {
       throw new BridgeError('INVALID_PARAMS', 'script 不能为空。', 400)
     }
     const attached = run.assignmentState === 'attached'
-    if (attached && !(run.fencingToken && run.attemptId && run.intentId)) {
-      throw new BridgeError('FENCING_TOKEN_UNAVAILABLE', '当前派单缺少内存中的 fencing 凭据（插件重启或旧版本 attach）；请重新调用 armament_attach 获取凭据后再执行目标请求，或联系 Planner 重派。', 409)
+    let egress
+    try {
+      egress = await this.proxyPool.resolve(proxy)
+    } catch (error) {
+      throw new BridgeError('PROXY_INVALID', String(error?.message || error), 400)
     }
-
-    // 确保 mproxy 可用；先读取当前项目代理地址供 hasProxyBypass 比对 allowedProxyUrl。
-    let proxyInfo = this._outboundProxyInfo(run.targetPath)
-    let recorder = this._readRecorderState(run.targetPath)
-    const initialPort = Math.floor(Number(proxyInfo?.activeProxyPort || recorder?.port || 0))
-    const proxyUrl = initialPort > 0
-      ? `http://${recorder?.host || '127.0.0.1'}:${initialPort}`
-      : ''
-    if (hasProxyBypass(scriptText, { allowedProxyUrl: proxyUrl })) {
-      throw new BridgeError('PROXY_BYPASS_DENIED', '检测到绕过代理的写法（--noproxy / -NoProxy / 指向非本项目的显式代理 / 清空代理变量 / NO_PROXY 非空豁免 / proxies={}）；armament_exec 已自动注入代理与租约头，删除绕过参数后重试。', 400)
-    }
-    if (!proxyInfo.activeProxyForTarget || !proxyInfo.activeProxyPort || !recorder) {
-      const tooling = await this._resolveTooling(this.workspaceDir)
-      const captureScript = join(this.frameworkDir, 'capture.py')
-      await this._ensureCaptureViaTool(run.targetPath, {
-        python: tooling.python, captureScript, cwd: run.targetPath,
-      })
-      proxyInfo = this._outboundProxyInfo(run.targetPath)
-      recorder = this._readRecorderState(run.targetPath)
-      if (!proxyInfo.activeProxyForTarget || !proxyInfo.activeProxyPort || !recorder) {
-        throw new BridgeError('MPROXY_UNAVAILABLE', 'mproxy 未处于运行状态，无法执行需要旁路采集的目标命令。', 503)
-      }
-    }
-
-    // mproxy 真伪校验：activeProxyForTarget 只是元数据，必须通过 __ping magic 与 target_hash 核验（拒绝假 mproxy）。
-    const verifyPort = Math.floor(Number(proxyInfo.activeProxyPort || recorder?.port || 0))
-    let verifiedMp = verifyPort > 0 ? await this._verifyMproxyTarget(run.targetPath, verifyPort) : false
-    if (!verifiedMp) {
-      const portMismatch = Boolean(recorder && Number(recorder.port || 0) > 0
-        && verifyPort > 0 && Number(recorder.port) !== verifyPort)
-      const portBusy = verifyPort > 0 && await this._tcpReachable('127.0.0.1', verifyPort, 600)
-      let pingNow = null
-      try { pingNow = verifyPort > 0 ? await this._mproxyPing(verifyPort) : null } catch {}
-      const leaseMismatch = this._mproxyPingLooksLeaseMismatch(pingNow, run.targetPath)
-      if (leaseMismatch || portMismatch || portBusy) {
-        let tooling = { python: '', captureScript: join(this.frameworkDir || PACKAGE_ROOT || '', 'capture.py') }
-        try { tooling = await this._resolveTooling(this.workspaceDir) } catch {}
-        if (leaseMismatch) {
-          // 旧实例/无钥匙 mproxy 的 __ping 也会成功，但所有已签名租约会被它 409 拒掉；
-          // 先停掉该实例，再交给 ensure 用当前实例的 lease_key 重建。
-          try {
-            await this._runTool(tooling.python || '', [
-              tooling.captureScript || join(this.frameworkDir || PACKAGE_ROOT || '', 'capture.py'),
-              '--target', run.targetPath, 'stop',
-            ], this.projectTimeoutMs, {
-              cwd: run.targetPath, code: 'CAPTURE_RESTART_FAILED', label: '重启 mproxy 失败',
-            })
-          } catch {}
-          await new Promise(resolveP => setTimeout(resolveP, 200))
-        }
-        try {
-          await this._ensureCaptureViaTool(run.targetPath, {
-            python: tooling.python || '', captureScript: tooling.captureScript || join(this.frameworkDir || PACKAGE_ROOT || '', 'capture.py'),
-            cwd: run.targetPath,
-          })
-        } catch {}
-        proxyInfo = this._outboundProxyInfo(run.targetPath)
-        recorder = this._readRecorderState(run.targetPath)
-        const retryPort = Math.floor(Number(proxyInfo?.activeProxyPort || 0))
-        verifiedMp = retryPort > 0 ? await this._verifyMproxyTarget(run.targetPath, retryPort) : false
-        if (!verifiedMp) {
-          let pingRetry = null
-          try { pingRetry = retryPort > 0 ? await this._mproxyPing(retryPort) : null } catch {}
-          if (leaseMismatch || this._mproxyPingLooksLeaseMismatch(pingRetry, run.targetPath)) {
-            throw new BridgeError('MPROXY_LEASE_KEY_MISMATCH',
-              `当前 mproxy 进程未持有本实例的租约密钥（lease_ready=${pingRetry?.lease_ready === true}，重启后仍不匹配），所有已签名租约会被 409 拒绝；请确认没有其他进程占用端口 ${retryPort} 后重试。`, 503)
-          }
-          throw new BridgeError('MPROXY_VERIFY_FAILED', '当前端口非本项目真实 mproxy（__ping/target_hash 校验失败），已拒绝下发执行脚本。', 503)
-        }
-      }
-    }
-
     const runtime = await this._portableRuntime()
     if (!runtime.ok) {
-      throw new BridgeError('PORTABLE_RUNTIME_INCOMPLETE', `portable 运行时不可用：缺少 ${(runtime.missing || []).join('、') || 'bash/python/mitmdump'}；请运行 scripts/install-portable-runtime.ps1 安装便携运行时。`, 503)
+      throw new BridgeError('PORTABLE_RUNTIME_INCOMPLETE', `portable 运行时不可用：缺少 ${(runtime.missing || []).join('、') || 'bash/python'}；请运行 scripts/install-portable-runtime.ps1 安装便携运行时。`, 503)
     }
-
-    const activeProxyUrl = `http://${recorder.host || '127.0.0.1'}:${Math.floor(Number(recorder.port))}`
-    const caCert = (recorder.ca_cert_compat && existsSync(recorder.ca_cert_compat))
-      ? recorder.ca_cert_compat
-      : (recorder.ca_cert && existsSync(recorder.ca_cert) ? recorder.ca_cert : '')
-    const headers = attached
-      ? {
-          'X-APF-Intent': run.intentId,
-          'X-APF-Attempt': run.attemptId,
-          'X-APF-Fencing': run.fencingToken,
-        }
-      : {}
     let out
     const execCtl = new AbortController()
     const execHandle = { child: null, controller: execCtl, startedAt: Date.now() }
@@ -3444,21 +2871,16 @@ export class ArmamentService {
       ACTIVE_DSH_EXEC_HANDLES.set(run, handleSet)
     }
     handleSet.add(execHandle)
-    let execActivityMarked = false
     try {
       if (run.assignmentClosed) {
         throw new BridgeError('ASSIGNMENT_STALE', '当前派单在执行前已关闭，拒绝继续下发。', 409)
       }
-      // mproxy 空闲看门狗：在途 exec 期间视为忙，避免长命令执行中途被自动停掉。
-      this._touchMproxyActivity(run.targetPath, { execDelta: 1, markExec: true })
-      execActivityMarked = true
       out = await executePortableScript({
         runtime,
         script: scriptText,
         cwd,
         targetPath: run.targetPath,
-        proxy: { proxyUrl: activeProxyUrl, caCert },
-        headers,
+        proxyUrl: egress.proxy_url,
         timeoutMs,
         frameworkDir: this.frameworkDir,
         env: process.env,
@@ -3472,21 +2894,28 @@ export class ArmamentService {
       }
       throw error
     } finally {
-      if (execActivityMarked) this._touchMproxyActivity(run.targetPath, { execDelta: -1 })
       handleSet.delete(execHandle)
       if (handleSet.size === 0) ACTIVE_DSH_EXEC_HANDLES.delete(run)
     }
+    const proxyInfo = {
+      mode: egress.mode,
+      id: egress.id,
+      label: egress.label,
+      warning: egress.warning || '',
+    }
+    const notes = []
+    if (egress.warning) notes.push(egress.warning)
+    if (!attached) notes.push('当前派单尚未 attach：请先调用 armament_attach 绑定派单，再按流程发目标请求。')
+    if (run.assignmentClosed) notes.push('派单执行期间已被关闭，本次执行上下文已作废。')
     return {
       ...out,
       target: run.target,
       intent_id: run.intentId || '',
       attached,
-      note: attached
-        ? (run.assignmentClosed ? '派单执行期间已被关闭，本次执行上下文已作废。' : '')
-        : '当前派单尚未 attach：已注入 mproxy 代理但未注入租约头，仅适合本地自检命令；发往目标的请求会被 mproxy 拒绝（409 FENCING_REQUIRED）。请先调用 armament_attach。',
+      proxy: proxyInfo,
+      note: notes.join('；'),
     }
   }
-
   /** 关闭/隔离/requeue Planner 派单；不会自动回到可抢池。 */
   async dshCloseAssignment({ target, intentId, assignmentId = '', mode = 'quarantined',
                               reason = '', actor = 'dsh-armament', sessionId } = {}) {
@@ -4042,141 +3471,204 @@ export class ArmamentService {
     }
   }
 
-  /** Validate and reserve a one-time action reference after user approval. */
-  async prepareAction({ target, action, params, actor, reason, sessionId }) {
+  /** 人工确认动作的预览信息（不再签发一次性 actionRef 令牌）。 */
+  async previewAction({ target, action, params, sessionId }) {
     this.requireControl()
     const resolved = await this.resolveTarget(target, { sessionId })
     const request = buildControlRequest(resolved.path, action, params ?? {})
-    const ref = `arm_${randomBytes(18).toString('hex')}`
-    const now = Date.now()
     const summary = formatActionSummary(action, resolved.name, request.body)
-    const record = {
-      ref,
-      target_name: resolved.name,
-      target_path: resolved.path,
-      action,
-      endpoint: request.endpoint,
-      body: request.body,
-      summary,
-      actor: text(actor, 160),
-      reason: text(reason, 400),
-      created_at: now,
-      expires_at: now + ACTION_REF_TTL_MS,
-    }
-    this._actionRefs.set(ref, record)
-    for (const [key, value] of this._actionRefs) {
-      if (value.expires_at + 300_000 < now) this._actionRefs.delete(key)
-    }
     return {
-      ref,
       target: resolved.name,
+      target_path: resolved.path,
       action,
       action_label: CONTROL_ACTIONS[action]?.label ?? action,
       summary,
       params: request.body,
-      expires_at: new Date(record.expires_at).toISOString(),
+      endpoint: request.endpoint,
     }
   }
 
-  peekActionRef(ref) {
-    const record = this._actionRefs.get(text(ref, 120))
-    if (!record) return undefined
-    if (record.expires_at < Date.now()) {
-      this._actionRefs.delete(record.ref)
-      return undefined
-    }
-    return record
-  }
-
-  discardActionRef(ref) {
-    return this._actionRefs.delete(text(ref, 120))
-  }
-
-  /** Execute a prepared action exactly once, recording only non-secret audit fields. */
-  async executeActionRef(ref) {
-    const key = text(ref, 120)
-    const record = this._actionRefs.get(key)
-    if (!record) throw new BridgeError('ACTION_REF_INVALID', '操作凭据不存在或无效，请重新发起并等待用户确认', 403)
-    const now = Date.now()
-    if (record.used_at) {
-      throw new BridgeError('ACTION_REF_USED', '操作凭据已使用（一次性凭据不能重复执行），请重新发起并等待用户确认', 409)
-    }
-    if (record.expires_at < now) {
-      this._actionRefs.delete(key)
-      throw new BridgeError('ACTION_REF_EXPIRED', '操作凭据已过期，请重新发起并等待用户确认', 403)
-    }
-    // 先标记已使用再执行：即使最后一步网络失败，也禁止同一凭据被重复提交。
-    record.used_at = now
+  /** 用户确认后直接执行控制动作；scope/写操作保留人工确认与审计记录。 */
+  async executeAction({ target, action, params, actor, reason, sessionId }) {
     this.requireControl()
+    const preview = await this.previewAction({ target, action, params, sessionId })
+    const body = { ...preview.params, confirm: true }
+    if (!body.actor) body.actor = text(actor, 160) || 'armament'
     try {
-      let sendBody = record.body
-      if (record.action === 'intent_budget' && Number(record.body?.extend || 0) > 0) {
-        // 用户在 DSH 确认弹窗同意后，桥接侧先凭 bridge_key 铸一次性 actionRef 并向账本换领 budget_extend Grant
-        const grantPayload = {
-          kind: 'budget_extend',
-          intent_id: record.body.intent_id,
-          amount: Number(record.body.extend),
-        }
-        const mint = await this._requestJson('/api/internal/actionref', {
-          method: 'POST', bridge: true,
-          body: { target: record.body.target, payload: grantPayload, ttl: 120 },
-        })
-        const mintRef = mint?.actionRef || mint?.action_ref
-        const issued = await this._requestJson('/api/grant/issue', {
-          method: 'POST', bridge: true,
-          body: { target: record.body.target, actionRef: mintRef, payload: grantPayload },
-        })
-        const gid = issued?.grant_id || issued?.grant?.id || ''
-        if (!gid) throw new BridgeError('GRANT_ISSUE_FAILED', '预算 Grant 签发失败（未返回 grant_id）', 502)
-        sendBody = { ...record.body, grant_id: gid, confirm: true }
-      } else if (record.action === 'mission_update') {
-        // 用户在 DSH 确认弹窗批准 mission_update 后，桥接侧用 bridge_key 铸一次性 actionRef；
-        // 放宽 scope hosts/方法时 /api/mission/update 必须携带该 actionRef 与同一 payload。
-        const mission = (record.body?.mission && typeof record.body.mission === 'object')
-          ? record.body.mission : {}
-        const hasScopeFields = Array.isArray(mission.hosts) || Array.isArray(mission.allow_methods)
-        if (hasScopeFields) {
-          const scopePayload = {
-            kind: 'scope_relax',
-            hosts: Array.isArray(mission.hosts) ? mission.hosts.slice() : [],
-            allowed_methods: Array.isArray(mission.allow_methods) ? mission.allow_methods.slice() : [],
-          }
-          const mint = await this._requestJson('/api/internal/actionref', {
-            method: 'POST', bridge: true,
-            body: { target: record.body.target, payload: scopePayload, ttl: 120 },
-          })
-          const mintRef = mint?.actionRef || mint?.action_ref
-          if (!mintRef) throw new BridgeError('ACTION_REF_ISSUE_FAILED', '任务合同 Scope Grant 签发失败（未返回 actionRef）', 502)
-          sendBody = { ...record.body, actionRef: mintRef, payload: scopePayload, confirm: true }
-        }
-      }
-      const result = await this._requestJson(record.endpoint, { method: 'POST', body: sendBody })
-      this._snapshotCache.delete(record.target_path)
+      const result = await this._requestJson(preview.endpoint, { method: 'POST', body })
+      this._snapshotCache.delete(preview.target_path)
       await this._audit({
         kind: 'control_action',
         ok: true,
-        actor: record.actor,
-        target: record.target_name,
-        action: record.action,
-        ref_id: record.ref.slice(0, 10),
-        reason: record.reason,
+        actor: text(actor, 160) || 'armament',
+        target: preview.target,
+        action: preview.action,
+        reason: text(reason, 400),
+        summary: text(preview.summary, 400),
       })
-      return { ok: result?.ok !== false, target: record.target_name, action: record.action, summary: record.summary, result }
+      return { ok: result?.ok !== false, target: preview.target, action: preview.action, summary: preview.summary, result }
     } catch (error) {
       await this._audit({
         kind: 'control_action',
         ok: false,
-        actor: record.actor,
-        target: record.target_name,
-        action: record.action,
-        ref_id: record.ref.slice(0, 10),
+        actor: text(actor, 160) || 'armament',
+        target: preview.target,
+        action: preview.action,
+        reason: text(reason, 400),
         error: text(error?.message ?? error, 300),
       })
       throw error
     }
   }
-}
 
+  // ===== 继续确认（AI 判断可能无法突破时向用户弹窗询问） =====
+
+  _publicContinueRequest(req) {
+    if (!req) return null
+    return {
+      id: req.id,
+      session_id: req.session_id || '',
+      target: req.target || '',
+      target_name: req.target_name || '',
+      intent_id: req.intent_id || '',
+      actor: req.actor || '',
+      reason: req.reason || '',
+      progress: req.progress || '',
+      created_at: req.created_at,
+      expires_at: req.expires_at,
+      status: req.status,
+      decision: req.decision || '',
+      note: req.note || '',
+    }
+  }
+
+  /** 返回仍在等待用户决定的请求；超时请求自动按 stop 结算。 */
+  pendingContinue(sessionId = '') {
+    const now = Date.now()
+    const sid = text(sessionId, 200).trim()
+    for (const req of [...this._continueRequests.values()]) {
+      if (req.status === 'pending' && req.expires_at <= now) {
+        this._settleContinue(req.id, 'stop', '超过等待时限，自动默认停止', 'timeout')
+      }
+      if (req.status !== 'pending' && req.settled_at && now - req.settled_at > 24 * 3600 * 1000) {
+        this._continueRequests.delete(req.id)
+      }
+    }
+    return [...this._continueRequests.values()]
+      .filter(req => req.status === 'pending' && (!sid || !req.session_id || req.session_id === sid))
+      .map(req => this._publicContinueRequest(req))
+  }
+
+  _settleContinue(id, decision, note = '', status = 'answered') {
+    const req = this._continueRequests.get(text(id, 120))
+    if (!req) return null
+    if (req.status !== 'pending') return this._publicContinueRequest(req)
+    req.status = status
+    req.decision = ['continue', 'redirect', 'stop'].includes(decision) ? decision : 'stop'
+    req.note = text(note, 600)
+    req.answered_at = Date.now()
+    req.settled_at = req.answered_at
+    if (req._timer) { clearTimeout(req._timer); req._timer = null }
+    const publicReq = this._publicContinueRequest(req)
+    const waiters = this._continueWaiters.get(req.id)
+    if (waiters) {
+      this._continueWaiters.delete(req.id)
+      for (const resolveWaiter of waiters) {
+        try { resolveWaiter(publicReq) } catch {}
+      }
+    }
+    return publicReq
+  }
+
+  /** 面板弹窗回传用户决定：continue / redirect（换方向）/ stop。 */
+  async resolveContinue(id, decision, note = '', actor = 'panel') {
+    const raw = String(decision || '').trim().toLowerCase()
+    const normalized = raw === 'continue' || raw === '继续' ? 'continue'
+      : raw === 'redirect' || raw === 'change' || raw === '换方向' ? 'redirect'
+      : raw === 'stop' || raw === '停止' ? 'stop' : ''
+    if (!normalized) {
+      throw new BridgeError('INVALID_PARAMS', 'decision 只允许 continue / redirect / stop', 400)
+    }
+    const req = this._continueRequests.get(text(id, 120))
+    if (!req) throw new BridgeError('CONTINUE_NOT_FOUND', '找不到该继续确认请求（可能已处理或已过期）', 404)
+    const settled = this._settleContinue(req.id, normalized, text(note, 600), 'answered')
+    try {
+      await this._audit({
+        kind: 'continue_decision',
+        actor: text(actor, 160) || 'panel',
+        request_id: req.id,
+        target: req.target_name || req.target || '',
+        decision: normalized,
+        note: text(note, 400),
+      })
+    } catch {}
+    return { ok: true, request: settled }
+  }
+
+  /**
+   * AI 主动请求继续：阻塞等待用户在插件面板弹窗中选择继续 / 换方向 / 停止。
+   * 超时未响应默认 stop；插件退出时 dispose 也会按 stop 结束。
+   */
+  async askContinue({
+    sessionId, target = '', reason = '', progress = '',
+    timeoutMs = 600000, actor = '', intentId = '',
+  } = {}) {
+    const why = text(reason, 1200).trim()
+    if (!why) throw new BridgeError('INVALID_PARAMS', 'reason 不能为空：请说明为什么可能无法继续突破', 400)
+    let targetName = text(target, 200).trim()
+    let targetPath = ''
+    if (targetName) {
+      try {
+        const resolved = await this.resolveTarget(targetName, { sessionId })
+        targetName = resolved.name
+        targetPath = resolved.path
+      } catch {}
+    }
+    const run = this._findDshWorkerRun({ sessionId, agent: actor })
+    if (!targetName && run?.target) targetName = run.target
+    if (!targetPath && run?.targetPath) targetPath = run.targetPath
+    const ttl = Math.max(30_000, Math.min(1_800_000, Math.floor(Number(timeoutMs) || 600_000)))
+    const now = Date.now()
+    const id = `ask_${randomBytes(8).toString('hex')}`
+    const req = {
+      id,
+      session_id: text(sessionId, 200).trim(),
+      target: targetPath,
+      target_name: targetName,
+      intent_id: text(intentId || run?.intentId || '', 120),
+      actor: text(actor, 160),
+      reason: why,
+      progress: text(progress, 1200),
+      created_at: now,
+      expires_at: now + ttl,
+      status: 'pending',
+      decision: '',
+      note: '',
+      _timer: null,
+    }
+    this._continueRequests.set(id, req)
+    try {
+      await this._audit({
+        kind: 'continue_requested',
+        actor: req.actor || 'dsh-worker',
+        request_id: id,
+        target: req.target_name || '',
+        intent_id: req.intent_id || '',
+        reason: why.slice(0, 400),
+      })
+    } catch {}
+    const result = await new Promise((resolveWaiter) => {
+      let list = this._continueWaiters.get(id)
+      if (!list) { list = []; this._continueWaiters.set(id, list) }
+      list.push(resolveWaiter)
+      req._timer = setTimeout(() => {
+        this._settleContinue(id, 'stop', '超过等待时限，自动默认停止', 'timeout')
+      }, ttl)
+      if (typeof req._timer.unref === 'function') req._timer.unref()
+    })
+    return { ...result, timed_out: result.status === 'timeout' }
+  }
+}
 export function formatHealthText(h) {
   const lines = [
     `Armament 插件 dsh-armament v${h.version}`,
@@ -4197,9 +3689,8 @@ export function formatTargetsText(payload) {
   if (!payload.targets?.length) return `没有找到 Armament 目标${payload.error ? `：${payload.error}` : ''}`
   const lines = [`Armament 目标项目（共 ${payload.targets.length} 个，工作区：${payload.workspace || '未知'}）`]
   for (const t of payload.targets) {
-    const budget = t.intent_budget
     lines.push(
-      `- ${t.name}${t.current ? '（当前）' : ''}｜状态：${t.status || '未知'}｜已确认发现：${t.finding_counts.confirmed}｜可报告：${t.finding_counts.reportable}｜意图预算(实际)：${budget.used}/${budget.allocated}（${budget.pct}%）${budget.used_reported ? `｜估算对照：${budget.used_reported} 条(不扣配额)` : ''}｜意图数：${budget.intent_count}`,
+      `- ${t.name}${t.current ? '（当前）' : ''}｜状态：${t.status || '未知'}｜已确认发现：${t.finding_counts.confirmed}｜可报告：${t.finding_counts.reportable}`,
     )
   }
   return lines.join('\n')
@@ -4214,18 +3705,15 @@ export function formatSnapshotText(s) {
     `发现：共 ${s.finding_counts.total} 条，已确认 ${s.finding_counts.confirmed}，可报告 ${s.finding_counts.reportable}（${Object.entries(s.finding_counts.by_severity).map(([k, v]) => `${k} ${v}`).join('，') || '无'}）`,
     `意图：共 ${s.intent_counts.total} 条（${Object.entries(s.intent_counts.by_status).map(([k, v]) => `${k} ${v}`).join('，') || '无'}）`,
     s.active_intent ? `当前执行意图：${s.active_intent.id}｜${s.active_intent.summary}` : '当前执行意图：无',
-    `覆盖：观测 ${s.coverage.observed}｜已测 ${s.coverage.tested}｜已验证 ${s.coverage.verified}｜盲区 ${s.coverage.blind_spot_count}`,
   ].filter(Boolean)
-  if (s.capture?.budget_source) {
-    const capLine = s.capture.budget_source === 'mproxy_actual'
-      ? `出站计量：mproxy 实际流量（used_actual 是唯一扣配额来源）${s.capture.proxy_port ? `｜代理端口 ${s.capture.proxy_port}` : ''}`
-      : `出站计量：仅 DSH 估算（used_reported 不扣配额；未检测到匹配当前目标的 mproxy）${s.capture.detail ? `｜${s.capture.detail}` : ''}`
-    lines.push(capLine)
+  if (s.proxy_pool) {
+    const d = s.proxy_pool.default_id === 'direct'
+      ? '直连'
+      : (s.proxy_pool.proxies || []).find(p => p.id === s.proxy_pool.default_id)?.display_url || '未设置（回退直连）'
+    lines.push(`默认出口：${d}（共 ${s.proxy_pool.count || 0} 个代理）`)
   }
-  const gb = s.budget_global || {}
-  if (gb.soft_cap) {
-    const pct = Math.round((Number(gb.ratio) || 0) * 100)
-    lines.push(`全局预算软顶：实际 ${gb.used_actual}/${gb.soft_cap}（running 配额 ${gb.running_quota} × ${gb.factor}，${pct}%）${gb.exceeded ? '｜已超限，自动派单与新派发暂停' : gb.warn ? '｜接近软顶' : ''}${gb.hint ? `｜${gb.hint}` : ''}`)
+  if (Array.isArray(s.pending_continue) && s.pending_continue.length) {
+    for (const c of s.pending_continue) lines.push(`等待用户决定：${c.actor || 'Worker'}｜${c.reason}`)
   }
   if (s.goals.length) {
     lines.push('目标：')
@@ -4249,13 +3737,8 @@ export function formatIntentBriefText(brief) {
   return [
     `【Worker 任务简报】目标：${brief.target}｜意图：${brief.id}｜状态：${brief.status_cn}｜类别：${brief.test_class}｜优先级：${brief.priority}`,
     brief.target_path ? `目标目录：${brief.target_path}` : '',
-    brief.proxy_env_ps1 ? `代理环境（PowerShell）：${brief.proxy_env_ps1}` : '',
-    brief.proxy_env_sh ? `代理环境（POSIX）：${brief.proxy_env_sh}` : '',
-    brief.curlrc ? `curl 配置：${brief.curlrc}` : '',
-    brief.capture_script ? `capture.py：${brief.capture_script}` : '',
     `摘要：${brief.summary}`,
-    `预算(实际扣配额)：${brief.used_actual ?? brief.used}/${brief.budget}，剩余 ${brief.remaining} · 估算对照 ${brief.used_reported || 0} 条（不扣配额）｜负责人：${brief.owner || '未领取'}｜关联目标：${brief.goal_id || '无'}`,
-    brief.reconcile_warning ? `预算对账提示：${brief.reconcile_warning}` : '',
+    `负责人：${brief.owner || '未领取'}｜关联目标：${brief.goal_id || '无'}`,
     brief.why ? `\n为什么做：\n${brief.why}` : '',
     brief.falsify ? `\n证伪条件：\n${brief.falsify}` : '',
     brief.acceptance ? `\n验收标准：\n${brief.acceptance}` : '',

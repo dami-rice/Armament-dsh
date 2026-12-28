@@ -261,98 +261,8 @@ def _get_trash_dir():
 
 
 def _stop_project_capture(src: Path):
-    """软删除项目前，先停止该项目仍在运行的 mproxy 录制器以释放文件锁。"""
-    rec = src / "inventory" / "proxy-logs" / "recorder.json"
-    if not rec.is_file():
-        return {"ok": True, "skipped": "no_recorder"}
-    try:
-        from capture import autostart as _capture_autostart
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": "capture_unavailable: %s" % exc}
-    try:
-        result = _capture_autostart.stop(str(src))
-        return result if isinstance(result, dict) else {"ok": True}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)}
-
-
-def _idle_capture_candidate_paths():
-    """收集可能仍有 mproxy 在跑的目标目录：当前 target + 目标清单。"""
-    paths = []
-    seen = set()
-
-    def _add(raw):
-        try:
-            s = str(raw or "").strip()
-            if not s:
-                return
-            rp = Path(s).expanduser().resolve()
-            key = str(rp).lower() if os.name == "nt" else str(rp)
-            if key in seen:
-                return
-            seen.add(key)
-            paths.append(rp)
-        except Exception:
-            return
-
-    if _CONFIG.get("target"):
-        _add(_CONFIG.get("target"))
-    try:
-        for item in (_list_targets(include_stats=False) or []):
-            _add(item.get("path") if isinstance(item, dict) else item)
-    except Exception:
-        pass
-    return paths
-
-
-def _mproxy_idle_sweep_once(now=None, stop_fn=None):
-    """执行一次 mproxy 空闲自动停扫描（供看门狗线程与单测调用）。"""
-    try:
-        from capture import idle_stop as _idle_stop
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": "idle_stop_unavailable: %s" % exc}
-    if _idle_stop.timeout_sec() <= 0:
-        return {"ok": True, "skipped": "disabled", "timeout_sec": 0}
-    return _idle_stop.sweep_targets(_idle_capture_candidate_paths(), now=now, stop_fn=stop_fn)
-
-
-def _mproxy_idle_watchdog_loop():
-    """后台看门狗：周期性把空闲超时的 mproxy 停掉，避免 armament 不用时进程长期残留。"""
-    try:
-        from capture import idle_stop as _idle_stop
-    except Exception:
-        return
-    interval = _idle_stop.check_interval_sec()
-    while not _SHUTDOWN.is_set():
-        if _SHUTDOWN.wait(interval):
-            break
-        try:
-            res = _mproxy_idle_sweep_once()
-            if res.get("stopped"):
-                for item in res["stopped"]:
-                    try:
-                        sys.stderr.write("[apf-dashboard] mproxy 空闲自动停止：%s (port=%s, idle=%ss)\n" % (
-                            item.get("target"), item.get("port"), item.get("idle_sec")))
-                    except Exception:
-                        pass
-        except Exception as exc:  # noqa: BLE001
-            try:
-                sys.stderr.write("[apf-dashboard] mproxy 空闲看门狗异常：%s\n" % exc)
-            except Exception:
-                pass
-
-
-def _stop_all_project_captures():
-    """仪表盘退出时尽力停掉仍运行的 mproxy（正常关闭路径；Windows 强杀路径由插件 dispose 兜底）。"""
-    results = []
-    for p in _idle_capture_candidate_paths():
-        try:
-            rec = p / "inventory" / "proxy-logs" / "recorder.json"
-            if rec.is_file():
-                results.append({"target": str(p), "result": _stop_project_capture(p)})
-        except Exception as exc:  # noqa: BLE001
-            results.append({"target": str(p), "error": str(exc)})
-    return results
+    """流量录制链路已移除；保留空操作以兼容旧调用点。"""
+    return {"ok": True, "skipped": "capture_removed"}
 
 
 def _project_roots():
@@ -1136,20 +1046,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     m_in.pop(_pk, None)
 
                 if cand_c != cur_c:
-                    # 收紧（cand ⊆ cur）直接放行；放宽必须消费一次性 actionRef
+                    # 收紧（cand ⊆ cur）直接放行；放宽必须经人工确认（confirm:true）。
+                    # 兼容旧调用方：如仍携带 actionRef，继续按一次性凭据校验；否则要求 confirm。
                     is_tighten = _ss.is_subset(cand_c, cur_c)
                     if not is_tighten:
                         ref_sc = str(body.get("actionRef") or body.get("action_ref") or "")
-                        if not ref_sc:
-                            return self._json({"ok": False, "code": "SCOPE_CHANGE_NEEDS_GRANT",
-                                               "error": "放宽授权范围必须携带一次性 actionRef 或经人工确认签发 Scope Grant"}, 403)
-                        pl_check = body.get("payload") if isinstance(body.get("payload"), dict) else {
-                            "kind": "scope_relax", "allowed_methods": cand_c["allowed_methods"],
-                            "endpoints": cand_c["endpoints"]}
-                        cr_sc = _grants.consume_action_ref(ref_sc, pl_check, target=target)
-                        if not cr_sc.get("ok"):
-                            return self._json({"ok": False, "code": cr_sc.get("code") or "ACTION_REF_INVALID",
-                                               "error": cr_sc.get("message") or ""}, 403)
+                        confirmed = body.get("confirm") is True
+                        if ref_sc:
+                            pl_check = body.get("payload") if isinstance(body.get("payload"), dict) else {
+                                "kind": "scope_relax", "allowed_methods": cand_c["allowed_methods"],
+                                "endpoints": cand_c["endpoints"]}
+                            cr_sc = _grants.consume_action_ref(ref_sc, pl_check, target=target)
+                            if not cr_sc.get("ok"):
+                                return self._json({"ok": False, "code": cr_sc.get("code") or "ACTION_REF_INVALID",
+                                                   "error": cr_sc.get("message") or ""}, 403)
+                        elif not confirmed:
+                            return self._json({"ok": False, "code": "SCOPE_CHANGE_NEEDS_CONFIRM",
+                                               "error": "放宽授权范围必须经人工确认（confirm:true）"}, 403)
                     to_write = dict(cand_c, version=int(cur_c.get("version", 1)) + 1)
                     written = _ss.sign_and_write_scope(target, to_write)
                     out_scope = {"schema": "dashboard-mission-scope/v1", "ok": True,
@@ -1526,7 +1439,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
         name = _project_display_name(src, manifest)
         now = _now_iso()
         nbytes = dal.dir_size_bytes(src)
-        _stop_project_capture(src)
         time.sleep(0.15)
 
         with _BUILD_LOCK:
@@ -1956,21 +1868,12 @@ def main(argv=None):
     except Exception:
         pass
     try:
-        threading.Thread(target=_mproxy_idle_watchdog_loop, name="mproxy-idle-watchdog",
-                         daemon=True).start()
-    except Exception:
-        pass
-    try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n正在停止 APF Dashboard...")
     finally:
         _SHUTDOWN.set()
         httpd.server_close()
-        try:
-            _stop_all_project_captures()
-        except Exception:
-            pass
 
 
 if __name__ == "__main__":

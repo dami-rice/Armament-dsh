@@ -16,6 +16,8 @@ import assert2 from 'node:assert/strict'
 import { ArmamentService } from '../../service.js'
 import { findPython } from './_sandbox.mjs'
 
+const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url))
+
 test('B2-AUDIT _runTool 支持 options.stdinText 经 stdin 传给子进程且不落入 env/argv', async () => {
   const svc = Object.create(ArmamentService.prototype)
   svc.projectTimeoutMs = 20000
@@ -33,37 +35,6 @@ test('B2-AUDIT _runTool 支持 options.stdinText 经 stdin 传给子进程且不
   const parsed = JSON.parse(String(out.stdout || '').trim())
   assert.equal(parsed.got, secret, '子进程必须能从 stdin 读到 options.stdinText 中的 lease_key')
 })
-
-test('B2-AUDIT _ensureCaptureViaTool 传 --stdio-keys 与 stdinText lease_key 且不泄露进 argv/env', async () => {
-  const svc = Object.create(ArmamentService.prototype)
-  svc.projectTimeoutMs = 20000
-  const leaseKey = 'ab'.repeat(32)
-  svc.dashboardHost = { leaseKey }
-  let captured = null
-  svc._runTool = async (exe, args, timeoutMs, opts) => {
-    captured = { exe, args, timeoutMs, opts }
-    return {
-      stdout: JSON.stringify({ ok: true, started: true, listen: '127.0.0.1:18991', state: { port: 18991 } }),
-      stderr: '',
-    }
-  }
-  const res = await svc._ensureCaptureViaTool('/tmp/proj-x', {
-    python: 'python', captureScript: 'C:/fake/capture.py', cwd: '/tmp/proj-x',
-  })
-  assert.ok(captured, '必须调用底层 _runTool')
-  assert.ok(captured.args.some(a => String(a).endsWith('capture.py')), 'args 应包含 capture.py')
-  assert.ok(captured.args.includes('--stdio-keys'), 'capture.py args 必须含 --stdio-keys')
-  assert.ok(captured.args.includes('ensure'), 'capture.py args 必须含 ensure')
-  assert.ok(captured.args.includes('--no-system-hooks'), 'capture.py args 必须含 --no-system-hooks')
-  assert.ok(captured.opts && typeof captured.opts.stdinText === 'string', 'options.stdinText 必须是字符串')
-  assert.equal(JSON.parse(captured.opts.stdinText).lease_key, leaseKey, 'stdinText 必须携带当前 dashboardHost.leaseKey')
-  assert.ok(!captured.args.join(' ').includes(leaseKey), 'lease_key 绝不允许出现在命令行 argv（同机命令行可查）')
-  assert.ok(!JSON.stringify(captured.opts.env || {}).includes(leaseKey), 'lease_key 绝不允许放入环境变量')
-  assert.equal(res.ok, true)
-  assert.equal(res.listen, '127.0.0.1:18991')
-})
-
-const REPO_ROOT = fileURLToPath(new URL('../..', import.meta.url)).replace(/[\\/]$/, '')
 
 test('B2-AUDIT createProject 预写 v4 scope 含 hosts 供真实 bootstrap 轻任务单读取', async (t) => {
   const tmp = mkdtempSync(join(tmpdir(), 'apf-b2-hosts-'))

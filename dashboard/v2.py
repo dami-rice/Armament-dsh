@@ -1003,18 +1003,6 @@ def build_v2(target, snap=None):
             "actions": [{"id": "campaign_extend", "label": "续期 60 分钟",
                          "kind": "primary", "minutes": 60, "extend_minutes": 60}],
         })
-    if planner_state in ("expired", "missing", "spawning"):
-        need_rotate = planner_state in ("expired", "missing")
-        blockers.insert(0, {
-            "id": "planner-role", "kind": "role_expired" if planner_state == "expired" else "role_missing",
-            "severity": "danger" if need_rotate else "warning",
-            "title": {"expired": "Planner 会话已过期", "missing": "Planner 未就位",
-                      "spawning": "Planner 待 Leader 拉起"}.get(planner_state, "Planner 异常"),
-            "detail": "角色收据已失效，任务无法继续派单；点击重签生成启动卡并通知 Leader 拉起"
-                      if need_rotate else "启动卡已生成，等待 Leader hello；hello 后自动变在线",
-            "actions": ([{"id": "rotate", "label": "重签并通知 Leader", "kind": "primary",
-                          "role": "Planner"}] if need_rotate else []),
-        })
     for w in workers_out:
         if w["state"] == "expired":
             blockers.append({
@@ -1023,68 +1011,6 @@ def build_v2(target, snap=None):
                 "actions": [{"id": "rotate", "label": "重签 %s" % w["slot"], "kind": "primary",
                              "role": w["slot"]}],
             })
-        elif w["state"] == "idle" and w["online"]:
-            detail = "队列仍有可领取意图" if queue["claimable"] > 0 else "队列为空，等待 Planner 规划新任务"
-            blockers.append({
-                "id": "worker-idle-%s" % w["slot"], "kind": "idle_worker", "severity": "warning",
-                "title": "%s 空闲待派单" % w["slot"], "detail": detail,
-                "actions": [{"id": "remind", "label": "提醒 Planner 补单", "kind": "primary"}],
-            })
-    for w in workers_out:
-        ci = w.get("current_intent")
-        if not ci:
-            continue
-        b = ci.get("budget") or {}
-        quota = dal._as_int(b.get("quota"))
-        used = dal._as_int(b.get("used_actual") if b.get("used_actual") is not None
-                           else b.get("used"))
-        if quota > 0 and used >= quota * 0.9:
-            blockers.append({
-                "id": "budget-%s" % ci["id"], "kind": "budget_threshold", "severity": "warning",
-                "title": "%s 预算已用 %d%%" % (w["slot"], int(used * 100 / quota)),
-                "detail": "actual 已用 %d / %d 次，接近配额" % (used, quota),
-                "actions": [{"id": "extend", "label": "追加 100", "kind": "primary",
-                             "intent_id": ci["id"], "worker": w["slot"]}],
-            })
-        reconcile_warning = str(b.get("reconcile_warning") or "")
-        if reconcile_warning:
-            blockers.append({
-                "id": "budget-reconcile-%s" % ci["id"], "kind": "budget_reconcile",
-                "severity": "warning",
-                "title": "%s 预算对账异常" % w["slot"],
-                "detail": reconcile_warning,
-                "actions": [],
-            })
-    try:
-        budget_info = snap.get("budget") or {}
-        gcap = budget_info.get("global_soft_cap") or {}
-        if gcap.get("exceeded"):
-            blockers.append({
-                "id": "budget-global-cap", "kind": "budget_global_cap", "severity": "danger",
-                "title": "全局预算软顶已超限（实际 %s / 软顶 %s）" % (
-                    gcap.get("used_actual", 0), gcap.get("soft_cap", 0)),
-                "detail": str(gcap.get("hint") or "自动派单与新派发已暂停，需用户确认追加预算或显式 override")[:300],
-                "actions": [],
-            })
-        elif gcap.get("warn"):
-            blockers.append({
-                "id": "budget-global-warn", "kind": "budget_global_warn", "severity": "warning",
-                "title": "全局预算接近软顶（实际 %s / 软顶 %s）" % (
-                    gcap.get("used_actual", 0), gcap.get("soft_cap", 0)),
-                "detail": str(gcap.get("hint") or "检查是否有失控重试或未归因流量")[:300],
-                "actions": [],
-            })
-        capture = snap.get("capture") or {}
-        if capture and capture.get("budget_source") != "mproxy_actual":
-            blockers.append({
-                "id": "capture-reported-only", "kind": "capture_reported_only",
-                "severity": "warning",
-                "title": "仅 DSH 估算，不构成实测闭环",
-                "detail": str(capture.get("detail") or "未检测到匹配当前目标的 mproxy；估算不扣配额")[:300],
-                "actions": [],
-            })
-    except Exception:
-        pass
     try:
         qn = dal._as_int(counts.get("quarantined"))
         if qn > 0:
@@ -1350,7 +1276,6 @@ def build_v2(target, snap=None):
         "mission": mission,
         "intents": intent_rows,
         "budget": snap.get("budget") or {},
-        "capture": snap.get("capture") or {},
         "debug": {
             "v1_schema": snap.get("schema") or "",
             "campaign": camp,

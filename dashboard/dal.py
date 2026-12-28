@@ -48,83 +48,8 @@ def _row_is_reported(row):
 
 
 def _collect_capture_status(tpath: Path, active_path: Path | None = None) -> dict:
-    """判定当前预算来源是否为 mproxy 实际流量（WP-1 出站计量闭环）。
-
-    多项目并行：优先按目标自己的代理注册/recorder.json 识别，不能只看全局
-    active-proxy.json 单槽，否则后启动的项目会被误报“未检测到 mproxy”。
-    """
-    tpath = Path(tpath).resolve()
-    out = {
-        "active": False, "proxy_port": 0, "listen": "", "target": "",
-        "budget_source": "reported_only",
-        "budget_source_cn": "仅 DSH 估算（used_reported，不扣配额）",
-        "detail": "未检测到匹配当前目标的 mproxy 捕获代理；当前只有 DSH 估算，不构成实测闭环",
-        "recorder_status": "",
-        "idle_timeout_sec": 0,
-        "last_activity_at": "",
-        "busy": False,
-        "busy_reason": "",
-    }
-    rec = _read_json(tpath / "inventory" / "proxy-logs" / "recorder.json", {}) or {}
-    rec_running = False
-    if isinstance(rec, dict) and rec:
-        out["recorder_status"] = str(rec.get("status") or "")
-        rec_running = out["recorder_status"] == "running"
-        try:
-            out["proxy_port"] = _as_int(rec.get("port"))
-        except Exception:
-            out["proxy_port"] = 0
-        out["listen"] = str(rec.get("listen") or "")
-        out["target"] = str(rec.get("target") or "")
-    active = {}
-    try:
-        from capture import proxy_hooks as _proxy_hooks
-        active = _proxy_hooks.active_state_for(tpath) or {}
-    except Exception:
-        active = {}
-    if not active and active_path:
-        # 兼容旧调用方显式传入的 active-proxy 路径
-        candidate = _read_json(Path(active_path), {}) or {}
-        if isinstance(candidate, dict) and candidate.get("target"):
-            try:
-                if str(Path(str(candidate.get("target"))).resolve()).lower() == str(tpath).lower():
-                    active = candidate
-            except Exception:
-                pass
-    host = str(active.get("host") or rec.get("host") or "127.0.0.1")
-    port = _as_int(active.get("port")) or _as_int(rec.get("port"))
-    if active or rec_running:
-        out["proxy_port"] = port
-        out["listen"] = "%s:%s" % (host, port) if port else out["listen"]
-        out["target"] = str(active.get("target") or rec.get("target") or tpath)
-    port_open = False
-    if port > 0:
-        import socket
-        try:
-            with socket.create_connection((host, port), timeout=0.05):
-                port_open = True
-        except Exception:
-            port_open = False
-    if port > 0 and port_open and (rec_running or active):
-        out["active"] = True
-        out["budget_source"] = "mproxy_actual"
-        out["budget_source_cn"] = "mproxy 实际流量（used_actual 唯一扣配额来源）"
-        out["detail"] = "mproxy %s 正在监听，预算按旁路实际流量扣减" % out["listen"]
-    elif port > 0:
-        out["detail"] = "本目标 mproxy 端口 %s 未监听（mproxy 可能已崩溃）；当前预算退化为仅估算" % out["listen"]
-    # mproxy 空闲自动停信息（看门狗状态展示用；失败不影响快照主流程）。
-    try:
-        from capture import idle_stop as _idle_stop
-        ev = _idle_stop.evaluate(tpath)
-        out["idle_timeout_sec"] = int(ev.get("timeout_sec") or 0)
-        out["busy"] = bool(ev.get("busy"))
-        out["busy_reason"] = str(ev.get("busy_reason") or "")
-        last_ts = float(ev.get("last_activity_at") or 0)
-        if last_ts > 0:
-            out["last_activity_at"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(last_ts))
-    except Exception:
-        pass
-    return out
+    """流量录制链路已移除：保留兼容占位，不再探测 mproxy。"""
+    return {"active": False, "proxy_port": 0, "detail": "流量录制已移除（直接发包）"}
 
 
 # ---------------------------------------------------------------------------
@@ -1632,7 +1557,6 @@ def _build_snapshot_impl(target) -> dict:
         "intents": budget_intents,
         "reconcile_warnings": reconcile_warnings,
         "global_soft_cap": global_soft_cap,
-        "capture": capture_status,
         "source": used_source,
         "legacy_max": legacy_max,
         "legacy_total_max": _as_int((budget_total_res or {}).get("total_max")),
@@ -1751,7 +1675,6 @@ def _build_snapshot_impl(target) -> dict:
         "timeline": timeline,
         "efficiency": efficiency,
         "budget": budget,
-        "capture": capture_status,
         "degraded": degraded,
     }
 

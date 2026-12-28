@@ -316,22 +316,105 @@ export function apply(ctx, config = {}) {
       }
       try {
         const body = await readJsonBody(req)
-        const actionRef = typeof body.actionRef === 'string' ? body.actionRef : ''
-        if (!actionRef) {
+        const target = typeof body.target === 'string' ? body.target.trim() : ''
+        const action = typeof body.action === 'string' ? body.action.trim() : ''
+        const params = (body.params && typeof body.params === 'object' && !Array.isArray(body.params)) ? body.params : {}
+        const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 400) : ''
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId : undefined
+        if (body.preview === true) {
+          // 面板弹窗预览（只生成摘要，不执行）
+          if (!target || !action) {
+            sendJson(res, 400, { ok: false, error: 'INVALID_PARAMS', message: '缺少 target 或 action' })
+            return
+          }
+          const preview = await service.previewAction({ target, action, params, sessionId })
+          delete preview.endpoint
+          delete preview.target_path
+          sendJson(res, 200, { ok: true, preview })
+          return
+        }
+        if (body.confirm !== true) {
           sendJson(res, 403, {
             ok: false,
             error: 'APPROVAL_REQUIRED',
-            message: '控制操作必须由已获用户批准的一次性 actionRef 触发；当前页面为只读视图。',
+            message: '控制操作必须在面板弹窗由用户确认（confirm: true）后才能执行。',
           })
           return
         }
-        const outcome = await service.executeActionRef(actionRef)
+        if (!target || !action) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_PARAMS', message: '缺少 target 或 action' })
+          return
+        }
+        const outcome = await service.executeAction({
+          target, action, params, actor: typeof body.actor === 'string' ? body.actor : 'panel', reason, sessionId,
+        })
         sendJson(res, 200, outcome)
       } catch (error) {
         sendError(res, error)
       }
     },
   }, 'armament: /api/armament/action')
+
+  // 全局共享代理池：面板管理入口（列表 / 添加 / 修改 / 删除 / 设默认 / 测试）。
+  register({
+    kind: 'exact',
+    path: '/api/armament/proxy-pool',
+    auth: 'required',
+    async handler(req, res) {
+      try {
+        if (req.method === 'GET' || req.method === 'HEAD') {
+          sendJson(res, 200, { ok: true, ...(await service.proxyPoolSnapshot()) })
+          return
+        }
+        if (req.method !== 'POST') {
+          res.setHeader?.('allow', 'GET, HEAD, POST')
+          sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 GET/POST' })
+          return
+        }
+        const body = await readJsonBody(req)
+        const op = String(body.op || '').trim().toLowerCase()
+        let out
+        if (op === 'add') out = await service.proxyPoolAdd(body.proxy || body)
+        else if (op === 'update') out = await service.proxyPoolUpdate(String(body.id || ''), body.patch || body)
+        else if (op === 'delete' || op === 'remove') out = await service.proxyPoolDelete(String(body.id || ''))
+        else if (op === 'set_default' || op === 'default') out = await service.proxyPoolSetDefault(String(body.id || ''))
+        else if (op === 'test') out = await service.proxyPoolTest(String(body.id || ''))
+        else {
+          sendJson(res, 400, { ok: false, error: 'INVALID_OP', message: 'op 只允许 add/update/delete/set_default/test' })
+          return
+        }
+        sendJson(res, 200, out)
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/proxy-pool')
+
+  // AI 继续确认弹窗回传：用户在面板选择 继续 / 换方向 / 停止。
+  register({
+    kind: 'exact',
+    path: '/api/armament/continue',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        res.setHeader?.('allow', 'POST')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 POST' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const id = String(body.id || body.request_id || '').trim()
+        if (!id) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_PARAMS', message: '缺少 id' })
+          return
+        }
+        const out = await service.resolveContinue(id, body.decision, body.note || '', 'panel')
+        sendJson(res, 200, out)
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/continue')
 
   // 插件面板专用：用户已在面板确认弹窗点击确认后，由面板直接发起 campaign 控制。
   // 走 service.prepareAction + executeActionRef 的一次性 actionRef 审计链，actor=panel。
@@ -360,7 +443,7 @@ export function apply(ctx, config = {}) {
         }
         const params = (body.params && typeof body.params === 'object' && !Array.isArray(body.params)) ? body.params : {}
         const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 400) : ''
-        const prepared = await service.prepareAction({
+        const outcome = await service.executeAction({
           target,
           action,
           params,
@@ -368,7 +451,6 @@ export function apply(ctx, config = {}) {
           reason,
           sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
         })
-        const outcome = await service.executeActionRef(prepared.ref)
         sendJson(res, 200, outcome)
       } catch (error) {
         sendError(res, error)
@@ -431,13 +513,10 @@ export function apply(ctx, config = {}) {
             project: snapshot.project,
             finding_counts: snapshot.finding_counts,
             intent_counts: snapshot.intent_counts,
+            intents: snapshot.intents || [],
             roles: snapshot.roles,
-            coverage: {
-              observed: snapshot.coverage.observed,
-              tested: snapshot.coverage.tested,
-              verified: snapshot.coverage.verified,
-              blind_spot_count: snapshot.coverage.blind_spot_count,
-            },
+            proxy_pool: snapshot.proxy_pool || null,
+            pending_continue: snapshot.pending_continue || [],
             dsh_workers: snapshot.dsh_workers || [],
             debug: snapshot.debug,
           })

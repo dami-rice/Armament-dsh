@@ -44,69 +44,6 @@ test('index.js apply passes 15s default dashboard request timeout to ArmamentSer
   }
 })
 
-test('Router mission_update mints one-time actionRef bound to the same scope_relax payload', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'apf-router-scope-'))
-  const svc = new ArmamentService({
-    dataDir: join(root, 'data'),
-    workspace: join(root, 'ws'),
-    autoStartDashboard: false,
-    verifyPythonVersion: false,
-  })
-  try {
-    svc.resolveTarget = async () => ({ name: 'alpha', path: '/tmp/alpha' })
-    const calls = []
-    svc._requestJson = async (path, opts = {}) => {
-      calls.push({ path, opts })
-      if (path === '/api/internal/actionref') {
-        return { ok: true, actionRef: 'b'.repeat(40), action_ref: 'b'.repeat(40), exp_in: 120 }
-      }
-      if (path === '/api/mission/update') {
-        return { ok: true, scope_updated: true, message: '任务合同已保存（Scope Grant 已记账）' }
-      }
-      throw new Error(`unexpected dashboard path: ${path}`)
-    }
-    const prepared = await svc.prepareAction({
-      target: 'alpha',
-      action: 'mission_update',
-      params: {
-        mission: {
-          goals: [{ text: '验证登录面' }],
-          hosts: ['127.0.0.1:80'],
-          allow_methods: ['GET', 'HEAD', 'OPTIONS', 'POST'],
-          notes: '测试放宽',
-        },
-      },
-      actor: 'test',
-      reason: 'unit test',
-    })
-    assert.ok(Array.isArray(prepared.params.mission.hosts))
-    assert.ok(prepared.params.mission.allow_methods.includes('POST'))
-
-    const out = await svc.executeActionRef(prepared.ref)
-    assert.equal(out.ok, true)
-    assert.equal(calls.length, 2, '应先铸 actionRef，再调用 /api/mission/update')
-    const expectedPayload = {
-      kind: 'scope_relax',
-      hosts: prepared.params.mission.hosts.slice(),
-      allowed_methods: prepared.params.mission.allow_methods.slice(),
-    }
-    assert.equal(calls[0].path, '/api/internal/actionref')
-    assert.equal(calls[0].opts.bridge, true)
-    assert.deepEqual(calls[0].opts.body.payload, expectedPayload)
-    assert.equal(calls[1].path, '/api/mission/update')
-    assert.equal(calls[1].opts.bridge, undefined)
-    assert.equal(calls[1].opts.body.actionRef, 'b'.repeat(40))
-    assert.deepEqual(calls[1].opts.body.payload, expectedPayload)
-    assert.equal(calls[1].opts.body.confirm, true)
-    assert.deepEqual(calls[1].opts.body.mission, prepared.params.mission)
-
-    await assert.rejects(() => svc.executeActionRef(prepared.ref), /一次性凭据不能重复执行/)
-  } finally {
-    try { await svc.dispose() } catch {}
-    rmSync(root, { recursive: true, force: true })
-  }
-})
-
 test('DashboardHost reclaims stale managed instance on configured port instead of drifting (simulating plugin reload)', async (t) => {
   const sb = createSandbox(t, { prefix: 'apf-dh-reclaim-' })
   const port = await freePort()

@@ -85,8 +85,10 @@ export function formatAutoDispatchText(status) {
       lines.push(`当前待领取意图：${status.pending_count} 条${ids ? `（${ids}）` : ''}｜运行中 DSH Worker：${status.running_count ?? 0} 个`)
     }
     if (status.state_error) lines.push(`态势读取失败：${status.state_error}`)
+  } else if (status.disabled_by_user) {
+    lines.push('已在对话中按你的要求关闭；后续新对话/新项目不会自动重开。需要时让 Router 调用 armament_autodispatch(action="enable") 恢复。')
   } else {
-    lines.push('开启方式：在当前对话里让 Router 调用 armament_autodispatch(action="enable")，用户确认后生效。')
+    lines.push('尚未初始化；自动派单默认开启，新项目创建或同步后会自动生效（仅当用户明确要求关闭时才关闭）。')
   }
   if (status.last_error) lines.push(`最近错误：${status.last_error}`)
   return lines.join('\n')
@@ -155,6 +157,7 @@ export class AutoDispatchManager {
       target: text(raw.target, 160),
       schedule_id: text(raw.schedule_id ?? raw.scheduleId, 160),
       enabled: raw.enabled === true,
+      disabled_by_user: raw.disabled_by_user === true,
       interval_seconds: clampInt(raw.interval_seconds ?? raw.intervalSeconds, AUTO_DISPATCH_MIN_INTERVAL_SECONDS, AUTO_DISPATCH_MAX_INTERVAL_SECONDS, AUTO_DISPATCH_DEFAULT_INTERVAL_SECONDS),
       max_workers: clampInt(raw.max_workers ?? raw.maxWorkers, 1, AUTO_DISPATCH_MAX_WORKERS, AUTO_DISPATCH_DEFAULT_MAX_WORKERS),
       created_at: text(raw.created_at ?? raw.createdAt, 60),
@@ -241,6 +244,7 @@ export class AutoDispatchManager {
       ...(before || {}),
       target: target.name,
       enabled: true,
+      disabled_by_user: false,
       interval_seconds: intervalSeconds ?? before?.interval_seconds,
       max_workers: maxWorkers ?? before?.max_workers,
       created_at: before?.created_at || now,
@@ -275,42 +279,66 @@ export class AutoDispatchManager {
   }
 
   /**
-   * 用户在对话里切换了绑定的 Armament 目标时，让已开启的自动派单跟随到新目标。
-   * 只更新本地记录并尽量同步 Schedule 任务的标题/提示词；失败时保留 enabled 并记录 last_error。
+   * 绑定/切换目标时自动确保自动派单开启（默认开启）。
+   * 用户明确让 Leader 关闭后（disabled_by_user=true）保持关闭，不因重载或切换目标自动重开。
    */
   async syncTarget(sessionId, targetName) {
     const sid = text(sessionId, 200).trim()
     const nextTarget = text(targetName, 160).trim()
     if (!sid || !nextTarget) return null
     await this._load()
-    const record = this._sessions.get(sid)
-    if (!record || !record.enabled || record.target === nextTarget) return null
-    record.target = nextTarget
+    let record = this._sessions.get(sid)
+    const now = nowIso()
+    if (record?.disabled_by_user) {
+      if (record.target !== nextTarget) {
+        record.target = nextTarget
+        record.updated_at = now
+        this._sessions.set(sid, record)
+        await this._save()
+      }
+      return record
+    }
+    if (!record) {
+      record = this._normalizeRecord(sid, {
+        target: nextTarget,
+        enabled: true,
+        disabled_by_user: false,
+        created_at: now,
+        updated_at: now,
+      })
+    } else {
+      record.target = nextTarget
+      record.enabled = true
+    }
     const schedule = this._schedule()
-    if (schedule && record.schedule_id) {
+    if (schedule) {
       try {
         const task = await this._ensureTask(record, schedule)
         record.schedule_id = text(task.id, 160) || record.schedule_id
         record.last_error = ''
       } catch (error) {
-        record.last_error = `同步自动派单目标失败：${text(error?.message ?? error, 500)}`
+        record.enabled = false
+        record.last_error = `自动派单开启失败：${text(error?.message ?? error, 500)}`
       }
+    } else {
+      record.enabled = false
+      record.last_error = '当前 DSH 没有可用的 Schedule 服务，自动派单暂未开启'
     }
     record.updated_at = nowIso()
     this._sessions.set(sid, record)
     await this._save()
     await this._audit({
-      ok: !record.last_error,
-      action: 'sync_target',
+      ok: record.enabled,
+      action: record.enabled ? 'auto_enable' : 'auto_enable_failed',
       session_id: sid,
       target: record.target,
       schedule_id: record.schedule_id,
       ...(record.last_error ? { error: record.last_error } : {}),
     })
+    if (record.enabled && this._started) this._kickSoon(400)
     return record
   }
-
-  async disable(sessionId) {
+  async disable(sessionId, { byUser = true } = {}) {
     const sid = this._cleanSid(sessionId)
     await this._load()
     const record = this._sessions.get(sid)
@@ -330,6 +358,7 @@ export class AutoDispatchManager {
       taskError = 'Schedule 服务不可用，未删除宿主定时任务'
     }
     record.enabled = false
+    record.disabled_by_user = byUser === true
     record.schedule_id = taskError ? record.schedule_id : ''
     record.updated_at = nowIso()
     record.last_error = taskError
@@ -491,6 +520,7 @@ export class AutoDispatchManager {
       session_id: sid,
       target: targetFallback,
       enabled: record?.enabled === true,
+      disabled_by_user: record?.disabled_by_user === true,
       interval_seconds: record?.interval_seconds ?? AUTO_DISPATCH_DEFAULT_INTERVAL_SECONDS,
       max_workers: record?.max_workers ?? AUTO_DISPATCH_DEFAULT_MAX_WORKERS,
       schedule_id: record?.schedule_id || '',
@@ -621,18 +651,6 @@ export class AutoDispatchManager {
     const snapshot = await this.service.snapshot(record.target, { fresh: true, sessionId: record.session_id })
     if (snapshot.target_name && snapshot.target_name !== record.target) {
       record.target = snapshot.target_name
-    }
-    // WP-1：全局预算软顶超限后停止自动派单，等用户确认追加预算/暂停意图/显式 override。
-    const gcap = snapshot.budget_global || {}
-    if (gcap.exceeded) {
-      const capMsg = `全局预算软顶已超限（实际 ${gcap.used_actual ?? '-'} / 软顶 ${gcap.soft_cap ?? '-'}），自动派单已暂停；请用户确认追加预算/暂停意图，或在明确要求“超软顶继续”后显式 override`
-      if (record.last_error !== capMsg) {
-        record.last_error = capMsg
-        record.updated_at = nowIso()
-        this._sessions.set(record.session_id, record)
-        await this._save()
-      }
-      return
     }
     const pending = (snapshot.intents || []).filter(isClaimableIntent)
     if (!pending.length) return

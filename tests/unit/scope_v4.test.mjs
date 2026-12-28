@@ -85,28 +85,9 @@ test('2-2 scope_v4.js 与 Python 同源 url_vectors / normalize_invalid 向量�
   }
 })
 
-test('2-2 isSubset 共享向量一致 + outbound_policy.urlInScope 不再互等回环别名', async () => {
+test('2-2 isSubset 共享向量一致（outbound_policy 已随 mproxy 链路移除）', async () => {
   const m = await loadScopeV4()
   for (const item of VECTORS.subset_vectors) {
     assert.equal(m.isSubset(item.child, item.parent), item.expected, `JS isSubset 不符：${item.note}`)
   }
-
-  const op = await import('../../outbound_policy.js')
-  assert.equal(typeof op.urlInScope, 'function')
-  // 既有 legacy 字符串数组入口修复回环互等 bug
-  assert.equal(op.urlInScope('http://localhost:8080/', ['127.0.0.1:8080']), false,
-    'outbound_policy.urlInScope 不应把 127.0.0.1 与 localhost 互等')
-  assert.equal(op.urlInScope('http://127.0.0.1:8080/', ['localhost:8080']), false)
-  assert.equal(op.urlInScope('http://0.0.0.0:8080/', ['127.0.0.1:8080']), false)
-  assert.equal(op.urlInScope('http://127.0.0.1:8080/', ['127.0.0.1:8080']), true)
-  assert.equal(op.urlInScope('https://example.com/', ['example.com:443']), true)
-  assert.equal(op.urlInScope('http://example.com/', ['example.com:443']), false, '端口不同不得视为命中')
-
-  // 支持直接传入 v4 scope 对象
-  const v4 = m.normalizeScope({
-    schema_version: 'scope/v4',
-    endpoints: [{ scheme: 'http', host: '127.0.0.1', port: 8080, include_paths: ['/api'] }],
-  })
-  assert.equal(op.urlInScope('http://127.0.0.1:8080/api/x', v4, 'GET'), true)
-  assert.equal(op.urlInScope('http://127.0.0.1:8080/other', v4, 'GET'), false)
 })

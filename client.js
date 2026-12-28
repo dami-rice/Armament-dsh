@@ -502,7 +502,13 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [selectedEventKey, setSelectedEventKey] = useState('')
       const [findingSeverity, setFindingSeverity] = useState('all')
       const [findingExpanded, setFindingExpanded] = useState(false)
-      const [autoDispatch, setAutoDispatch] = useState(null)
+      const [proxyDialog, setProxyDialog] = useState(null)
+      const [proxyBusy, setProxyBusy] = useState(false)
+      const [proxyError, setProxyError] = useState('')
+      const [proxyNotice, setProxyNotice] = useState('')
+      const [continueNote, setContinueNote] = useState('')
+      const [continueBusy, setContinueBusy] = useState(false)
+      const [continueError, setContinueError] = useState('')
       const [updateInfo, setUpdateInfo] = useState(null)
       const [updateNotice, setUpdateNotice] = useState('')
       const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
@@ -517,6 +523,11 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [campaignNotice, setCampaignNotice] = useState('')
       const targetRef = useRef('')
       const targetPickerRef = useRef(null)
+      const pendingContinueId = snap && Array.isArray(snap.pending_continue) && snap.pending_continue[0] ? snap.pending_continue[0].id : ''
+      useEffect(() => {
+        setContinueNote('')
+        setContinueError('')
+      }, [pendingContinueId])
       targetRef.current = target
 
       useEffect(() => {
@@ -663,15 +674,9 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
             const query = sessionId
               ? 'session=' + encodeURIComponent(sessionId)
               : 't=' + encodeURIComponent(target)
-            const [data, autoData] = await Promise.all([
-              getJson('/api/armament/snapshot?' + query),
-              sessionId
-                ? getJson('/api/armament/autodispatch?session=' + encodeURIComponent(sessionId)).catch(() => null)
-                : Promise.resolve(null),
-            ])
+            const data = await getJson('/api/armament/snapshot?' + query)
             if (stopped) return
             setSnap(data.snapshot || null)
-            if (autoData) setAutoDispatch(autoData)
             setError('')
             setLoading(false)
             setFetchedAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
@@ -691,7 +696,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       }, [target, refreshNonce, sessionId])
 
       useEffect(() => {
-        if (!selectedFindingId && !selectedEventKey && !updateDialogOpen && !targetMenuOpen && !targetToDelete && !campaignDialog) return undefined
+        if (!selectedFindingId && !selectedEventKey && !updateDialogOpen && !targetMenuOpen && !targetToDelete && !campaignDialog && !proxyDialog) return undefined
         const onKeyDown = (event) => {
           if (event.key !== 'Escape') return
           if (selectedFindingId) setSelectedFindingId('')
@@ -706,10 +711,11 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
             setCampaignDialog(null)
             setCampaignError('')
           }
+          if (proxyDialog && !proxyBusy) setProxyDialog(null)
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-      }, [selectedFindingId, selectedEventKey, updateDialogOpen, updateInfo, targetMenuOpen, targetToDelete, deleteBusy, campaignDialog, campaignBusy])
+      }, [selectedFindingId, selectedEventKey, updateDialogOpen, updateInfo, targetMenuOpen, targetToDelete, deleteBusy, campaignDialog, campaignBusy, proxyDialog, proxyBusy])
 
       useEffect(() => {
         if (!targetMenuOpen) return undefined
@@ -921,7 +927,98 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         }
       }, [campaignDialog, campaignBusy])
 
-            const dshWorkers = snap && Array.isArray(snap.dsh_workers) ? snap.dsh_workers : []
+      const proxyAction = useCallback(async (op, payload) => {
+        if (proxyBusy) return
+        setProxyBusy(true)
+        setProxyError('')
+        setProxyNotice('')
+        try {
+          const resp = await postJson('/api/armament/proxy-pool', Object.assign({ op }, payload || {}))
+          if (op === 'test') {
+            const p = resp && resp.proxy ? resp.proxy : {}
+            setProxyNotice(p.ok ? ('代理可用（TCP 连接成功）') : ('代理测试失败：' + (p.error || '连接失败')))
+          } else {
+            setProxyNotice('已更新代理池（全局共享）')
+          }
+          setRefreshNonce(v => v + 1)
+        } catch (err) {
+          setProxyError(err.message || String(err))
+        } finally {
+          setProxyBusy(false)
+        }
+      }, [proxyBusy])
+
+      const openAddProxyDialog = useCallback(() => {
+        setProxyError('')
+        setProxyNotice('')
+        setProxyDialog({ mode: 'add', name: '', url: '', note: '', enabled: true })
+      }, [])
+
+      const openEditProxyDialog = useCallback((proxy) => {
+        setProxyError('')
+        setProxyNotice('')
+        setProxyDialog({
+          mode: 'edit',
+          id: proxy.id || '',
+          name: proxy.name || '',
+          url: proxy.url || proxy.display_url || '',
+          note: proxy.note || '',
+          enabled: proxy.enabled !== false,
+        })
+      }, [])
+
+      const submitProxyDialog = useCallback(async () => {
+        if (!proxyDialog || proxyBusy) return
+        const payload = {
+          name: String(proxyDialog.name || '').trim(),
+          note: String(proxyDialog.note || '').trim(),
+        }
+        if (proxyDialog.mode === 'add') {
+          payload.url = String(proxyDialog.url || '').trim()
+          if (!payload.url) {
+            setProxyError('请填写代理地址，例如 http://127.0.0.1:7890 或 socks5://user:pass@host:1080')
+            return
+          }
+        } else {
+          payload.id = proxyDialog.id
+          payload.patch = { name: payload.name, note: payload.note, enabled: proxyDialog.enabled !== false }
+        }
+        setProxyBusy(true)
+        setProxyError('')
+        try {
+          await postJson('/api/armament/proxy-pool', Object.assign({ op: proxyDialog.mode === 'add' ? 'add' : 'update' }, payload))
+          setProxyDialog(null)
+          setProxyNotice('已保存代理配置（全局共享）')
+          setRefreshNonce(v => v + 1)
+        } catch (err) {
+          setProxyError(err.message || String(err))
+        } finally {
+          setProxyBusy(false)
+        }
+      }, [proxyDialog, proxyBusy])
+
+      const submitContinue = useCallback(async (decision) => {
+        const pending = snap && Array.isArray(snap.pending_continue) ? snap.pending_continue : []
+        const current = pending[0]
+        if (!current || continueBusy) return
+        setContinueBusy(true)
+        setContinueError('')
+        try {
+          await postJson('/api/armament/continue', {
+            id: current.id,
+            decision,
+            note: String(continueNote || '').trim(),
+          })
+          setContinueNote('')
+          setRefreshNonce(v => v + 1)
+        } catch (err) {
+          setContinueError(err.message || String(err))
+        } finally {
+          setContinueBusy(false)
+        }
+      }, [snap, continueBusy, continueNote])
+
+      const dshWorkers = snap && Array.isArray(snap.dsh_workers) ? snap.dsh_workers : []
       const dshActive = dshWorkers.filter(w => w.status === 'running')
       const intentStatus = snap ? Object.entries(snap.intent_counts.by_status || {}) : []
       const findings = snap && Array.isArray(snap.findings) ? snap.findings.slice() : []
@@ -977,8 +1074,14 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
 
       const renderSnapshot = () => {
         if (!snap) return null
-        const coverage = snap.coverage || {}
         const debug = snap.debug || {}
+        const proxyPool = snap.proxy_pool || { default_id: 'direct', proxies: [], count: 0 }
+        const proxyList = Array.isArray(proxyPool.proxies) ? proxyPool.proxies : []
+        const defaultProxy = proxyPool.default_id === 'direct' ? null : proxyList.find(p => p.id === proxyPool.default_id)
+        const defaultEgressLabel = proxyPool.default_id === 'direct'
+          ? '直连'
+          : (defaultProxy ? (defaultProxy.name || defaultProxy.display_url || defaultProxy.id) : '未设置（回退直连）')
+        const pendingContinue = Array.isArray(snap.pending_continue) ? snap.pending_continue : []
         const project = snap.project || {}
         const banner = snap.banner || {}
         const blockers = Array.isArray(snap.blockers) ? snap.blockers : []
@@ -1025,7 +1128,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
           campaignMetrics.push(h('span', { key: 'elapsed' }, '已用 ', h('strong', null, fmtMinutes(timebox.elapsed_minutes))))
           campaignMetrics.push(h('span', { key: 'remaining' }, '剩余 ', h('strong', null, fmtMinutes(timebox.remaining_minutes))))
         } else {
-          campaignMetrics.push(h('span', { key: 'off' }, '未启用时间盒（不会因总时长自动暂停；仍受意图预算与 scope 约束）'))
+          campaignMetrics.push(h('span', { key: 'off' }, '未启用时间盒（不会因总时长自动暂停；仍受 scope 授权边界约束）'))
         }
         const campaignNote = pausedTime
           ? (project.guard_reason || project.paused_reason || '时间盒已到期，全部目标请求被拦截。')
@@ -1128,10 +1231,10 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
               ),
             ),
             h('div', { className: 'ds-ha-stat' },
-              h('div', { className: 'ds-ha-stat-label' }, '覆盖进度'),
+              h('div', { className: 'ds-ha-stat-label' }, '默认出口'),
               h('div', { className: 'ds-ha-stat-row' },
-                h('span', { className: 'ds-ha-stat-value' }, String(coverage.verified || 0)),
-                h('span', { className: 'ds-ha-stat-sub' }, '已验证 · 已测 ' + (coverage.tested || 0) + ' · 观测 ' + (coverage.observed || 0) + ' · 盲区 ' + (coverage.blind_spot_count || 0)),
+                h('span', { className: 'ds-ha-stat-value' }, defaultEgressLabel),
+                h('span', { className: 'ds-ha-stat-sub' }, '全局共享代理池 · 共 ' + proxyList.length + ' 个代理'),
               ),
             ),
           ),
@@ -1173,17 +1276,14 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                 ),
                 sortedIntents.length
                   ? h('div', { className: 'ds-ha-list' }, sortedIntents.slice(0, 8).map(i => {
-                    const pct = i.budget > 0 ? Math.min(100, Math.round((i.used / i.budget) * 100)) : 0
-                    const barTone = pct >= 90 ? 'danger' : (pct >= 70 ? 'warn' : '')
                     return h('div', { className: 'ds-ha-row', key: i.id },
                       h('div', { className: 'ds-ha-intent-head' },
                         h(Tag, { tone: intentTone(i.status, i.status_cn) }, i.status_cn || i.status || '未知'),
                         h('span', { className: 'ds-ha-intent-id' }, i.id),
                         i.test_class ? h('span', { className: 'ds-ha-panel-meta' }, i.test_class) : null,
-                        h('span', { className: 'ds-ha-panel-meta', style: { marginLeft: 'auto' } }, '预算 ' + i.used + '/' + i.budget),
+                        i.owner ? h('span', { className: 'ds-ha-panel-meta', style: { marginLeft: 'auto' } }, i.owner) : null,
                       ),
                       h('div', { className: 'ds-ha-row-sub' }, i.summary || '（无摘要）'),
-                      i.used > 0 ? h('div', { className: 'ds-ha-progress' }, h('div', { className: 'ds-ha-progress-bar ' + barTone, style: { width: pct + '%' } })) : null,
                       i.paused_reason ? h('div', { className: 'ds-ha-row-sub dim' }, '暂停原因：' + i.paused_reason) : null,
                       i.quarantine_reason ? h('div', { className: 'ds-ha-row-sub dim' }, '隔离原因：' + i.quarantine_reason) : null,
                     )
@@ -1260,24 +1360,57 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                     : null),
               ),
 
-              h('section', { className: 'ds-ha-panel' },
+              h('section', { className: 'ds-ha-panel ds-ha-proxy-panel' },
                 h('div', { className: 'ds-ha-panel-head' },
-                  h('h3', { className: 'ds-ha-panel-title' }, '覆盖与盲区'),
-                  h('span', { className: 'ds-ha-panel-meta' }, '盲区 ' + (coverage.blind_spot_count || 0)),
+                  h('div', { className: 'ds-ha-panel-heading' },
+                    h('h3', { className: 'ds-ha-panel-title' }, '代理池'),
+                    h('span', { className: 'ds-ha-panel-meta' }, '全局共享 · 默认：' + defaultEgressLabel + ' · 共 ' + proxyList.length + ' 个'),
+                  ),
+                  h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                    h('button', { type: 'button', className: 'ds-ha-btn', disabled: proxyBusy, onClick: openAddProxyDialog }, '+ 添加代理'),
+                    h('button', {
+                      type: 'button',
+                      className: 'ds-ha-btn' + (proxyPool.default_id === 'direct' ? ' is-primary' : ''),
+                      disabled: proxyBusy || proxyPool.default_id === 'direct',
+                      onClick: () => proxyAction('set_default', { id: 'direct' }),
+                    }, '默认直连'),
+                  ),
                 ),
-                h('div', { className: 'ds-ha-cover-grid' },
-                  h('div', { className: 'ds-ha-cover-cell' }, h('div', { className: 'ds-ha-cover-num' }, String(coverage.observed || 0)), h('div', { className: 'ds-ha-cover-label' }, '观测')),
-                  h('div', { className: 'ds-ha-cover-cell' }, h('div', { className: 'ds-ha-cover-num' }, String(coverage.tested || 0)), h('div', { className: 'ds-ha-cover-label' }, '已测')),
-                  h('div', { className: 'ds-ha-cover-cell' }, h('div', { className: 'ds-ha-cover-num' }, String(coverage.verified || 0)), h('div', { className: 'ds-ha-cover-label' }, '已验证')),
-                  h('div', { className: 'ds-ha-cover-cell' }, h('div', { className: 'ds-ha-cover-num' }, String(coverage.blind_spot_count || 0)), h('div', { className: 'ds-ha-cover-label' }, '盲区')),
-                ),
-                (coverage.gaps || []).length
-                  ? h('div', { className: 'ds-ha-list' }, coverage.gaps.slice(0, 3).map((g, idx) => h('div', { className: 'ds-ha-row', key: idx },
-                    h('div', { className: 'ds-ha-row-title' }, g.host ? g.host + ' · ' + gapReasonLabel(g.reason) : gapReasonLabel(g.reason)),
-                    g.ref ? h('div', { className: 'ds-ha-row-sub dim' }, shortGapRef(g.ref)) : null,
-                    g.next ? h('div', { className: 'ds-ha-row-sub' }, '下一步：' + g.next) : null,
-                  )))
-                  : h('div', { className: 'ds-ha-empty' }, '没有覆盖缺口记录'),
+                proxyNotice ? h('div', { className: 'ds-ha-campaign-hint' }, proxyNotice) : null,
+                proxyError ? h('div', { className: 'ds-ha-campaign-warning danger' }, proxyError) : null,
+                !proxyList.length
+                  ? h('div', { className: 'ds-ha-empty' }, '尚未配置代理：Worker 默认直连；添加代理后可设为默认出口，Worker 也可在 armament_exec 用 proxy 参数临时选代理或直连。')
+                  : h('div', { className: 'ds-ha-list' }, proxyList.map(p => {
+                    const isDefault = proxyPool.default_id === p.id
+                    const checkOk = p.last_check_ok === true
+                    const checkFail = Boolean(p.last_check_at) && p.last_check_ok === false
+                    const checkLabel = checkOk ? '测试可用' : (checkFail ? '测试失败' : '未测试')
+                    return h('div', { className: 'ds-ha-row', key: p.id },
+                      h('div', { className: 'ds-ha-row-top' },
+                        h('div', { className: 'ds-ha-row-title' },
+                          (p.name || p.id) + ' ',
+                          isDefault ? h(Tag, { tone: 'info' }, '默认') : null,
+                          p.enabled === false ? h(Tag, { tone: 'danger' }, '已禁用') : null,
+                          h(Tag, { tone: checkOk ? 'ok' : (checkFail ? 'danger' : '') }, checkLabel),
+                        ),
+                        h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
+                          !isDefault && p.enabled !== false ? h('button', {
+                            type: 'button', className: 'ds-ha-btn', disabled: proxyBusy,
+                            onClick: () => proxyAction('set_default', { id: p.id }),
+                          }, '设为默认') : null,
+                          h('button', { type: 'button', className: 'ds-ha-btn', disabled: proxyBusy, onClick: () => proxyAction('test', { id: p.id }) }, '测试'),
+                          h('button', { type: 'button', className: 'ds-ha-btn', disabled: proxyBusy, onClick: () => openEditProxyDialog(p) }, '编辑'),
+                          h('button', {
+                            type: 'button', className: 'ds-ha-btn is-danger', disabled: proxyBusy,
+                            onClick: () => proxyAction('delete', { id: p.id }),
+                          }, '删除'),
+                        ),
+                      ),
+                      h('div', { className: 'ds-ha-row-sub' }, (p.display_url || p.id) + (p.protocol ? ' · ' + p.protocol : '')),
+                      p.note ? h('div', { className: 'ds-ha-row-sub dim' }, p.note) : null,
+                      p.last_check_error ? h('div', { className: 'ds-ha-row-sub dim' }, '最近测试错误：' + p.last_check_error) : null,
+                    )
+                  })),
               ),
 
               h('section', { className: 'ds-ha-panel' },
@@ -1413,7 +1546,6 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                       if (value !== undefined && value !== null && String(value).trim() !== '') intentMeta.push({ label, value: String(value) })
                     }
                     addIntentMeta('负责人', rel.owner || '未领取')
-                    addIntentMeta('预算', rel.used + ' / ' + rel.budget + (rel.remaining ? '（剩余 ' + rel.remaining + '）' : ''))
                     addIntentMeta('结论', rel.verdict)
                     addIntentMeta('完成时间', fmtFullDateTime(rel.completed_at))
                     addIntentMeta('更新时间', fmtFullDateTime(rel.updated_at))
@@ -1682,7 +1814,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
             ),
             h('div', { className: 'ds-ha-modal-body' },
               h('p', { className: 'ds-ha-delete-text' }, campaignDialog.message || '确认执行此操作？'),
-              h('div', { className: 'ds-ha-delete-note' }, '操作将通过插件面板以 actor=panel 走一次性 actionRef 并写入审计日志。'),
+              h('div', { className: 'ds-ha-delete-note' }, '操作将在你确认后执行，并写入审计日志（actor=panel）。'),
               campaignError ? h('div', { className: 'ds-ha-delete-error' }, campaignError) : null,
             ),
             h('div', { className: 'ds-ha-delete-actions' },
@@ -1693,6 +1825,149 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                 onClick: confirmCampaignAction,
                 disabled: campaignBusy,
               }, campaignBusy ? '执行中…' : '确认执行'),
+            ),
+          ),
+        )
+      }
+
+      const renderContinueModal = () => {
+        const pending = snap && Array.isArray(snap.pending_continue) ? snap.pending_continue : []
+        const req = pending[0]
+        if (!req) return null
+        return h('div', { className: 'ds-ha-modal-mask' },
+          h('div', {
+            className: 'ds-ha-modal is-campaign',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': 'AI 请求确认是否继续',
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'ds-ha-modal-head' },
+              h('div', { className: 'ds-ha-modal-heading' },
+                h('div', { className: 'ds-ha-modal-tags' },
+                  h(Tag, { tone: 'warn' }, '等待用户决定'),
+                  req.actor ? h(Tag, null, req.actor) : null,
+                  pending.length > 1 ? h(Tag, null, '还有 ' + (pending.length - 1) + ' 个待处理') : null,
+                ),
+                h('h3', { className: 'ds-ha-modal-title' }, 'AI 判断可能无法继续突破，是否继续？'),
+              ),
+            ),
+            h('div', { className: 'ds-ha-modal-body' },
+              req.reason ? h('p', { className: 'ds-ha-delete-text', style: { whiteSpace: 'pre-wrap' } }, req.reason) : h('p', { className: 'ds-ha-delete-text' }, 'AI 发起继续确认请求。'),
+              req.progress ? h('div', { className: 'ds-ha-delete-note', style: { whiteSpace: 'pre-wrap' } }, '当前进展：' + req.progress) : null,
+              req.target ? h('div', { className: 'ds-ha-delete-note' }, '目标：' + req.target) : null,
+              h('div', { style: { marginTop: '10px' } },
+                h('textarea', {
+                  className: 'ds-ha-form-input',
+                  rows: 2,
+                  placeholder: '可选：给 AI 的补充指示（例如换哪个方向）',
+                  value: continueNote,
+                  onChange: (event) => setContinueNote(event.target.value),
+                  disabled: continueBusy,
+                  style: { width: '100%', boxSizing: 'border-box', resize: 'vertical' },
+                }),
+              ),
+              continueError ? h('div', { className: 'ds-ha-delete-error' }, continueError) : null,
+              h('div', { className: 'ds-ha-delete-note' }, '超时未选择将默认停止；选择“换方向”时请在备注里说明新方向（可选）。'),
+            ),
+            h('div', { className: 'ds-ha-delete-actions', style: { flexWrap: 'wrap' } },
+              h('button', {
+                type: 'button',
+                className: 'ds-ha-btn is-primary',
+                disabled: continueBusy,
+                onClick: () => submitContinue('continue'),
+              }, continueBusy ? '提交中…' : '继续执行'),
+              h('button', {
+                type: 'button',
+                className: 'ds-ha-btn',
+                disabled: continueBusy,
+                onClick: () => submitContinue('redirect'),
+              }, '换方向'),
+              h('button', {
+                type: 'button',
+                className: 'ds-ha-btn-danger',
+                disabled: continueBusy,
+                onClick: () => submitContinue('stop'),
+              }, '停止'),
+            ),
+          ),
+        )
+      }
+
+      const renderProxyDialog = () => {
+        if (!proxyDialog) return null
+        const isEdit = proxyDialog.mode === 'edit'
+        const patchField = (field, value) => setProxyDialog(prev => (prev ? Object.assign({}, prev, { [field]: value }) : prev))
+        const closeProxyDialog = () => { if (!proxyBusy) setProxyDialog(null) }
+        return h('div', { className: 'ds-ha-modal-mask', onClick: closeProxyDialog },
+          h('div', {
+            className: 'ds-ha-modal is-campaign',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': isEdit ? '编辑代理' : '添加代理',
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'ds-ha-modal-head' },
+              h('div', { className: 'ds-ha-modal-heading' },
+                h('div', { className: 'ds-ha-modal-tags' },
+                  h(Tag, { tone: 'info' }, '全局共享代理池'),
+                ),
+                h('h3', { className: 'ds-ha-modal-title' }, isEdit ? '编辑代理' : '添加代理'),
+              ),
+              proxyBusy ? null : h('button', { type: 'button', className: 'ds-ha-modal-close', onClick: closeProxyDialog, 'aria-label': '关闭代理弹窗' }, '×'),
+            ),
+            h('div', { className: 'ds-ha-modal-body' },
+              h('div', { className: 'ds-ha-delete-note' }, '支持 http://、https://、socks5://、socks5h://、socks4://；全局共享，所有项目 Worker 默认走默认出口。'),
+              h('div', { style: { marginTop: '10px' } },
+                h('div', { className: 'ds-ha-modal-section-label' }, '名称（可选）'),
+                h('input', {
+                  className: 'ds-ha-form-input',
+                  type: 'text',
+                  placeholder: '例如：家宽出口 A',
+                  value: proxyDialog.name || '',
+                  onChange: (event) => patchField('name', event.target.value),
+                  disabled: proxyBusy,
+                  style: { width: '100%', boxSizing: 'border-box' },
+                }),
+              ),
+              h('div', { style: { marginTop: '10px' } },
+                h('div', { className: 'ds-ha-modal-section-label' }, isEdit ? '代理地址（URL 不可直接修改，需要变更请删除后重建）' : '代理地址（必填）'),
+                h('input', {
+                  className: 'ds-ha-form-input',
+                  type: 'text',
+                  placeholder: 'http://127.0.0.1:7890 或 socks5://user:pass@host:1080',
+                  value: proxyDialog.url || '',
+                  onChange: (event) => patchField('url', event.target.value),
+                  disabled: proxyBusy || isEdit,
+                  style: { width: '100%', boxSizing: 'border-box' },
+                }),
+              ),
+              h('div', { style: { marginTop: '10px' } },
+                h('div', { className: 'ds-ha-modal-section-label' }, '备注（可选）'),
+                h('input', {
+                  className: 'ds-ha-form-input',
+                  type: 'text',
+                  placeholder: '用途、地区、备注等',
+                  value: proxyDialog.note || '',
+                  onChange: (event) => patchField('note', event.target.value),
+                  disabled: proxyBusy,
+                  style: { width: '100%', boxSizing: 'border-box' },
+                }),
+              ),
+              isEdit ? h('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', marginTop: '12px', fontSize: '13px' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: proxyDialog.enabled !== false,
+                  onChange: (event) => patchField('enabled', event.target.checked),
+                  disabled: proxyBusy,
+                }),
+                '启用这个代理（禁用后 Worker 不能选择它，也不会作为默认出口）',
+              ) : null,
+              proxyError ? h('div', { className: 'ds-ha-delete-error' }, proxyError) : null,
+            ),
+            h('div', { className: 'ds-ha-delete-actions' },
+              h('button', { type: 'button', className: 'ds-ha-btn-ghost ds-ha-delete-cancel', onClick: closeProxyDialog, disabled: proxyBusy }, '取消'),
+              h('button', { type: 'button', className: 'ds-ha-btn is-primary', onClick: submitProxyDialog, disabled: proxyBusy }, proxyBusy ? '保存中…' : '保存'),
             ),
           ),
         )
@@ -1764,29 +2039,6 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
               health ? h('span', { className: 'ds-ha-status-inline ' + (health.ok ? 'ok' : 'err') },
                 h('span', { className: 'ds-ha-dot ' + (health.ok ? 'is-online' : 'is-offline') }),
                 health.ok ? '仪表盘在线' : '仪表盘离线',
-              ) : null,
-              snap && snap.capture ? h('span', {
-                className: 'ds-ha-status-inline ' + (snap.capture.active ? 'ok' : ''),
-                title: [
-                  snap.capture.detail || '',
-                  snap.capture.idle_timeout_sec > 0
-                    ? ('空闲 ' + Math.max(1, Math.round(snap.capture.idle_timeout_sec / 60)) + ' 分钟自动停止')
-                    : '空闲自动停止已关闭',
-                  snap.capture.busy && snap.capture.busy_reason ? ('当前活跃：' + snap.capture.busy_reason) : '',
-                  snap.capture.last_activity_at ? ('最近活动 ' + snap.capture.last_activity_at) : '',
-                ].filter(Boolean).join(' · '),
-              },
-                h('span', { className: 'ds-ha-dot ' + (snap.capture.active ? 'is-online' : 'is-offline') }),
-                '流量录制 ' + (snap.capture.active ? ('开' + (snap.capture.proxy_port ? ' · :' + snap.capture.proxy_port : '')) : '关'),
-              ) : null,
-              sessionId && autoDispatch ? h('span', {
-                className: 'ds-ha-status-inline ' + (autoDispatch.enabled ? 'ok' : ''),
-                title: autoDispatch.enabled
-                  ? ('自动派单已开启：最多 ' + autoDispatch.max_workers + ' 个 DSH Worker，最短每 ' + autoDispatch.interval_seconds + ' 秒唤醒一次')
-                  : '自动派单未开启；在对话里让 Router 调用 armament_autodispatch 开启',
-              },
-                h('span', { className: 'ds-ha-dot ' + (autoDispatch.enabled ? 'is-online' : 'is-offline') }),
-                '自动派单 ' + (autoDispatch.enabled ? '开' : '关'),
               ) : null,
               h('span', { className: 'ds-ha-panel-meta' }, health && health.allow_control ? '控制需对话审批' : '只读视图'),
               selectorVisible ? h('div', { className: 'ds-ha-target-picker', ref: targetPickerRef },
@@ -1861,6 +2113,8 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         renderUpdateModal(),
         renderDeleteTargetModal(),
         renderCampaignModal(),
+        renderProxyDialog(),
+        renderContinueModal(),
       )
     }
 

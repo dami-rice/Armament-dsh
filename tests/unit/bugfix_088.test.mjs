@@ -85,28 +85,35 @@ test('0.8.8 normalizeSnapshot keeps campaign timebox, paused reason, banner and 
   assert.equal(out.blockers[0].id, 'campaign-paused-time')
 })
 
-test('0.8.8 prepareAction + executeActionRef dispatch campaign actions through one-time ref', async () => {
+test('0.9.0 previewAction + executeAction runs campaign actions after confirmation with audit', async () => {
   const svc = Object.create(ArmamentService.prototype)
   svc.allowControl = true
-  svc._actionRefs = new Map()
   svc._snapshotCache = new Map()
-  svc._audit = async () => {}
+  const audits = []
+  svc._audit = async (entry) => { audits.push(entry) }
   svc.resolveTarget = async () => ({ name: 'camp', path: '/tmp/camp' })
   const calls = []
   svc._requestJson = async (endpoint, options) => {
     calls.push({ endpoint, options })
     return { ok: true, status: 'RUNNING', max_minutes: 180 }
   }
-  const prepared = await svc.prepareAction({
+  const preview = await svc.previewAction({
+    target: 'camp', action: 'campaign_resume', params: { extend_minutes: 60 },
+  })
+  assert.match(preview.summary, /续期 60 分钟/)
+  assert.equal(preview.endpoint, '/api/campaign/resume')
+  assert.equal(calls.length, 0, '预览不得发送请求')
+  const outcome = await svc.executeAction({
     target: 'camp', action: 'campaign_resume', params: { extend_minutes: 60 },
     actor: 'panel', reason: '用户面板手动续期',
   })
-  assert.match(prepared.summary, /续期 60 分钟/)
-  const outcome = await svc.executeActionRef(prepared.ref)
   assert.equal(outcome.ok, true)
   assert.equal(outcome.action, 'campaign_resume')
   assert.equal(calls[0].endpoint, '/api/campaign/resume')
-  assert.deepEqual(calls[0].options.body, { target: '/tmp/camp', extend_minutes: 60 })
+  assert.deepEqual(calls[0].options.body, { target: '/tmp/camp', extend_minutes: 60, confirm: true, actor: 'panel' })
+  assert.equal(audits.length, 1)
+  assert.equal(audits[0].kind, 'control_action')
+  assert.equal(audits[0].ok, true)
 })
 
 test('0.8.8 createProject bootstraps DSH projects without the 120-minute hard timebox', async () => {

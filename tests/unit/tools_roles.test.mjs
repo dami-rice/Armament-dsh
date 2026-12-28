@@ -38,9 +38,11 @@ test('worker role registers worker tools but not router dispatch tools', () => {
   assert.ok(tools.has('armament_exec'))
   assert.ok(tools.has('armament_preflight'))
   assert.ok(tools.has('armament_status'))
+  assert.ok(tools.has('armament_ask_continue'))
+  assert.equal(tools.has('armament_note_usage'), false)
   assert.equal(tools.has('armament_worker_run'), false)
   assert.equal(tools.has('armament_finding_verify'), false)
-  assert.ok(hooks.some(([event]) => event === 'tools/pre-execute'))
+  assert.equal(hooks.some(([event]) => event === 'tools/pre-execute'), false)
   assert.equal(noted[0].role, 'worker')
 })
 

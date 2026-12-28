@@ -1,7 +1,7 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-  安装 DSH Armament 便携运行时（便携 bash/MinGit + 独立嵌入式 Python + 锁定 mitmproxy/PyYAML）。
+  安装 DSH Armament 便携运行时（便携 bash/MinGit + 独立嵌入式 Python + 锁定 PyYAML）。
 
 .DESCRIPTION
   默认 -Mode embedded：从 python.org 官方 Embeddable 固定版本 URL（https://www.python.org/ftp/python/）
@@ -221,7 +221,7 @@ function Test-RuntimeSelfChecks([string]$RootDir) {
     $bashOk = ($LASTEXITCODE -eq 0)
   }
   if ($python) {
-    & $python -B -c "import yaml, mitmproxy" *> $null
+    & $python -B -c "import yaml" *> $null
     $pythonOk = ($LASTEXITCODE -eq 0)
   }
   if ($mitmdump) {
@@ -305,7 +305,7 @@ function Invoke-PortableRuntimeInstall {
     New-Item -ItemType Directory -Force -Path $targetPython | Out-Null
     Expand-Archive -LiteralPath $pyZip -DestinationPath $targetPython -Force
 
-    # 启用 site-packages 以便 pip 与 mitmproxy 正常加载（嵌入式默认禁用 site）
+    # 启用 site-packages 以便 pip 与依赖正常加载（嵌入式默认禁用 site）
     $pthFile = Get-ChildItem -LiteralPath $targetPython -Filter 'python*._pth' -File | Select-Object -First 1
     $pyZipNames = @(Get-ChildItem -LiteralPath $targetPython -Filter 'python*.zip' -File | ForEach-Object { $_.Name })
     $pthLines = @()

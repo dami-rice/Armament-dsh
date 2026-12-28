@@ -1,12 +1,8 @@
 /**
- * Portable 执行器：用便携 POSIX bash 运行 Worker 脚本，并自动注入
- * mproxy 代理、CA 证书与当前派单的租约请求头。
+ * Portable 执行器：用便携 POSIX bash 运行 Worker 脚本，直接发包。
  *
- * 安全约束：
- *  - 临时 curlrc / sitecustomize 放在系统临时目录，执行后删除；
- *  - fencing token 只在内存环境变量与临时 curlrc 中出现，不写入日志；
- *  - stdout/stderr 落盘前脱敏 token；
- *  - 工作目录限制在当前目标目录内，禁止跳出。
+ * 代理只能来自全局代理池的显式选择（默认代理或 direct），不再启动本地
+ * mproxy、不注入 CA/租约头、不强制拦截/旁路记录。
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
@@ -17,15 +13,12 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:pa
 
 import { resolvePython } from './dashboard_host.js'
 import {
-  PORTABLE_SITECUSTOMIZE,
   buildCurlrc,
   buildExecScript,
   findBash,
-  findMitmdump,
   redactSecrets,
   runtimeManifestSummary,
   runtimeRoots,
-  toCurlPath,
   toShellPath,
 } from './portable_runtime.js'
 
@@ -38,7 +31,7 @@ export class PortableExecError extends Error {
   }
 }
 
-/** 检查 portable 运行时是否完整：bash + python + mitmdump。 */
+/** 检查 portable 运行时是否完整：bash + python。 */
 export async function inspectPortableRuntime({
   frameworkDir = '',
   dataDir = '',
@@ -74,14 +67,12 @@ export async function inspectPortableRuntime({
       python = ''
     }
   }
-  const mitmdump = findMitmdump({ python, env, platform })
-  const summary = runtimeManifestSummary({ bash, python, mitmdump, pythonVersion })
+  const summary = runtimeManifestSummary({ bash, python, pythonVersion })
   return {
     ...summary,
     roots,
     bash,
     python,
-    mitmdump,
     platform,
     arch,
   }
@@ -89,13 +80,11 @@ export async function inspectPortableRuntime({
 
 /**
  * 同步回收整棵子进程树（阻塞至 taskkill 完成）。
- * Windows 额外做一次 CIM ParentProcessId 广度快照，连已失去中间父进程的孤儿孙进程一起精确回收。
  */
 export function killPortableProcessTreeSync(childOrPid, platform = process.platform, _sweepOrphans = true) {
   const pid = Number(childOrPid && typeof childOrPid === 'object' ? childOrPid.pid : childOrPid)
   if (!Number.isInteger(pid) || pid <= 0) return
   if (platform === 'win32') {
-    // 单条同步 taskkill /T 在 ~50ms 内终止整棵进程树；避免 PowerShell Get-CimInstance 冷启动秒级阻塞。
     try {
       spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
         stdio: 'ignore', windowsHide: true, timeout: 3000,
@@ -139,16 +128,12 @@ export function buildExecEnv({
   platform,
   runtime,
   proxyUrl,
-  caCert,
-  headers,
   workDir,
   targetRoot,
   frameworkDir,
   curlDir,
-  pylibDir,
 }) {
   const out = { ...(env || {}) }
-  // 彻底清洗宿主残留的 APF_* / ARMAMENT_*，避免旧项目/旧租约串入当前 Worker 环境
   for (const key of Object.keys(out)) {
     if (/^(APF_|ARMAMENT_)/i.test(key)) delete out[key]
   }
@@ -164,58 +149,27 @@ export function buildExecEnv({
     for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
       out[key] = proxyUrl
     }
-  }
-  // 关键：不豁免 localhost/127.0.0.1，否则映射到本机的便携目标会绕过 mproxy。
-  out.NO_PROXY = ''
-  out.no_proxy = ''
-  if (caCert) {
-    const ca = toCurlPath(caCert, platform)
-    for (const key of ['REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE', 'CURL_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS']) {
-      out[key] = ca
-    }
+    out.NO_PROXY = ''
+    out.no_proxy = ''
+  } else {
+    // 直连：清空代理变量，避免宿主或上层残留代理影响显式直连。
+    out.NO_PROXY = '*'
+    out.no_proxy = '*'
   }
   out.CURL_HOME = curlDir
-  out.PYTHONPATH = String(pylibDir || '')
   out.PYTHONUTF8 = '1'
   out.PYTHONIOENCODING = 'utf-8'
   out.PYTHONDONTWRITEBYTECODE = '1'
 
-  // 租约权威源：APF_LEASE_HEADERS_JSON 原样保留；6 个单 env 与 JSON 同步（无租约时全为显式 ""）。
-  const h = headers && typeof headers === 'object' ? headers : {}
-  const pickHeader = (name) => {
-    for (const [k, v] of Object.entries(h)) {
-      if (String(k).toLowerCase() === name.toLowerCase() && v !== undefined && v !== null) {
-        return String(v)
-      }
-    }
-    return ''
-  }
-  out.APF_LEASE_HEADERS_JSON = JSON.stringify(h)
-  const intentVal = pickHeader('X-APF-Intent')
-  const attemptVal = pickHeader('X-APF-Attempt')
-  const fencingVal = pickHeader('X-APF-Fencing')
-  out.APF_INTENT = intentVal
-  out.APF_INTENT_ID = intentVal
-  out.APF_ATTEMPT = attemptVal
-  out.APF_ATTEMPT_ID = attemptVal
-  out.APF_FENCING = fencingVal
-  out.APF_FENCING_TOKEN = fencingVal
-
   out.APF_TARGET = String(targetRoot || '')
-  out.APF_PROJECT = ''
   out.ARMAMENT_TARGET_DIR = toShellPath(targetRoot || workDir, platform)
   out.ARMAMENT_EXEC_CWD = toShellPath(workDir, platform)
   out.ARMAMENT_TARGET_DIR_WIN = targetRoot || workDir
-  if (frameworkDir) {
-    out.ARMAMENT_FRAMEWORK_DIR = frameworkDir
-    out.ARMAMENT_CAPTURE_SCRIPT = toShellPath(join(frameworkDir, 'capture.py'), platform)
-    out.APF_HTTP_LEASE_DIR = join(frameworkDir, 'skills', '_shared')
-  }
+  if (frameworkDir) out.ARMAMENT_FRAMEWORK_DIR = frameworkDir
   const pathParts = []
   if (runtime?.bash?.path) {
     const bashDir = dirname(String(runtime.bash.path))
     pathParts.push(bashDir)
-    // Git for Windows 布局下 coreutils（mktemp/tr/head 等）在 <git>/usr/bin，部分工具在 mingw64/bin
     if (bashDir.split(/[\\/]/).pop()?.toLowerCase() === 'bin') {
       const gitRoot = dirname(bashDir)
       const usrBin = join(gitRoot, 'usr', 'bin')
@@ -225,7 +179,6 @@ export function buildExecEnv({
     }
   }
   if (runtime?.python) pathParts.push(dirname(runtime.python))
-  if (runtime?.mitmdump) pathParts.push(dirname(runtime.mitmdump))
   const uniqueParts = [...new Set(pathParts.filter(Boolean))]
   for (const k of Object.keys(out)) {
     if (k !== 'PATH' && k.toUpperCase() === 'PATH') delete out[k]
@@ -236,7 +189,7 @@ export function buildExecEnv({
 }
 
 /**
- * 执行一段 POSIX bash 脚本。调用方负责提供已解析的 runtime / proxy / headers。
+ * 执行一段 POSIX bash 脚本。调用方负责提供已解析的 runtime / proxyUrl。
  */
 export async function executePortableScript({
   runtime,
@@ -244,7 +197,7 @@ export async function executePortableScript({
   cwd = '',
   targetPath,
   proxy = {},
-  headers = {},
+  proxyUrl = '',
   timeoutMs = 120000,
   frameworkDir = '',
   logRoot = '',
@@ -269,6 +222,7 @@ export async function executePortableScript({
     throw new PortableExecError('INVALID_PARAMS', 'script 过大（上限 256KB），请拆分或先写入文件再执行。', 400)
   }
   const timeout = Math.max(1000, Math.min(600000, Math.floor(Number(timeoutMs) || 120000)))
+  const effectiveProxyUrl = String(proxyUrl || proxy?.proxyUrl || '').trim()
 
   const targetRoot = resolve(String(targetPath || ''))
   if (!targetPath || !existsSync(targetRoot)) {
@@ -295,7 +249,6 @@ export async function executePortableScript({
   const tempDir = await mkdtemp(join(tmpBase, 'armament-exec-'))
   const scriptPath = join(tempDir, 'run.sh')
   const curlDir = join(tempDir, 'curl')
-  const pylibDir = join(tempDir, 'pylib')
   let child = null
   let timer = null
   let timedOut = false
@@ -304,35 +257,22 @@ export async function executePortableScript({
 
   try {
     await mkdir(curlDir, { recursive: true })
-    await mkdir(pylibDir, { recursive: true })
     const scriptBody = buildExecScript(scriptText)
     await writeFile(scriptPath, scriptBody, 'utf8')
-    const curlrc = buildCurlrc({
-      proxyUrl: proxy.proxyUrl || '',
-      caCert: proxy.caCert || '',
-      headers,
-      platform,
-    })
+    const curlrc = buildCurlrc({ proxyUrl: effectiveProxyUrl, platform })
     await writeFile(join(curlDir, '.curlrc'), curlrc, 'utf8')
     await writeFile(join(curlDir, '_curlrc'), curlrc, 'utf8')
-    await writeFile(join(pylibDir, 'sitecustomize.py'), PORTABLE_SITECUSTOMIZE, 'utf8')
 
     const childEnv = buildExecEnv({
       env,
       platform,
       runtime,
-      proxyUrl: proxy.proxyUrl || '',
-      caCert: proxy.caCert || '',
-      headers,
+      proxyUrl: effectiveProxyUrl,
       workDir,
       targetRoot,
       frameworkDir,
       curlDir,
-      pylibDir,
     })
-    // 把本次执行独占的 tempDir 同时作为 TMPDIR(POSIX) 与 TMP/TEMP(原生路径) 传给子进程：
-    // 1) 避免多进程并发启动时 MSYS /tmp(usertemp) 挂载抖动导致 ${TMPDIR:-/tmp} 落到 /tmp、mktemp 预检 exit 98；
-    // 2) 脚本内 mktemp 与 Python tempfile 默认都落进本次私有 tempDir，由下方 finally 统一清理，不污染共享 TEMP。
     childEnv.TMPDIR = toShellPath(tempDir, platform)
     childEnv.TMP = tempDir
     childEnv.TEMP = tempDir
@@ -359,8 +299,6 @@ export async function executePortableScript({
         if (signal && abortListener) {
           try { signal.removeEventListener('abort', abortListener) } catch {}
         }
-        // 超时/中止：同步 taskkill /T 回收整棵存活进程树（主 bash 仍在，/T 可连同子孙一次清掉）。
-        // 正常退出：不提前 destroy 管道，保证已写入内核管道的 stdout/stderr 全部读完再 settle。
         if (opts.timedOut || opts.aborted || opts.spawnError) {
           try { if (proc) killProcessTree(proc, platform, true) } catch {}
         }
@@ -383,7 +321,6 @@ export async function executePortableScript({
         return
       }
       try {
-        // 非 login 非交互 bash：不加载 /etc/profile，避免覆盖注入后的 PATH / 代理与租约环境变量。
         child = spawn(
           runtime.bash.path,
           ['--noprofile', '--norc', toShellPath(scriptPath, platform)],
@@ -415,8 +352,6 @@ export async function executePortableScript({
         finish(null, 'SIGKILL', { timedOut: true })
       }, timeout)
       child.on('exit', (code, sig) => {
-        // bash 已退出：EXIT trap 已清理直接后台 job；若孙进程意外仍持有 stdout 管道，
-        // 先尝试一次 taskkill，再至多等 350ms 让管道 EOF 触发 'close'，避免无限等孙进程。
         exitInfo = { code, sig }
         try { killProcessTree(proc, platform, false) } catch {}
         exitFallbackTimer = setTimeout(() => finish(code, sig, {}), 350)
@@ -437,8 +372,8 @@ export async function executePortableScript({
     const rawStderr = result.spawnError
       ? `armament_exec 启动失败：${result.spawnError.message || result.spawnError}`
       : decodeCollected(result.errState)
-    const stdout = redactSecrets(rawStdout, headers)
-    const stderr = redactSecrets(rawStderr, headers)
+    const stdout = redactSecrets(rawStdout)
+    const stderr = redactSecrets(rawStderr)
     const durationMs = Date.now() - startedAt
     const exitCode = result.timedOut ? 124 : (Number.isInteger(result.code) ? result.code : -1)
     timedOut = Boolean(result.timedOut)
@@ -459,6 +394,7 @@ export async function executePortableScript({
       stdout_truncated: Boolean(result.outState?.truncated),
       stderr_truncated: Boolean(result.errState?.truncated),
       timeout_ms: timeout,
+      proxy: effectiveProxyUrl || 'direct',
       created_at: new Date(startedAt).toISOString(),
     }
     await writeFile(join(logDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8')

@@ -291,7 +291,7 @@ class DashboardAuthTests(unittest.TestCase):
             self.assertIn(st, (403, 409))
         self.assertEqual(gf.read_bytes(), before, "独立模式伪造桥接头不得改动 graph.jsonl")
 
-    # 7) ui_token 不能改 mission/update 中的范围字段（SCOPE_CHANGE_NEEDS_GRANT）
+    # 7) ui_token 不能改 mission/update 中的范围字段（SCOPE_CHANGE_NEEDS_CONFIRM）
     def test_07_ui_token_cannot_change_mission_scope(self):
         t, _ = self._mk_target("p7")
         d = sb_mod.start_dashboard(self.sb, workspace=self.sb.workspace, mode="managed",
@@ -306,7 +306,7 @@ class DashboardAuthTests(unittest.TestCase):
             headers=self._ui_h(d))
         h1 = hashlib.sha256(scope_file.read_bytes()).hexdigest()
         self.assertEqual(st, 403, f"ui_token 改 scope hosts 必须 403，实得 {st} {js}")
-        self.assertIn("SCOPE_CHANGE_NEEDS_GRANT", json.dumps(js, ensure_ascii=False))
+        self.assertIn("SCOPE_CHANGE_NEEDS_CONFIRM", json.dumps(js, ensure_ascii=False))
         self.assertEqual(h1, h0, "拒绝改范围后 scope.json 哈希不得变化")
 
     # 8) 会话通道：POST /api/auth/session → apf_sess HttpOnly Cookie → /api/stream；/api/auth/check
@@ -469,3 +469,4 @@ class DashboardAuthTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

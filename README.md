@@ -58,15 +58,15 @@
 | **一对话一项目隔离** | 每个 DSH 会话通过 `conversation.view` 的 `sessionId` 绑定独立 Armament 项目，映射保存在 `~/.dsh/armament/session-bindings.json`。新对话默认未绑定，不继承全局 current 或旧项目；创建项目只绑定当前对话。 |
 | **Router / Worker 原生预设** | 插件自带 `armament-router`（Armament 指挥台）和 `armament-worker`（Armament Worker）两个 Agent 预设。Router 负责建项目、建初始意图、派发 Worker、复核发现；Worker 负责领取意图、执行测试、记录证据与收尾。 |
 | **DSH 工具链闭环** | 提供 `armament_health`、`armament_targets`、`armament_status`、`armament_project_create`、`armament_intent_create`、`armament_intent_brief`、`armament_worker_run`、`armament_assignment_requeue`、`armament_autodispatch`、`armament_action`、`armament_preflight`、`armament_finding_record`、`armament_finding_verify`、`armament_standard` 等工具，以及 Worker 专用回写工具 `armament_attach`（绑定 Planner 派单；`armament_claim` 已禁用）/ `armament_record` / `armament_heartbeat` / `armament_finish`。 |
-| **Portable 统一执行** | Worker 统一通过 `armament_exec` 在便携 POSIX bash 中执行脚本，不再要求 WSL / Kali / Docker / 全局 Python（见 [docs/PORTABLE.md](docs/PORTABLE.md)）。执行器自动校验租约与目标作用域、拒绝 `--noproxy` / 清空代理等绕过写法、确保当前目标 mproxy 已启动，并注入一次性 `HTTP_PROXY` / CA / 临时 curlrc / Python sitecustomize 与 `X-APF-Intent` / `X-APF-Attempt` / `X-APF-Fencing` 三个租约头。 |
-| **受管浏览器会话票据** | `createBrowserSession` 签发绑定 `(intent_id, attempt_id, fencing_token)` 的限时一次性会话票据；受管浏览器经限定 `127.0.0.1` 代理访问目标，mproxy 本地校验票据并覆盖权威租约头，关闭会话或租约后票据立即失效，票据请求不写污染账本。 |
-| **mproxy 生命周期与录制状态** | mproxy 只服务当前项目出站，默认不安装系统代理 / PAC / 系统证书（仅显式 `--install-system` 才装）；空闲 10 分钟自动停止并由 `capture/idle_stop.py` 写审计日志（`APF_MPROXY_IDLE_STOP_SEC` 可调，设 `0/off` 关闭；检查间隔 `APF_MPROXY_IDLE_CHECK_SEC` 默认 60 秒），在途 `armament_exec` 或活跃浏览器会话期间不会停；插件退出时自动收尾停止运行中的录制器；控制台顶部以只读徽标显示「流量录制 开/关 · :端口」、空闲规则与最近活动时间。 |
+| **Portable 统一执行** | Worker 统一通过 `armament_exec` 在便携 POSIX bash 中执行脚本，不再要求 WSL / Kali / Docker / 全局 Python（见 [docs/PORTABLE.md](docs/PORTABLE.md)）。执行器校验目标作用域，按全局代理池注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 与 `NO_PROXY`（默认代理出口，显式 `proxy="direct"` 直连），直接发包，不再经过 mproxy 流量录制或租约头。 |
+| **全局共享代理池** | 面板可添加/编辑/删除/测试代理（http/https/socks5/socks5h/socks4）并设默认出口（含「直连」）；所有项目/会话共享，存储于 `<dataDir>/proxy-pool.json`。Worker 可在 `armament_exec(proxy=...)` 临时选择代理或直连。 |
+| **AI 主动继续确认** | Worker 判断可能无法继续突破（但不过度保守）时调用 `armament_ask_continue`，面板弹窗让用户选择「继续执行 / 换方向 / 停止」；超时或未选择默认停止，结果写入审计。 |
 | **DSH 漏洞标准与自定义** | 默认使用平台无关的「Armament DSH 通用漏洞标准 v1.0」：confirmed 需独立复核，entry / controllability / sink 三段证据齐全、证据文件真实存在且等级不低于 low 才标记可报告；不再默认套用 EDUSRC 水洞词表。用户可在对话中让 Router 用 `armament_standard` 校验、设置或重置目标级 `<target>/vuln-standard.json`，未写字段继承 DSH 默认并留审计；详见 [VULN_STANDARD.md](VULN_STANDARD.md)。 |
 | **Worker 回写与发现入账** | DSH Worker 的结果通过回环 HTTP 路由写入 Armament 官方 `body_api`（`/api/dsh/claim`、`/record`、`/heartbeat`、`/finish`、`/release`），不依赖 Worker 直接改状态文件；服务端对候选/确认发现按指纹做幂等去重，并支持 `related_intent_id` 归因；finding 的三段证据随 `segments` 持久化到 gate 判定中。 |
-| **原生审批与权限预检** | `armament_action` 只允许白名单动作，并通过 DSH 原生确认弹窗取得用户同意后才签发一次性 `action_ref`；派发 Worker 前校验当前对话访问模式，Worker 启动后用 `armament_preflight` 自检，避免无命令权限的 Worker 静默空跑。 |
-| **宿主侧自动派单** | `AutoDispatchManager` 通过 DSH Schedule 任务与宿主条件投递唤醒 Router：只在存在“待领取”意图且并发未满，或 Worker 收尾时投递观测，队列为空不消耗模型回合；底层 Schedule 任务被删除时自动停用本地自动派单。 |
-| **单包安装与零路径配置** | 仓库根目录即单包根：`package.json` 同时打包 JS 插件与运行所需的 Python 框架。`frameworkDir` 默认基于 `import.meta.url` 定位；Python 3.8+ 自动发现；`autoStartDashboard` 首次请求时探测已有健康仪表盘并复用，否则用内置 Python 拉起本地仪表盘（默认 `127.0.0.1:8799`，只监听本机；端口占用自动换空闲端口）。便携运行时只需执行一次 `scripts/install-portable-runtime.ps1` 链接 Git for Windows 与带 mitmproxy 的 venv。 |
-| **会话内 Armament 控制台** | 在 DSH 会话页签注册「Armament」视图：展示当前对话绑定项目、今日 DSH 测试记录、Worker 状态、意图队列、确认发现详情、覆盖与盲区、时间线；未绑定项目时有独立空状态；页面以只读观测为主，写操作统一回对话走确认。 |
+| **人工确认与审计** | Scope 变更、写操作等继续由工具 `armament_action` 经 DSH 原生确认弹窗或插件面板弹窗取得用户确认；不再签发一次性 `actionRef`/Scope Grant 令牌，确认后直接执行并记录审计。 |
+| **宿主侧自动派单（默认开启）** | `AutoDispatchManager` 默认随项目创建/同步开启，通过 DSH Schedule 条件投递唤醒 Router；仅当用户在对话中明确要求关闭时持久化 `disabled_by_user`，之后不会被自动重开。 |
+| **单包安装与零路径配置** | 仓库根目录即单包根：`package.json` 同时打包 JS 插件与运行所需的 Python 框架。`frameworkDir` 默认基于 `import.meta.url` 定位；Python 3.8+ 自动发现；`autoStartDashboard` 首次请求时探测已有健康仪表盘并复用，否则用内置 Python 拉起本地仪表盘（默认 `127.0.0.1:8799`，只监听本机；端口占用自动换空闲端口）。便携运行时只需执行一次 `scripts/install-portable-runtime.ps1` 链接 Git for Windows 与 Python 便携运行时（不再需要 mitmproxy）。 |
+| **会话内 Armament 控制台** | 在 DSH 会话页签注册「Armament」视图：展示当前对话绑定项目、Worker 状态、意图队列、代理池、确认发现详情、时间线；待决定弹窗处理 AI 的继续确认；已移除配额/预算、覆盖率、流量录制与 Planner 提醒显示。 |
 | **面板内检查与一键更新** | 控制台标题右侧显示「当前 vX → 最新 vY」；检查时先把远端引用解析并钉死为 40 位 commit SHA（GitHub API 不可用/未认证限流时自动回退 Git smart HTTP `info/refs` 与 `git ls-remote`，不接受浮动分支下载）；有更新时弹窗展示更新摘要，点击「立即升级」从 GitHub 下载并校验 tarball，自动备份当前版本并精确镜像覆盖安装（跳过 `tests/` 等开发文件），完成后提示重启 DSH 生效。仓库公开，匿名可检查；私有 fork 或限流场景可配置 Token。 |
 | **凭据与数据裁剪** | GitHub Token 只存在于进程内存，不写入状态文件、日志或 API 响应；桥接快照按白名单裁剪，返回前移除证据路径、角色 token 等内部字段；仪表盘只监听回环地址。 |
 
@@ -110,9 +110,9 @@ pwsh -NoProfile -File .\scripts\install-portable-runtime.ps1
 1. 在绑定了「Armament 指挥台」预设的 DSH 会话中，给出**已获授权**的目标、scope、测试目标与限制。
 2. Router 会自动按顺序调用：
    - `armament_project_create`：为当前对话创建独立 Armament 项目并只绑定当前会话；
-   - `armament_intent_create`：创建可被领取的初始意图（中文摘要、详细方向、验收与预算）；
-   - `armament_worker_run`（必须传 `intent_id`）：先在服务端原子占用该意图并移出待领取池，再派生 `armament-worker` 子代理执行；或在你明确要求并确认后开启 `armament_autodispatch`。
-3. Worker 子代理先用 `armament_exec` 做本地自检并调用 `armament_preflight`，再用任务上下文里的 `intent_id` + `assignment_id` 调用 `armament_attach` 绑定 Planner 派单并取得本次尝试的三头凭据（禁止自行 `armament_claim`/抢单）；之后所有 shell 命令与目标请求都走 `armament_exec`（自动走当前目标 mproxy 并注入代理/CA/租约头，不需要 `source proxy-env`，禁止 `--noproxy` / 清空代理等绕过写法），在范围内测试并用 `armament_record` 写入证据/候选发现，最后用 `armament_finish` 结构化收尾。已派单 Worker 异常/取消/失联/attach 超时会进入隔离（quarantined），不会自动回待领取池；确认旧 Worker 停止后由 Planner 调用 `armament_assignment_requeue(intent_id, reason, confirm=true)` 显式重派。
+   - `armament_intent_create`：创建可被领取的初始意图（中文摘要、详细方向与验收）；
+   - `armament_worker_run`（必须传 `intent_id`）：先在服务端原子占用该意图并移出待领取池，再派生 `armament-worker` 子代理执行；自动派单默认开启，仅当用户明确要求关闭时才调用 `armament_autodispatch(action="disable")` 永久关闭。
+3. Worker 子代理先用 `armament_exec` 做本地自检并调用 `armament_preflight`，再用任务上下文里的 `intent_id` + `assignment_id` 调用 `armament_attach` 绑定 Planner 派单（禁止自行 `armament_claim`/抢单）；之后所有 shell 命令与目标请求都经 `armament_exec` 直接发包（默认按全局代理池走代理出口，`proxy="direct"` 可直连），在范围内测试并用 `armament_record` 写入证据/候选发现，觉得可能无法继续突破时用 `armament_ask_continue` 请求用户决定，最后用 `armament_finish` 结构化收尾。已派单 Worker 异常/取消/失联/attach 超时会进入隔离（quarantined），不会自动回待领取池；确认旧 Worker 停止后由 Planner 调用 `armament_assignment_requeue(intent_id, reason, confirm=true)` 显式重派。
 4. Router 用 `armament_finding_record` / `armament_finding_verify` 登记与独立复核发现（按 DSH 漏洞标准补齐 entry / controllability / sink 三段证据）；需要自定义本项目标准时，用 `armament_standard` 校验/设置/重置；Worker 收尾后自动派单会唤醒 Router 复核并派发下一批待领取意图。
 5. 在会话「Armament」页签或本地仪表盘（默认 `http://127.0.0.1:8799`）查看实时态势。
 
@@ -121,10 +121,10 @@ pwsh -NoProfile -File .\scripts\install-portable-runtime.ps1
 ## 可视化控制台
 
 - **页签位置**：DSH 会话内「Armament」页签，由 `client.js` 注册到 `conversation.view` 插槽。
-- **展示内容**：当前绑定项目、项目状态与更新时间、DSH Worker 运行状态、今日 DSH 测试记录（可点击查看事件详情）、意图队列、确认发现详情、当前生效漏洞标准、覆盖度与盲区、近期时间线、自动派单状态。
-- **流量录制只读状态**：控制条显示只读徽标「流量录制 开/关 · :端口」，悬停可看空闲自动停止阈值、当前活跃原因（在途执行/浏览器会话）与最近活动时间；不提供界面写开关。
-- **只读原则**：页签不提供直接写操作；追加预算、暂停意图、增加 Worker、提醒 Planner、修改任务书等通过对话中的 `armament_action` 并经 DSH 原生确认弹窗执行。
-- **本地仪表盘**：插件默认自动探测/复用或拉起内置仪表盘，仅监听 `127.0.0.1`；退出 DSH 时只停止插件自己拉起的子进程，不会杀掉外部已有仪表盘。仪表盘后台线程兜底空闲自动停 mproxy 并写 `inventory/proxy-logs/idle-stop.jsonl` 审计记录，退出时尽力收尾全部运行中的录制器。
+- **展示内容**：当前绑定项目、项目状态与更新时间、DSH Worker 运行状态、今日 DSH 测试记录（可点击查看事件详情）、意图队列、全局代理池（增删改/测试/设默认含直连）、确认发现详情、当前生效漏洞标准、近期时间线；AI 请求继续时弹出「继续执行 / 换方向 / 停止」确认框。
+- **已移除的噪音显示**：配额/预算、覆盖率与盲区、流量录制徽标、Planner 提醒相关面板项；后台仍照常执行自动派单，但不在面板提醒。
+- **面板交互**：代理池管理和继续确认在面板内直接完成；其余控制动作（暂停意图、增加 Worker、修改任务书等）仍通过对话中的 `armament_action` 经原生确认弹窗执行，确认后直接生效并写审计。
+- **本地仪表盘**：插件默认自动探测/复用或拉起内置仪表盘，仅监听 `127.0.0.1`；退出 DSH 时只停止插件自己拉起的子进程，不会杀掉外部已有仪表盘。
 
 ---
 
@@ -160,10 +160,11 @@ pwsh -NoProfile -File .\scripts\install-portable-runtime.ps1
    dsh-armament Host 服务（index.js / service.js）
           ├─ /api/armament/* 回环桥接（认证、白名单快照、控制动作审批）
           ├─ armament_exec（portable_exec.js / portable_runtime.js）
-          │      → 便携 POSIX bash + 进程内 mproxy 代理/CA/租约头注入
+          │      → 便携 POSIX bash + 直接发包（按全局代理池注入 HTTP(S)_PROXY / NO_PROXY）
+          ├─ proxy_pool.js      → 全局共享代理池（默认出口/直连切换、连通性测试）
           ├─ dashboard_host.js → 内置 Python 仪表盘 127.0.0.1:8799
-          │      └─ capture/idle_stop.py 空闲自动停 mproxy + 只读录制状态
-          ├─ autodispatch.js   → DSH Schedule 条件唤醒 Router
+          │      └─ 只读态势快照（无流量录制、无 mproxy 看门狗）
+          ├─ autodispatch.js   → DSH Schedule 条件唤醒 Router（默认开启）
           └─ updater.js        → GitHub commit SHA 解析（API/限流回退）、校验、备份与一键更新
           ▼
    Armament 框架运行时（单包内置：项目 / 意图 / 证据 / 发现 / 覆盖度 / 约束与采集）
@@ -201,7 +202,7 @@ pwsh -NoProfile -File .\scripts\install-portable-runtime.ps1
     # updateCheckTtlMs: 21600000    # 版本检查缓存 6 小时
 ```
 
-环境变量覆盖：`ARMAMENT_PYTHON`、`ARMAMENT_FRAMEWORK_DIR`、`ARMAMENT_WORKSPACE`、`ARMAMENT_HOME`、`ARMAMENT_DASHBOARD_URL`、`ARMAMENT_GITHUB_TOKEN`（或 `GITHUB_TOKEN` / `GH_TOKEN`）、`ARMAMENT_GIT`、`ARMAMENT_TAR`；mproxy 空闲自动停：`APF_MPROXY_IDLE_STOP_SEC`（默认 `600` 秒，`0/off` 关闭）、`APF_MPROXY_IDLE_CHECK_SEC`（默认 `60` 秒，最小 `1`）。
+环境变量覆盖：`ARMAMENT_PYTHON`、`ARMAMENT_FRAMEWORK_DIR`、`ARMAMENT_WORKSPACE`、`ARMAMENT_HOME`、`ARMAMENT_DASHBOARD_URL`、`ARMAMENT_GITHUB_TOKEN`（或 `GITHUB_TOKEN` / `GH_TOKEN`）、`ARMAMENT_GIT`、`ARMAMENT_TAR`。`armament_exec` 会按全局代理池注入/清理代理环境变量，Worker 不需要手动 `source` 任何代理脚本。
 
 ---
 
@@ -212,16 +213,16 @@ Armament-dsh/
 ├── package.json              # DSH 单包定义（插件 + 内置框架文件白名单）
 ├── index.js                  # DSH Host 插件：/api/armament/* 路由、服务注册
 ├── service.js                # 桥接服务：目标/会话/工具/控制动作/快照裁剪/任务执行
-├── portable_exec.js          # armament_exec 执行器：便携 bash、代理/CA/租约注入
-├── portable_runtime.js       # 便携运行时发现、curlrc 与 Python sitecustomize 生成
+├── portable_exec.js          # armament_exec 执行器：便携 bash、代理 env 注入、直接发包
+├── proxy_pool.js             # 全局共享代理池（默认出口/直连/测试）
+├── portable_runtime.js       # 便携运行时发现与 curlrc（无 mitmproxy 依赖）
 ├── dashboard_host.js         # 内置仪表盘托管：Python 发现与进程生命周期
 ├── updater.js                # 版本检查（commit SHA 钉死/回退）、下载校验、备份与一键更新
-├── autodispatch.js           # 宿主侧条件自动派单（DSH Schedule）
+├── autodispatch.js           # 宿主侧条件自动派单（DSH Schedule，默认开启）
 ├── tools.js                  # Router / Worker 工具注册与提示词
 ├── worker_prompt.js          # Worker 提示词单一事实源
-├── client.js                 # 会话「Armament」页签与面板视图
+├── client.js                 # 会话「Armament」页签与面板视图（代理池、继续确认弹窗）
 ├── cordis.patch.yml          # 插件 bundle 配置与 Agent 预设
-├── capture/idle_stop.py      # mproxy 空闲自动停判定、审计与批量收尾
 ├── scripts/                  # sync-version / build_prompts / install-portable-runtime.ps1 等
 ├── docs/                     # DSH_PLUGIN.md / PORTABLE.md / PROMPT_MAP.md 等
 ├── body.py / dashboard/ ...  # 单包内置的 Armament Python 运行时
@@ -235,7 +236,7 @@ Armament-dsh/
 ## 校验
 
 ```powershell
-node --check index.js; node --check service.js; node --check updater.js; node --check dashboard_host.js; node --check autodispatch.js; node --check outbound_policy.js; node --check tools.js; node --check client.js
+node --check index.js; node --check service.js; node --check updater.js; node --check dashboard_host.js; node --check autodispatch.js; node --check proxy_pool.js; node --check tools.js; node --check client.js
 npm pack --dry-run --json    # 确认包内只有运行文件与文档，不含 tests/eval/缓存
 ```
 
@@ -244,8 +245,8 @@ npm pack --dry-run --json    # 确认包内只有运行文件与文档，不含 
 ## 安全边界与使用红线
 
 - **仅限授权目标**：只对用户明确授权且写入 `scope.hosts` 的精确 `host:port` 行动；不猜子域、不扩 CIDR、不跟跨 host 302。
-- **默认只读、显式放行写操作**：目标初始化默认只允许 GET/HEAD/OPTIONS；写/上传/状态变更与扩大 hosts/方法需要有效 Scope Grant 授权（人工确认后签发一次性 `actionRef`）。
-- **出站统一走 mproxy**：Worker 所有目标流量经 `armament_exec` 注入的进程内代理；默认不改系统代理/PAC/证书，mproxy 空闲自动停且退出收尾，不残留常驻代理进程。
+- **默认只读、显式放行写操作**：目标初始化默认只允许 GET/HEAD/OPTIONS；写/上传/状态变更与扩大 hosts/方法必须经人工确认（工具原生确认弹窗或面板弹窗），确认后直接执行并记入审计日志。
+- **出站直接发包 + 全局代理池**：Worker 所有目标请求经 `armament_exec` 发出的进程环境变量决定出口：默认走代理池中设为默认的代理，可显式 `proxy="direct"` 直连；代理池全局共享，不依赖 mproxy 流量录制或网络层硬拦截。
 - **证据门槛**：候选发现需经证据与独立复核才能成为确认发现；401/403/500、静态无泄露、本地闸门 403 不计为漏洞。
 - **本地回环**：仪表盘只监听 `127.0.0.1`；桥接路由要求已认证 peer；控制动作必须经 DSH 原生确认。
 - **不代签批准**：AI 不能代替用户签署授权或关闭目标；`close=true` 仅表示当前打法走完。

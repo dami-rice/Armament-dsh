@@ -1,4 +1,3 @@
 # Armament 运行依赖兼容区间（精确锁定见 requirements-lock.txt）
 # 可选加速/扩展依赖请在需要时单独安装，不要默认拉起重型框架。
 PyYAML>=6.0.3,<7
-mitmproxy>=12.3.1,<13

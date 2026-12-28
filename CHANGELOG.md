@@ -1,3 +1,12 @@
+## DSH 插件 0.9.0：减法重构——移除 mproxy/流量录制，新增全局代理池与 AI 继续确认（2026-12-28）
+
+- **移除 mproxy 与流量录制链路**：删除 `capture/`、`capture.py`、`outbound_policy.js`、`worker_guidance.js`、`skills/_shared/http_lease.py`，去除自动启动、租约头、CA 注入、网络层硬拦截与 outbound 钩子；`requirements.txt` 与便携运行时安装检查不再包含 mitmproxy。`armament_exec` 改为直接在便携 bash 中发包，按代理池解析结果注入代理环境变量，直连时设置 `NO_PROXY=*` 并清空宿主代理；输出/日志中的代理凭据自动脱敏。
+- **全局代理池**：新增 `proxy_pool.js` 与 `<dataDir>/proxy-pool.json`（`default_id` 为代理 id 或 `direct`），支持 http/https/socks5/socks5h/socks4；默认走默认代理，Worker 可显式 `proxy="direct"` 直连。插件面板新增代理池卡片（添加/编辑/删除/测试/设为默认/默认直连），路由 `POST /api/armament/proxy-pool`。
+- **AI 主动继续确认**：新增 `armament_ask_continue` 工具、`pending_continue` 快照字段与 `POST /api/armament/continue`，面板弹窗展示 actor/reason/progress/target，用户可选「继续执行 / 换方向 / 停止」；超时或插件退出默认停止。
+- **控制面与面板减法**：面板移除配额/预算、覆盖率/盲区、流量录制徽标与 Planner 提醒；保留 blockers（过滤 Planner 项）；`Scope Grant`/`actionRef` 简化为人工确认 + scope 记录 + 审计，`/api/mission/update` 无 `confirm:true` 返回 403 `SCOPE_CHANGE_NEEDS_CONFIRM`。
+- **Planner 自动派单**：保留并默认开启，仅用户明确要求关闭时持久化 `disabled_by_user: true`，不自动重开；面板不再提醒。
+- **测试与依赖**：新增 `tests/unit/proxy_pool.test.mjs`、`tests/integration/portable_direct.integration.mjs`；重写 portable 执行/运行时/提示词/角色与审计测试；移除 mproxy/租约/guard 旧测试与依赖。Node 单元测试 60 项、剩余 Python 单测、直发 integration 与 prompt 一致性检查全部通过。
+
 ## DSH 插件 0.8.8：插件面板成为唯一日常控制入口、campaign 时间盒可选化与实时到期（2026-12-25）
 
 - **DSH 新建项目默认不再自动挂 120 分钟硬时间盒**：`service.js::createProject` 调用 `mission bootstrap` 时追加 `--no-campaign`；需要时间盒时在插件面板显式启用（`campaign_start`），避免没有常驻 ticker 的 DSH 宿主里 Worker 在时间盒到点后被 `CAMPAIGN_PAUSED_TIME` 静默闷杀。

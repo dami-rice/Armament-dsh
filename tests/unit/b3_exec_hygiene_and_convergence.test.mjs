@@ -129,26 +129,6 @@ test('3-6-node-e: 控制项——无 -q 的裸 curl 在 armament_exec 中只加�
   assert.notEqual(hits[0]?.headers['user-agent'], 'POISON-HOME-CURLRC', '裸 curl 读取了 HOME/.curlrc 的 user-agent！')
 })
 
-test('3-7-node-a: buildExecEnv 设置 APF_HTTP_LEASE_DIR 指向 skills/_shared，供 sitecustomize 复用 http_lease', () => {
-  const env = buildExecEnv({
-    env: {},
-    platform: 'win32',
-    runtime: getRuntime(),
-    proxyUrl: 'http://127.0.0.1:18998',
-    caCert: '',
-    headers: { 'X-APF-Intent': 'i-1' },
-    workDir: REPO_ROOT,
-    targetRoot: REPO_ROOT,
-    frameworkDir: REPO_ROOT,
-    curlDir: REPO_ROOT,
-    pylibDir: REPO_ROOT,
-  })
-  const leaseDir = String(env.APF_HTTP_LEASE_DIR || '')
-  assert.ok(leaseDir, 'buildExecEnv 必须导出 APF_HTTP_LEASE_DIR 环境变量（指向 <frameworkDir>/skills/_shared）')
-  assert.match(leaseDir.replace(/\//g, '\\'), /skills\\_shared$/i, `APF_HTTP_LEASE_DIR 必须以 skills\\_shared 结尾，实得 ${leaseDir}`)
-  assert.equal(resolve(leaseDir).toLowerCase(), resolve(join(REPO_ROOT, 'skills', '_shared')).toLowerCase(), `APF_HTTP_LEASE_DIR 应指向当前插件 frameworkDir：${leaseDir}`)
-})
-
 test('3-6-docs: OUTBOUND_ACCOUNTING / PORTABLE / PROMPT_MAP / CHANGELOG 同步 B3 新口径与单源', () => {
   const readDoc = (rel) => {
     const p = resolve(REPO_ROOT, rel)

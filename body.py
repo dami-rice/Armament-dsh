@@ -443,22 +443,8 @@ def _normalize_global_options(tokens):
 
 
 def _maybe_autostart_capture(target):
-    """技能进入真实目标（共享库内）时自动拉起 mproxy 旁路；失败静默不影响主流程。"""
-    try:
-        if str(os.environ.get("APF_NO_CAPTURE_AUTOSTART") or "").strip().lower() in ("1", "true", "yes", "on"):
-            return {"ok": False, "skipped": "APF_NO_CAPTURE_AUTOSTART"}
-        t = Path(target).resolve()
-        if not (t / "target.json").exists():
-            return {"ok": False, "skipped": "TARGET_NOT_READY"}
-        try:
-            t.relative_to(Path(runtime_env.library_root()).resolve())
-        except Exception:
-            return {"ok": False, "skipped": "OUTSIDE_LIBRARY"}
-        from capture import autostart
-        out = autostart.ensure(t, install_system=False)
-        return out if isinstance(out, dict) else {"ok": True}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+    """流量录制已移除（直接发包）：保留空操作兼容旧调用。"""
+    return {"ok": True, "skipped": "capture_removed"}
 
 
 def main():
@@ -1987,12 +1973,7 @@ def main():
                     sidecar_allow_fake=bool(getattr(args, "sidecar_allow_fake", False)),
                     objective=str(getattr(args, "objective", "") or ""),
                     brief=bool(getattr(args, "brief", False)))
-                # bootstrap 可能刚刚写入 target.json/scope.json；入口处的自动拉起早于
-                # target 就绪会直接跳过，因此成功后必须再触发一次，确保新项目立即有
-                # mproxy 与 inventory/proxy-logs/proxy-env.ps1。
-                if isinstance(res, dict) and res.get("ok"):
-                    _cap = _maybe_autostart_capture(args.target)
-                    res["capture_autostart"] = _cap or {}
+                # bootstrap 成功后 target.json/scope.json 已就绪；流量录制已移除，无需额外拉起。
                 return _print(res, 0 if res.get("ok") else 3)
             if args.mission_cmd == "budget":
                 if int(getattr(args, "budget_set", 0) or 0) > 0:
