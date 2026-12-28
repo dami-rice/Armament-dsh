@@ -1,3 +1,8 @@
+## DSH 插件 0.9.1：修复 Worker spawn 阶段常量重赋值崩溃（2026-12-28）
+
+- **修复 `Assignment to constant variable`**：`tools.js::armament_worker_run` 中 `targetName` 原为 `const`，在 `/api/dsh/assign` 成功返回规范化目标名后执行 `targetName = String(assigned.target)` 时抛出 `TypeError: Assignment to constant variable`，导致意图已被原子占用、Worker 却未 spawn，7 个意图卡在运行中且自动派单持续空转。现改为 `let`，并在返回 `assigned.target` 与本地预解析目标不同的场景下正常继续 spawn。
+- **回归测试**：新增 `tests/unit/worker_run_spawn.test.mjs`，模拟 assign 返回不同于预解析的 canonical target，验证 `armament_worker_run` 能走到 `startActivation`、绑定 childId 并返回派发成功；Node 单元测试 61/61 通过。
+
 ## DSH 插件 0.9.0：减法重构——移除 mproxy/流量录制，新增全局代理池与 AI 继续确认（2026-12-28）
 
 - **移除 mproxy 与流量录制链路**：删除 `capture/`、`capture.py`、`outbound_policy.js`、`worker_guidance.js`、`skills/_shared/http_lease.py`，去除自动启动、租约头、CA 注入、网络层硬拦截与 outbound 钩子；`requirements.txt` 与便携运行时安装检查不再包含 mitmproxy。`armament_exec` 改为直接在便携 bash 中发包，按代理池解析结果注入代理环境变量，直连时设置 `NO_PROXY=*` 并清空宿主代理；输出/日志中的代理凭据自动脱敏。
