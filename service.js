@@ -1845,6 +1845,13 @@ export class ArmamentService {
     if (!fresh && this._targetsCache.value && now - this._targetsCache.at < Math.max(this.cacheMs, 2500)) {
       return this._targetsCache.value
     }
+    if (fresh) {
+      // 必须绕过仪表盘 5s TTL 头缓存，且不复用旧的非 fresh in-flight 请求：
+      // project_create 的校验发生在子进程刚写完工作区之后，不能读到初始化中的旧列表。
+      const result = await this._requestJson('/api/targets?fresh=1').then(normalizeTargets)
+      this._targetsCache = { at: Date.now(), value: result }
+      return result
+    }
     if (!this._inflightTargets) {
       this._inflightTargets = this._requestJson('/api/targets')
         .then(normalizeTargets)

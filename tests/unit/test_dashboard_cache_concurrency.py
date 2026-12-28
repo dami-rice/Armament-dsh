@@ -105,6 +105,21 @@ class DashboardCacheConcurrencyTests(unittest.TestCase):
         srv._get_targets_cached()
         self.assertEqual(len(calls), 3, "targets 缓存超过 TTL 应重新扫描")
 
+    def test_get_targets_fresh_bypasses_ttl_cache(self):
+        calls = []
+        srv._list_targets = lambda include_stats=True: (
+            calls.append(include_stats) or [{"name": "new-%d" % len(calls)}]
+        )
+        first = srv._get_targets_cached()
+        self.assertEqual(first[0]["name"], "new-1")
+        # TTL 内普通读取仍命中缓存
+        self.assertEqual(srv._get_targets_cached()[0]["name"], "new-1")
+        # 显式 fresh 必须绕过 TTL 缓存重新扫描并回填缓存
+        fresh = srv._get_targets_fresh()
+        self.assertEqual(fresh[0]["name"], "new-2")
+        self.assertEqual(srv._get_targets_cached()[0]["name"], "new-2")
+        self.assertEqual(len(calls), 2, "fresh 扫描应立即看到刚创建的项目")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -430,6 +430,20 @@ def _get_targets_cached(max_age: float = _TARGETS_CACHE_TTL):
         return items
 
 
+def _get_targets_fresh():
+    """跳过 /api/targets 的 5 秒 TTL 缓存，直接重扫工作区并回填缓存。
+
+    project_create 走子进程直写工作区，无法触发仪表盘进程内的
+    _invalidate_caches(include_targets=True)，因此其创建后校验必须用
+    fresh=1 绕过缓存，否则可能读到初始化前/初始化中的旧列表。
+    """
+    items = _list_targets(include_stats=True)
+    with _CACHE_LOCK:
+        gen = _TARGETS_GEN
+        _TARGETS_CACHE.update({"at": time.monotonic(), "items": items, "gen": gen})
+    return items
+
+
 _FP_DROP_KEYS = {
     "generated_at",
     "heartbeat_age_sec",
@@ -678,7 +692,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/auth/check":
             return self._json({"ok": True, "auth_protocol": AUTH_PROTOCOL, "role": role})
         if path == "/api/targets":
-            return self._api_targets()
+            return self._api_targets(qs)
         if path == "/api/snapshot":
             return self._api_snapshot(qs)
         if path == "/api/stream":
@@ -1276,9 +1290,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return "", "没有可用的 target"
         return self._resolve_target_path(requested)
 
-    def _api_targets(self):
+    def _api_targets(self, qs=None):
         try:
-            items = _get_targets_cached()
+            fresh_raw = str((qs or {}).get("fresh", [""])[0] or "").strip().lower()
+            fresh = fresh_raw in ("1", "true", "yes", "on")
+            items = _get_targets_fresh() if fresh else _get_targets_cached()
             workspace = str(_CONFIG.get("workspace") or "")
             td = _get_trash_dir()
             return self._json({

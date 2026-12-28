@@ -1,3 +1,9 @@
+## DSH 插件 0.9.8：修复项目创建后列表校验命中旧缓存导致 PROJECT_CREATE_FAILED（2026-12-28）
+
+- **根因**：仪表盘 `/api/targets` 有 5 秒 TTL 内存缓存；未绑定项目时面板每 2 秒用 `?fresh=1` 轮询一次，而 `service.targets({fresh:true})` 之前只是绕过插件自己的缓存、仍会命中仪表盘的 5 秒缓存，并且可能复用旧的 in-flight 请求。`armament_project_create` 在 `target.py init` 刚写完 `target.json` 后立即校验列表时，容易读到初始化中途（目录已建但 `target.json` 未写完）被轮询缓存下来的旧列表，从而稳定报“项目已初始化但未出现在 Armament 项目列表中”。
+- **修复**：仪表盘 `/api/targets` 支持 `fresh=1/true/yes/on`，走新增的 `_get_targets_fresh()` 跳过 TTL 缓存并重扫工作区回填缓存；插件 `targets({fresh:true})` 改请求 `/api/targets?fresh=1` 且不复用旧的非 fresh `_inflightTargets`。
+- **测试**：新增 `tests/unit/targets_fresh_cache.test.mjs` 与 Python 仪表盘 fresh 缓存绕过用例。
+
 ## DSH 插件 0.9.7：AI 评级结果覆盖正式定级（2026-12-28）
 
 - **AI 评级覆盖原定级**：`state.set_finding_rubric_grade` 在写入 `rubric_grade_json` 的同时，将 AI 评级结果的 `severity` 写入 finding 的正式 `severity` / `severity_final`，并置 `severity_locked=1`，避免下次快照自动规则把 AI 定级改回去。
