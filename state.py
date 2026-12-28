@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT))
 import target_paths  # noqa: E402
 
 SCHEMA = "state/v4"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 STATUSES = ("confirmed", "ruled_out", "open_proof_gap")
 
 
@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS findings (
   affected_points_json TEXT DEFAULT '[]',
   reportable INTEGER DEFAULT 0,
   note TEXT DEFAULT '',
+  rubric_grade_json TEXT DEFAULT '',
   updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS checkpoints (
@@ -312,7 +313,8 @@ def _migrate(conn):
                      ("method", "TEXT DEFAULT ''"),
                      ("endpoint", "TEXT DEFAULT ''"),
                      ("param", "TEXT DEFAULT ''"),
-                     ("affected_points_json", "TEXT DEFAULT '[]'")):
+                     ("affected_points_json", "TEXT DEFAULT '[]'"),
+                     ("rubric_grade_json", "TEXT DEFAULT ''")):
         if col not in cols:
             conn.execute("ALTER TABLE findings ADD COLUMN %s %s" % (col, ddl))
     icols = {r[1] for r in conn.execute("PRAGMA table_info(intents)").fetchall()}
@@ -529,6 +531,27 @@ def set_finding_gate(target, finding_id, gate_json):
         conn.commit()
     finally:
         conn.close()
+
+
+def set_finding_rubric_grade(target, finding_id, grade):
+    """写入 AI 评分手册评级结果（仅参考，不修改 severity_final/severity）。"""
+    if not isinstance(grade, dict):
+        raise ValueError("评级结果必须是 JSON 对象")
+    payload = json.dumps(grade, ensure_ascii=False, separators=(",", ":"))
+    if len(payload.encode("utf-8")) > 20000:
+        raise ValueError("评级结果超过 20KB 限制")
+    conn = connect(target)
+    try:
+        row = conn.execute("SELECT id FROM findings WHERE id=?", (finding_id,)).fetchone()
+        if row is None:
+            raise ValueError("finding 不存在: %s" % finding_id)
+        conn.execute(
+            "UPDATE findings SET rubric_grade_json=?, updated_at=? WHERE id=?",
+            (payload, now(), finding_id))
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "id": finding_id, "rubric_grade": grade}
 
 
 def set_finding_status(target, finding_id, status, note=None):

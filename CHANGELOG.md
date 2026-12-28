@@ -1,3 +1,12 @@
+## DSH 插件 0.9.4：评分手册与 DSH AI 评级（2026-12-28）
+
+- **本地评分手册库**：新增 `rubric_store.js`，手册保存在 `<dataDir>/rubrics.json`（仅本机数据目录，不随 git 仓库或 npm 包分发；EDUSRC 手册只在本机预置）。支持列表、新建、编辑、复制、删除、导入/导出 JSON、设为默认；内置数据模型 `code/title/criteria/score_min/score_max/severity/notes` 与 `scoring_mode`（`single` 单选最高适用，`multi` 多选累加）。
+- **插件面板评分手册管理**：面板新增「评分手册」卡片，可查看默认手册与条目、新建/编辑条目、粘贴或选择 JSON 文件导入、导出当前 JSON、复制/删除/设为默认；EMPTY 状态提示用户导入或新建。路由 `GET/POST /api/armament/rubrics`。
+- **AI 评级（DSH 自身模型）**：新增 `llm_grader.js`，面板对单条 finding 点击「AI 评级」调用 `POST /api/armament/grade`；优先使用 DSH 共享辅助模型（`ctx.get('auxiliaryModel').resolve`），否则回退 DSH 已配置模型目录，不新增任何插件级 LLM/API Key 配置。一次性隔离上下文只喂当前手册 + finding 事实与目标白名单内证据片段，要求只输出 JSON。
+- **严格校验与参考落库**：服务端 fail-closed 校验：未知 code 拒绝、重复 code 拒绝、分数必须在 `score_min..score_max`、单选模式最多命中 1 条（EDUSRC 场景杜绝通用条目与 PII 阶梯重复累加）、`total_score` 与命中分数之和一致、`severity` 与命中最高严重度一致；校验通过后写入 `state.db findings.rubric_grade_json`（schema v6，自动补列），仅作参考展示，绝不覆盖 `severity`/`severity_final`。
+- **快照透传**：`dashboard/dal.py`/`v2.py`/`service.js` 将 `rubric_grade` 带入快照，面板漏洞详情展示命中条目、分数、依据、模型与时间。
+- **测试**：新增 `tests/unit/rubric_ai_grade.test.mjs` 覆盖手册 CRUD/导入校验、单选/多选严格校验、DSH 辅助模型调用与不可用错误。
+
 ## DSH 插件 0.9.3：租约签名密钥跨重启持久化（2026-12-28）
 
 - 修复 DSH 重启后随机生成新 `leaseKey` 导致旧 intent 的 `lease_sig` 校验失败、无法 requeue/assign 的问题。

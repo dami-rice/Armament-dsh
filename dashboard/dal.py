@@ -127,6 +127,22 @@ def _parse_list(value):
     return []
 
 
+def _parse_rubric_grade(value):
+    """AI 评分手册评级结果（只读展示字段；仅作参考）。"""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            out = json.loads(text)
+            return out if isinstance(out, dict) else None
+        except Exception:
+            return None
+    return None
+
+
 def _parse_ts(value) -> float:
     if value is None or value == "":
         return _UNKNOWN_TS
@@ -604,7 +620,8 @@ def _collect_findings(target: Path, warnings, degraded):
                 if str(db_row.get("id") or "") != fid:
                     continue
                 for k in ("summary", "endpoint", "param", "category",
-                          "severity", "title", "evidence", "gate_json", "note"):
+                          "severity", "title", "evidence", "gate_json", "note",
+                          "rubric_grade_json"):
                     if not db_row.get(k) and row.get(k):
                         db_row[k] = row[k]
                 break
@@ -714,6 +731,7 @@ def _collect_findings(target: Path, warnings, degraded):
             "missing_segments": [str(x) for x in _parse_list(missing)],
             "reportable_reasons": [_short(x, 220) for x in _parse_list(reasons)[:8]],
             "missing_fix": _short(f.get("missing_fix") or gate.get("missing_fix") or "", 300),
+            "rubric_grade": _parse_rubric_grade(f.get("rubric_grade_json")),
             "source": str(f.get("_source") or ("state.db" if db_ok else "findings.json")),
             "updated_at": str(f.get("updated_at") or ""),
         })

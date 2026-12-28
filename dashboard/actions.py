@@ -1009,3 +1009,22 @@ def dsh_finish(target, intent_id, agent, state="done", verdict="", reason="",
         "evidence_refs": refs,
         "blocked_downstream": out.get("blocked_downstream") or [],
     }
+
+def dsh_finding_grade(target, finding_id, grade):
+    """保存 AI 评分手册评级结果（仅参考，不覆盖正式严重等级）。"""
+    target = str(target)
+    fid = str(finding_id or "").strip()
+    if not fid:
+        raise ValueError("缺少 finding_id")
+    if not isinstance(grade, dict):
+        raise ValueError("grade 必须是 JSON 对象")
+    import state
+    out = state.set_finding_rubric_grade(target, fid, grade)
+    _audit(target, "dsh_finding_grade", {
+        "finding_id": fid,
+        "rubric_id": str(grade.get("rubric_id") or ""),
+        "severity": str(grade.get("severity") or ""),
+        "total_score": grade.get("total_score"),
+        "matched": [str((m or {}).get("code") or "") for m in (grade.get("matched") or []) if isinstance(m, dict)],
+    })
+    return {"schema": "dashboard-dsh-finding-grade/v1", **out}

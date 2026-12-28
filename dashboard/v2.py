@@ -817,6 +817,7 @@ def build_v2(target, snap=None):
             "reportable_reasons": list(f.get("reportable_reasons") or []),
             "evidence_count": dal._as_int(f.get("evidence_count")),
             "evidence_paths": list(f.get("evidence_paths") or [])[:8],
+            "rubric_grade": f.get("rubric_grade") if isinstance(f.get("rubric_grade"), dict) else None,
             "time": _hhmm(f.get("updated_at")),
             "updated_at": str(f.get("updated_at") or ""),
         })

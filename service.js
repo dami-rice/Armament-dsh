@@ -12,13 +12,14 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import net from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 
 import { DashboardHost, DashboardHostError, PACKAGE_ROOT, defaultArmamentDataDir, resolvePython } from './dashboard_host.js'
 import { executePortableScript, inspectPortableRuntime, killPortableProcessTreeSync, PortableExecError } from './portable_exec.js'
 import { DIRECT_ID, ProxyPool } from './proxy_pool.js'
+import { RubricStore } from './rubric_store.js'
 import { normalizeScope as normalizeScopeV4 } from './scope_v4.js'
 
 const execFileAsync = promisify(execFile)
@@ -415,6 +416,7 @@ export function normalizeSnapshot(snap, meta = {}) {
       missing_segments: arr(item.missing_segments).slice(0, 8).map(x => text(x, 400)).filter(Boolean),
       missing_fix: text(item.missing_fix, 1200),
       reportable_reasons: arr(item.reportable_reasons).slice(0, 8).map(x => text(x, 400)).filter(Boolean),
+      rubric_grade: item.rubric_grade && typeof item.rubric_grade === 'object' && !Array.isArray(item.rubric_grade) ? item.rubric_grade : null,
       time: text(item.time, 40),
       updated_at: text(item.updated_at, 40),
     }
@@ -912,6 +914,8 @@ export class ArmamentService {
     this._targetsCache = { at: 0, value: undefined }
     this._snapshotCache = new Map()
     this.proxyPool = new ProxyPool(options.proxyPoolFile || join(this.dataDir, 'proxy-pool.json'))
+    this.rubrics = options.rubrics || new RubricStore(options.rubricsFile || join(this.dataDir, 'rubrics.json'))
+    this.llmGrader = options.llmGrader || null
     this._continueRequests = new Map()
     this._continueWaiters = new Map()
     this._channels = {}
@@ -2801,6 +2805,165 @@ export class ArmamentService {
       return { ok: true, proxy: await this.proxyPool.test(id), pool: await this.proxyPool.snapshot() }
     } catch (error) {
       throw new BridgeError('PROXY_INVALID', String(error?.message || error), 400)
+    }
+  }
+
+  async _rubricCall(fn) {
+    try {
+      return await fn()
+    } catch (error) {
+      if (error instanceof BridgeError) throw error
+      if (error && typeof error.code === 'string' && typeof error.status === 'number') {
+        throw new BridgeError(error.code, String(error.message || error), error.status)
+      }
+      throw error
+    }
+  }
+
+  async rubricSnapshot() {
+    return { ok: true, ...(await this._rubricCall(() => this.rubrics.snapshot())) }
+  }
+
+  async rubricGet(id) {
+    const rid = text(id, 80).trim()
+    if (!rid) throw new BridgeError('INVALID_PARAMS', '缺少手册 id', 400)
+    const rubric = await this._rubricCall(() => this.rubrics.getRubric(rid))
+    if (!rubric) throw new BridgeError('RUBRIC_NOT_FOUND', `找不到评分手册：${rid}`, 404)
+    return { ok: true, rubric }
+  }
+
+  async rubricCreate(input) {
+    return { ...(await this._rubricCall(() => this.rubrics.create(input))) }
+  }
+
+  async rubricUpdate(id, patch) {
+    const rid = text(id, 80).trim()
+    if (!rid) throw new BridgeError('INVALID_PARAMS', '缺少手册 id', 400)
+    return { ...(await this._rubricCall(() => this.rubrics.update(rid, patch))) }
+  }
+
+  async rubricDelete(id) {
+    const rid = text(id, 80).trim()
+    if (!rid) throw new BridgeError('INVALID_PARAMS', '缺少手册 id', 400)
+    return { ...(await this._rubricCall(() => this.rubrics.remove(rid))) }
+  }
+
+  async rubricDuplicate(id) {
+    const rid = text(id, 80).trim()
+    if (!rid) throw new BridgeError('INVALID_PARAMS', '缺少手册 id', 400)
+    return { ...(await this._rubricCall(() => this.rubrics.duplicate(rid))) }
+  }
+
+  async rubricSetDefault(id) {
+    return { ...(await this._rubricCall(() => this.rubrics.setDefault(text(id, 80).trim()))) }
+  }
+
+  async rubricImport(input, opts = {}) {
+    return { ...(await this._rubricCall(() => this.rubrics.importRubric(input, { overwrite: opts.overwrite === true }))) }
+  }
+
+  async rubricExport(id) {
+    const got = await this.rubricGet(id)
+    return { ok: true, rubric: got.rubric }
+  }
+
+  async _readEvidenceSnippets(targetPath, relPaths) {
+    const root = resolve(String(targetPath || ''))
+    const prefix = root.endsWith(sep) ? root : root + sep
+    const out = []
+    const seen = new Set()
+    for (const rawRel of arr(relPaths).slice(0, 12)) {
+      const rel = text(rawRel, 500).replace(/\\/g, '/').trim()
+      if (!rel || seen.has(rel) || rel.startsWith('/') || /^[a-zA-Z]:/.test(rel) || rel.includes('..')) continue
+      const full = resolve(root, rel)
+      if (!full.startsWith(prefix)) continue
+      try {
+        const content = await readFile(full, 'utf8')
+        seen.add(rel)
+        out.push({ path: rel, content: content.slice(0, 1600) })
+        if (out.length >= 5) break
+      } catch {}
+    }
+    return out
+  }
+
+  /** 用 DSH 自身已配置的模型对单条 finding 做独立 AI 评级（仅参考，不覆盖正式等级）。 */
+  async gradeFinding({ target = '', findingId = '', rubricId = '', sessionId = '' } = {}) {
+    this.ensureWritable()
+    const fid = text(findingId, 160).trim()
+    if (!fid) throw new BridgeError('INVALID_PARAMS', '缺少 finding_id', 400)
+    if (!this.llmGrader || typeof this.llmGrader.grade !== 'function') {
+      throw new BridgeError('DSH_LLM_UNAVAILABLE', 'DSH 宿主模型服务不可用，无法执行 AI 评级。', 503)
+    }
+    const sid = text(sessionId, 200).trim()
+    const resolved = await this.resolveCallerTarget(target, { sessionId: sid })
+    const raw = obj(await this._requestJson(`/api/snapshot?t=${encodeURIComponent(resolved.path)}`, {
+      timeoutMs: Math.max(this.timeoutMs, 30000),
+    }))
+    const findingRaw = arr(raw.findings).map(obj).find(f => text(f.id, 160) === fid)
+    if (!findingRaw) {
+      throw new BridgeError('FINDING_NOT_FOUND', `当前项目快照中找不到发现：${fid}`, 404)
+    }
+    const rid = text(rubricId, 80).trim()
+    const rubric = await this._rubricCall(async () => {
+      if (rid) {
+        const r = await this.rubrics.getRubric(rid)
+        if (!r) throw new BridgeError('RUBRIC_NOT_FOUND', `找不到评分手册：${rid}`, 404)
+        return r
+      }
+      return await this.rubrics.getDefaultRubric()
+    })
+    if (!rubric) {
+      throw new BridgeError('RUBRIC_NOT_CONFIGURED', '尚未配置默认评分手册；请先在面板「评分手册」中导入或新建手册并设为默认。', 400)
+    }
+    const evidenceSnippets = await this._readEvidenceSnippets(resolved.path, findingRaw.evidence_paths)
+    const finding = {
+      id: text(findingRaw.id, 160),
+      title: text(findingRaw.title, 400),
+      summary: text(findingRaw.summary, 4000),
+      state: text(findingRaw.state ?? findingRaw.status, 40),
+      severity_final: text(findingRaw.severity_final ?? findingRaw.severity, 30),
+      severity_auto: text(findingRaw.severity_auto ?? '', 30),
+      category: text(findingRaw.category, 120),
+      cwe: text(findingRaw.cwe, 80),
+      endpoint: text(findingRaw.endpoint, 400),
+      param: text(findingRaw.param, 200),
+      conclusion: text(findingRaw.conclusion, 120),
+      grade: text(findingRaw.grade, 80),
+      reportable: bool(findingRaw.reportable),
+      reportable_reasons: arr(findingRaw.reportable_reasons).slice(0, 12).map(x => text(x, 500)).filter(Boolean),
+      missing_segments: arr(findingRaw.missing_segments).slice(0, 12).map(x => text(x, 500)).filter(Boolean),
+      missing_fix: text(findingRaw.missing_fix, 800),
+      evidence_snippets: evidenceSnippets,
+    }
+    let graded
+    try {
+      graded = await this.llmGrader.grade({ rubric, finding })
+    } catch (error) {
+      if (error instanceof BridgeError) throw error
+      if (error && typeof error.code === 'string') {
+        throw new BridgeError(error.code, String(error.message || error), Number(error.status) || 502)
+      }
+      throw error
+    }
+    const grade = obj(graded && graded.grade)
+    await this._requestJson('/api/dsh/finding_grade', {
+      method: 'POST',
+      bridge: true,
+      body: { target: resolved.path, finding_id: fid, grade },
+      timeoutMs: 15000,
+    })
+    this._snapshotCache.delete(resolved.path)
+    return {
+      ok: true,
+      finding_id: fid,
+      target: resolved.name,
+      rubric: {
+        id: text(rubric.id, 80),
+        name: text(rubric.name, 120),
+        scoring_mode: rubric.scoring_mode === 'multi' ? 'multi' : 'single',
+      },
+      grade,
     }
   }
   /** 便携 Worker 统一执行入口：直接发包；默认走全局代理池选定出口，也可显式 direct。 */

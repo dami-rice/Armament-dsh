@@ -8,12 +8,14 @@ import { ArmamentService, BridgeError, normalizeTargets } from './service.js'
 import { AutoDispatchManager } from './autodispatch.js'
 import { PACKAGE_ROOT, defaultArmamentDataDir } from './dashboard_host.js'
 import { PluginUpdater } from './updater.js'
+import { LlmGrader } from './llm_grader.js'
 
 export const name = 'armament'
 export const inject = ['webServer']
 
 export function apply(ctx, config = {}) {
   const dataDir = resolve(String(config.dataDir || defaultArmamentDataDir()))
+  const llmGrader = new LlmGrader({ ctx, logger: ctx.logger })
   const service = new ArmamentService({
     // 不写死外部仪表盘：未配置时由插件按需拉起内置 Armament 仪表盘（默认 8799，占用则换空闲端口）。
     dashboardUrl: config.dashboardUrl,
@@ -32,6 +34,7 @@ export function apply(ctx, config = {}) {
     pythonPath: config.pythonPath,
     projectTimeoutMs: config.projectTimeoutMs,
     attachTimeoutMs: config.attachTimeoutMs,
+    llmGrader,
     logger: ctx.logger,
   })
   const autoDispatch = new AutoDispatchManager({
@@ -389,6 +392,77 @@ export function apply(ctx, config = {}) {
       }
     },
   }, 'armament: /api/armament/proxy-pool')
+
+  // 评分手册（仅本地数据目录存储，不随 git/npm 包分发）：面板管理与导入导出入口。
+  register({
+    kind: 'exact',
+    path: '/api/armament/rubrics',
+    auth: 'required',
+    async handler(req, res) {
+      try {
+        if (req.method === 'GET' || req.method === 'HEAD') {
+          const url = new URL(req.url ?? '/', 'http://dsh.invalid')
+          const id = (url.searchParams.get('id') ?? '').trim()
+          if (id) sendJson(res, 200, await service.rubricGet(id))
+          else sendJson(res, 200, await service.rubricSnapshot())
+          return
+        }
+        if (req.method !== 'POST') {
+          res.setHeader?.('allow', 'GET, HEAD, POST')
+          sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 GET/POST' })
+          return
+        }
+        const body = await readJsonBody(req, 1024 * 1024)
+        const op = String(body.op || '').trim().toLowerCase()
+        let out
+        if (op === 'create') out = await service.rubricCreate(body.rubric || body)
+        else if (op === 'update') out = await service.rubricUpdate(String(body.id || '').trim(), body.patch || body.rubric || body)
+        else if (op === 'delete' || op === 'remove') out = await service.rubricDelete(String(body.id || '').trim())
+        else if (op === 'duplicate') out = await service.rubricDuplicate(String(body.id || '').trim())
+        else if (op === 'set_default' || op === 'default') out = await service.rubricSetDefault(String(body.id || '').trim())
+        else if (op === 'import') out = await service.rubricImport(body.rubric ?? body.data ?? body, { overwrite: body.overwrite === true })
+        else if (op === 'export') out = await service.rubricExport(String(body.id || '').trim())
+        else {
+          sendJson(res, 400, { ok: false, error: 'INVALID_OP', message: 'op 只允许 create/update/delete/duplicate/set_default/import/export' })
+          return
+        }
+        sendJson(res, 200, out)
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/rubrics')
+
+  // AI 评级：使用 DSH 宿主已配置模型独立识别，仅作参考，不覆盖正式严重等级。
+  register({
+    kind: 'exact',
+    path: '/api/armament/grade',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        res.setHeader?.('allow', 'POST')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 POST' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const findingId = String(body.finding_id || body.findingId || '').trim()
+        if (!findingId) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_PARAMS', message: '缺少 finding_id' })
+          return
+        }
+        const out = await service.gradeFinding({
+          target: String(body.target || '').trim(),
+          findingId,
+          rubricId: String(body.rubric_id || body.rubricId || '').trim(),
+          sessionId: String(body.sessionId || body.session_id || '').trim(),
+        })
+        sendJson(res, 200, out)
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/grade')
 
   // AI 继续确认弹窗回传：用户在面板选择 继续 / 换方向 / 停止。
   register({

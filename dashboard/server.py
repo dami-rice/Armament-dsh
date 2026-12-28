@@ -477,7 +477,7 @@ POST_ROUTES = ("/api/internal/actionref", "/api/grant/issue", "/api/grant/approv
                "/api/dsh/claim", "/api/dsh/assign", "/api/dsh/attach", "/api/dsh/assignment",
                "/api/dsh/heartbeat", "/api/dsh/usage",
                "/api/dsh/record", "/api/dsh/finish", "/api/dsh/release",
-               "/api/dsh/standard")
+               "/api/dsh/standard", "/api/dsh/finding_grade")
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -1204,6 +1204,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 out = actions.dsh_release(
                     target, body.get("intent_id"), body.get("agent") or "",
                     reason=body.get("reason") or "")
+            elif path == "/api/dsh/finding_grade":
+                out = actions.dsh_finding_grade(
+                    target, body.get("finding_id"), body.get("grade"))
             else:
                 return self._error_json(404, "NOT_FOUND", "unknown action path")
             _invalidate_caches()

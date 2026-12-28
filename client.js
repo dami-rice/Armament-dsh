@@ -248,6 +248,18 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
 .ds-ha-modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; padding-top: 12px; border-top: 0.5px solid var(--dsw-alias-border-l1); }
 .ds-ha-btn-ghost { height: 28px; border-radius: 8px; border: 0.5px solid var(--dsw-alias-border-l4); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 12px; padding: 0 12px; cursor: pointer; flex: none; }
 .ds-ha-btn-ghost:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.ds-ha-modal.is-rubric { width: min(880px, 100%); }
+.ds-ha-form-input, .ds-ha-form-textarea { width: 100%; box-sizing: border-box; border: 0.5px solid var(--dsw-alias-border-l4); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font: inherit; font-size: 12px; padding: 7px 9px; }
+.ds-ha-form-input:focus, .ds-ha-form-textarea:focus { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: -1px; }
+.ds-ha-form-textarea { min-height: 96px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; line-height: 1.55; }
+.ds-ha-rubric-items { margin-top: 8px; max-height: 260px; overflow: auto; padding-right: 2px; }
+.ds-ha-rubric-item { border: 0.5px solid var(--dsw-alias-border-l1); border-radius: 10px; padding: 10px; margin-top: 8px; background: var(--dsw-alias-bg-layer-2); }
+.ds-ha-rubric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.ds-ha-rubric-grid > label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.ds-ha-grade-card { margin-top: 8px; padding: 11px 13px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-2); }
+@media (max-width: 720px) {
+  .ds-ha-rubric-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .ds-ha-loading { padding: 40px 0; text-align: center; color: var(--dsw-alias-label-tertiary); }
 .ds-ha-next-action { color: var(--dsw-alias-label-tertiary); font-size: 11px; padding: 0 2px; }
 @media (max-width: 1000px) {
@@ -309,6 +321,22 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         response = await window.fetch(path, Object.assign({ credentials: 'same-origin' }, options))
       }
       return readJsonResponse(response)
+    }
+
+    function downloadJsonFile(filename, data) {
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+
+    function emptyRubricItem() {
+      return { code: '', title: '', criteria: '', score_min: 0, score_max: 0, severity: 'medium', notes: '' }
     }
 
     function pad2(value) {
@@ -506,6 +534,15 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [proxyBusy, setProxyBusy] = useState(false)
       const [proxyError, setProxyError] = useState('')
       const [proxyNotice, setProxyNotice] = useState('')
+      const [rubrics, setRubrics] = useState(null)
+      const [rubricId, setRubricId] = useState('')
+      const [rubricDetail, setRubricDetail] = useState(null)
+      const [rubricBusy, setRubricBusy] = useState(false)
+      const [rubricError, setRubricError] = useState('')
+      const [rubricNotice, setRubricNotice] = useState('')
+      const [rubricEditor, setRubricEditor] = useState(null)
+      const [gradeBusyId, setGradeBusyId] = useState('')
+      const [gradeError, setGradeError] = useState('')
       const [continueNote, setContinueNote] = useState('')
       const [continueBusy, setContinueBusy] = useState(false)
       const [continueError, setContinueError] = useState('')
@@ -522,6 +559,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const [campaignError, setCampaignError] = useState('')
       const [campaignNotice, setCampaignNotice] = useState('')
       const targetRef = useRef('')
+      const rubricIdRef = useRef('')
       const targetPickerRef = useRef(null)
       const pendingContinueId = snap && Array.isArray(snap.pending_continue) && snap.pending_continue[0] ? snap.pending_continue[0].id : ''
       useEffect(() => {
@@ -696,7 +734,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       }, [target, refreshNonce, sessionId])
 
       useEffect(() => {
-        if (!selectedFindingId && !selectedEventKey && !updateDialogOpen && !targetMenuOpen && !targetToDelete && !campaignDialog && !proxyDialog) return undefined
+        if (!selectedFindingId && !selectedEventKey && !updateDialogOpen && !targetMenuOpen && !targetToDelete && !campaignDialog && !proxyDialog && !rubricEditor) return undefined
         const onKeyDown = (event) => {
           if (event.key !== 'Escape') return
           if (selectedFindingId) setSelectedFindingId('')
@@ -712,10 +750,11 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
             setCampaignError('')
           }
           if (proxyDialog && !proxyBusy) setProxyDialog(null)
+          if (rubricEditor && !rubricBusy) setRubricEditor(null)
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-      }, [selectedFindingId, selectedEventKey, updateDialogOpen, updateInfo, targetMenuOpen, targetToDelete, deleteBusy, campaignDialog, campaignBusy, proxyDialog, proxyBusy])
+      }, [selectedFindingId, selectedEventKey, updateDialogOpen, updateInfo, targetMenuOpen, targetToDelete, deleteBusy, campaignDialog, campaignBusy, proxyDialog, proxyBusy, rubricEditor, rubricBusy])
 
       useEffect(() => {
         if (!targetMenuOpen) return undefined
@@ -738,6 +777,206 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         setRefreshNonce(v => v + 1)
         setLoading(true)
       }, [target])
+
+      const selectRubric = useCallback(async (id) => {
+        const rid = String(id || '').trim()
+        if (!rid) {
+          rubricIdRef.current = ''
+          setRubricId('')
+          setRubricDetail(null)
+          return
+        }
+        try {
+          const detail = await getJson('/api/armament/rubrics?id=' + encodeURIComponent(rid))
+          rubricIdRef.current = rid
+          setRubricId(rid)
+          setRubricDetail(detail && detail.rubric ? detail.rubric : null)
+        } catch (err) {
+          setRubricError(err.message || String(err))
+        }
+      }, [])
+
+      const refreshRubrics = useCallback(async (preferId) => {
+        try {
+          const data = await getJson('/api/armament/rubrics')
+          setRubrics(data)
+          const list = Array.isArray(data.rubrics) ? data.rubrics : []
+          const requested = preferId === undefined ? (rubricIdRef.current || data.default_id || '') : String(preferId || '')
+          let want = requested
+          if (!want || !list.some(r => r.id === want)) {
+            want = data.default_id && list.some(r => r.id === data.default_id) ? data.default_id : ((list[0] && list[0].id) || '')
+          }
+          await selectRubric(want)
+        } catch (err) {
+          setRubricError(err.message || String(err))
+        }
+      }, [selectRubric])
+
+      useEffect(() => {
+        void refreshRubrics()
+      }, [refreshRubrics])
+
+      const rubricAction = useCallback(async (op, payload) => {
+        if (rubricBusy) return
+        setRubricBusy(true)
+        setRubricError('')
+        setRubricNotice('')
+        try {
+          const resp = await postJson('/api/armament/rubrics', Object.assign({ op }, payload || {}))
+          if (op === 'export') {
+            const rubric = resp && resp.rubric ? resp.rubric : null
+            if (!rubric) throw new Error('导出失败：未返回手册内容')
+            downloadJsonFile((rubric.id || 'rubric') + '.json', rubric)
+            setRubricNotice('已导出评分手册：' + (rubric.name || rubric.id))
+            return
+          }
+          if (op === 'delete') {
+            setRubricNotice('已删除评分手册')
+            await refreshRubrics('')
+            return
+          }
+          if (op === 'set_default') {
+            setRubricNotice('已设为默认评分手册')
+            await refreshRubrics(rubricIdRef.current)
+            return
+          }
+          const rid = resp && resp.rubric && resp.rubric.id ? resp.rubric.id : undefined
+          setRubricNotice(op === 'duplicate' ? '已复制评分手册' : '已更新评分手册')
+          await refreshRubrics(rid)
+        } catch (err) {
+          setRubricError(err.message || String(err))
+        } finally {
+          setRubricBusy(false)
+        }
+      }, [rubricBusy, refreshRubrics])
+
+      const openCreateRubric = useCallback(() => {
+        setRubricError('')
+        setRubricNotice('')
+        setRubricEditor({ mode: 'create', name: '', description: '', scoring_mode: 'single', items: [emptyRubricItem()] })
+      }, [])
+
+      const openEditRubric = useCallback(() => {
+        setRubricError('')
+        setRubricNotice('')
+        const targetRubric = rubricDetail && rubricDetail.id === rubricIdRef.current ? rubricDetail : null
+        if (!targetRubric) {
+          setRubricError('请先选择一本评分手册再编辑')
+          return
+        }
+        setRubricEditor({
+          mode: 'edit',
+          id: targetRubric.id,
+          name: targetRubric.name || '',
+          description: targetRubric.description || '',
+          scoring_mode: targetRubric.scoring_mode === 'multi' ? 'multi' : 'single',
+          items: (Array.isArray(targetRubric.items) ? targetRubric.items : []).map(it => Object.assign(emptyRubricItem(), it)),
+        })
+      }, [rubricDetail])
+
+      const openImportRubric = useCallback(() => {
+        setRubricError('')
+        setRubricNotice('')
+        setRubricEditor({ mode: 'import', importText: '', overwrite: false })
+      }, [])
+
+      const patchRubricEditor = useCallback((field, value) => {
+        setRubricEditor(prev => (prev ? Object.assign({}, prev, { [field]: value }) : prev))
+      }, [])
+
+      const patchRubricItem = useCallback((index, field, value) => {
+        setRubricEditor(prev => {
+          if (!prev) return prev
+          const items = Array.isArray(prev.items) ? prev.items.slice() : []
+          items[index] = Object.assign({}, items[index] || emptyRubricItem(), { [field]: value })
+          return Object.assign({}, prev, { items })
+        })
+      }, [])
+
+      const addRubricItem = useCallback(() => {
+        setRubricEditor(prev => (prev ? Object.assign({}, prev, { items: (Array.isArray(prev.items) ? prev.items : []).concat([emptyRubricItem()]) }) : prev))
+      }, [])
+
+      const removeRubricItem = useCallback((index) => {
+        setRubricEditor(prev => {
+          if (!prev) return prev
+          const items = Array.isArray(prev.items) ? prev.items.slice() : []
+          items.splice(index, 1)
+          return Object.assign({}, prev, { items })
+        })
+      }, [])
+
+      const submitRubricEditor = useCallback(async () => {
+        if (!rubricEditor || rubricBusy) return
+        setRubricBusy(true)
+        setRubricError('')
+        setRubricNotice('')
+        try {
+          let resp
+          let successText = '已保存评分手册'
+          if (rubricEditor.mode === 'import') {
+            const raw = String(rubricEditor.importText || '').trim()
+            if (!raw) throw new Error('请粘贴评分手册 JSON，或选择 JSON 文件')
+            let parsed
+            try {
+              parsed = JSON.parse(raw)
+            } catch (err) {
+              throw new Error('JSON 解析失败：' + (err.message || String(err)))
+            }
+            resp = await postJson('/api/armament/rubrics', {
+              op: 'import',
+              rubric: parsed,
+              overwrite: rubricEditor.overwrite === true,
+            })
+            successText = '已导入评分手册（仅保存在本机数据目录）'
+          } else {
+            const items = (Array.isArray(rubricEditor.items) ? rubricEditor.items : []).map(it => ({
+              code: String(it.code || '').trim(),
+              title: String(it.title || '').trim(),
+              criteria: String(it.criteria || '').trim(),
+              score_min: Number(it.score_min),
+              score_max: Number(it.score_max),
+              severity: it.severity || 'medium',
+              notes: String(it.notes || '').trim(),
+            }))
+            const payload = {
+              name: String(rubricEditor.name || '').trim(),
+              description: String(rubricEditor.description || '').trim(),
+              scoring_mode: rubricEditor.scoring_mode === 'multi' ? 'multi' : 'single',
+              items,
+            }
+            resp = rubricEditor.mode === 'edit'
+              ? await postJson('/api/armament/rubrics', { op: 'update', id: rubricEditor.id, patch: payload })
+              : await postJson('/api/armament/rubrics', { op: 'create', rubric: payload })
+          }
+          const rid = resp && resp.rubric && resp.rubric.id ? resp.rubric.id : undefined
+          setRubricEditor(null)
+          setRubricNotice(successText)
+          await refreshRubrics(rid)
+        } catch (err) {
+          setRubricError(err.message || String(err))
+        } finally {
+          setRubricBusy(false)
+        }
+      }, [rubricEditor, rubricBusy, refreshRubrics])
+
+      const gradeFinding = useCallback(async (findingId) => {
+        if (!findingId || gradeBusyId) return
+        setGradeBusyId(findingId)
+        setGradeError('')
+        try {
+          await postJson('/api/armament/grade', {
+            target: targetRef.current,
+            finding_id: findingId,
+            sessionId,
+          })
+          setRefreshNonce(v => v + 1)
+        } catch (err) {
+          setGradeError(err.message || String(err))
+        } finally {
+          setGradeBusyId('')
+        }
+      }, [gradeBusyId, sessionId])
 
       const openUpdateDialog = useCallback(() => {
         setUpdateNotice('')
@@ -1070,6 +1309,97 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
             h('div', { className: 'ds-ha-dsh-worker-title' }, title),
             h('div', { className: 'ds-ha-dsh-worker-sub' }, metaParts.join(' · ')),
           ),
+        )
+      }
+
+      const renderRubricsPanel = () => {
+        const data = rubrics || { default_id: '', rubrics: [], count: 0 }
+        const list = Array.isArray(data.rubrics) ? data.rubrics : []
+        const defaultRubric = list.find(r => r.id === data.default_id) || null
+        const selected = rubricDetail && rubricDetail.id === rubricId ? rubricDetail : null
+        const items = selected && Array.isArray(selected.items) ? selected.items : []
+        const sevLabel = { critical: '严重', high: '高危', medium: '中危', low: '低危', none: '暂不收录' }
+        return h('section', { className: 'ds-ha-panel ds-ha-rubric-panel' },
+          h('div', { className: 'ds-ha-panel-head' },
+            h('div', { className: 'ds-ha-panel-heading' },
+              h('h3', { className: 'ds-ha-panel-title' }, '评分手册'),
+              h('span', { className: 'ds-ha-panel-meta' },
+                (defaultRubric ? '默认：' + (defaultRubric.name || defaultRubric.id) : '尚未设置默认手册')
+                + ' · 共 ' + list.length + ' 本 · 仅存本机数据目录'),
+            ),
+            h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+              h('button', { type: 'button', className: 'ds-ha-btn', disabled: rubricBusy, onClick: openCreateRubric }, '+ 新建手册'),
+              h('button', { type: 'button', className: 'ds-ha-btn', disabled: rubricBusy, onClick: openImportRubric }, '导入 JSON'),
+              h('button', { type: 'button', className: 'ds-ha-btn', disabled: rubricBusy || !selected, onClick: () => rubricAction('export', { id: selected.id }) }, '导出当前'),
+              h('button', { type: 'button', className: 'ds-ha-btn', disabled: rubricBusy || !selected, onClick: openEditRubric }, '编辑当前'),
+              h('button', {
+                type: 'button',
+                className: 'ds-ha-btn' + (selected && data.default_id === selected.id ? ' is-primary' : ''),
+                disabled: rubricBusy || !selected || data.default_id === selected.id,
+                onClick: () => rubricAction('set_default', { id: selected.id }),
+              }, '设为默认'),
+            ),
+          ),
+          rubricNotice ? h('div', { className: 'ds-ha-campaign-hint' }, rubricNotice) : null,
+          rubricError ? h('div', { className: 'ds-ha-campaign-warning danger' }, rubricError) : null,
+          !list.length
+            ? h('div', { className: 'ds-ha-empty' }, '尚未配置评分手册。点击“导入 JSON”导入手册（例如 EDUSRC 手册），或“新建手册”自定义一套评级条目；手册仅保存在本机 Armament 数据目录，不会进入 git 仓库或 npm 包。')
+            : h('div', { className: 'ds-ha-list' }, list.map(r => {
+              const isDefault = data.default_id === r.id
+              const isSelected = rubricId === r.id
+              return h('div', { className: 'ds-ha-row', key: r.id },
+                h('div', { className: 'ds-ha-row-top' },
+                  h('div', { className: 'ds-ha-row-title' },
+                    h('button', {
+                      type: 'button',
+                      onClick: () => selectRubric(r.id),
+                      style: { border: 0, background: 'transparent', color: 'inherit', font: 'inherit', padding: 0, cursor: 'pointer', textAlign: 'left' },
+                      title: '查看该手册条目',
+                    }, r.name || r.id),
+                    ' ',
+                    isDefault ? h(Tag, { tone: 'info' }, '默认') : null,
+                    isSelected ? h(Tag, { tone: 'ok' }, '查看中') : null,
+                  ),
+                  h('div', { style: { display: 'flex', gap: '4px', flexWrap: 'wrap' } },
+                    h('button', { type: 'button', className: 'ds-ha-btn', disabled: rubricBusy, onClick: () => selectRubric(r.id) }, '查看'),
+                    h('button', {
+                      type: 'button', className: 'ds-ha-btn', disabled: rubricBusy,
+                      onClick: () => {
+                        if (typeof window !== 'undefined' && !window.confirm('复制评分手册「' + (r.name || r.id) + '」？')) return
+                        void rubricAction('duplicate', { id: r.id })
+                      },
+                    }, '复制'),
+                    h('button', {
+                      type: 'button', className: 'ds-ha-btn is-danger', disabled: rubricBusy,
+                      onClick: () => {
+                        if (typeof window !== 'undefined' && !window.confirm('删除评分手册「' + (r.name || r.id) + '」？该操作不可恢复。')) return
+                        void rubricAction('delete', { id: r.id })
+                      },
+                    }, '删除'),
+                  ),
+                ),
+                h('div', { className: 'ds-ha-row-sub' },
+                  r.id + ' · ' + (r.scoring_mode === 'multi' ? '多选累加' : '单选最高适用')
+                  + ' · ' + (r.item_count || 0) + ' 条'
+                  + (r.description ? ' · ' + String(r.description).slice(0, 120) : ''),
+                ),
+              )
+            })),
+          selected
+            ? h('div', { style: { marginTop: '12px' } },
+              h('div', { className: 'ds-ha-modal-section-label' },
+                '当前手册条目：' + (selected.name || selected.id) + '（' + (selected.scoring_mode === 'multi' ? '多选累加' : '单选最高适用，禁止累加') + '）'),
+              items.length
+                ? h('div', { className: 'ds-ha-rubric-items ds-ha-list' }, items.map(it => h('div', { className: 'ds-ha-row', key: it.code },
+                  h('div', { className: 'ds-ha-row-top' },
+                    h('div', { className: 'ds-ha-row-title' }, it.code + ' · ' + it.title),
+                    h('span', { className: 'ds-ha-row-sub dim' }, (sevLabel[it.severity] || it.severity) + ' · ' + it.score_min + (it.score_min === it.score_max ? '' : '–' + it.score_max) + ' 分'),
+                  ),
+                  it.criteria ? h('div', { className: 'ds-ha-row-sub' }, String(it.criteria).slice(0, 260)) : null,
+                )))
+                : h('div', { className: 'ds-ha-empty' }, '该手册暂无条目'),
+            )
+            : null,
         )
       }
 
@@ -1414,6 +1744,8 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                   })),
               ),
 
+              renderRubricsPanel(),
+
               h('section', { className: 'ds-ha-panel' },
                 h('div', { className: 'ds-ha-panel-head' },
                   h('h3', { className: 'ds-ha-panel-title' }, '近期时间线'),
@@ -1436,6 +1768,9 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const renderFindingModal = () => {
         if (!selectedFinding) return null
         const f = selectedFinding
+        const closeFinding = () => { setSelectedFindingId(''); setGradeError('') }
+        const grade = f.rubric_grade && typeof f.rubric_grade === 'object' ? f.rubric_grade : null
+        const gradeSevLabel = { critical: '严重', high: '高危', medium: '中危', low: '低危', none: '暂不收录' }
         const meta = []
         const addMeta = (label, value) => {
           if (value !== undefined && value !== null && String(value).trim() !== '') meta.push({ label, value: String(value) })
@@ -1449,7 +1784,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         addMeta('参数', f.param)
         addMeta('证据数', f.evidence_count ? String(f.evidence_count) : '')
         addMeta('更新时间', f.updated_at || f.time)
-        return h('div', { className: 'ds-ha-modal-mask', onClick: () => setSelectedFindingId('') },
+        return h('div', { className: 'ds-ha-modal-mask', onClick: closeFinding },
           h('div', {
             className: 'ds-ha-modal',
             role: 'dialog',
@@ -1465,7 +1800,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                 ),
                 h('h3', { className: 'ds-ha-modal-title' }, f.title || f.id),
               ),
-              h('button', { type: 'button', className: 'ds-ha-modal-close', onClick: () => setSelectedFindingId(''), 'aria-label': '关闭漏洞详情' }, '×'),
+              h('button', { type: 'button', className: 'ds-ha-modal-close', onClick: closeFinding, 'aria-label': '关闭漏洞详情' }, '×'),
             ),
             h('div', { className: 'ds-ha-modal-body' },
               h('div', { className: 'ds-ha-modal-section-label' }, '漏洞摘要'),
@@ -1486,10 +1821,44 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                 h('div', { className: 'ds-ha-detail-label' }, '修复缺口'),
                 h('p', null, f.missing_fix),
               ) : null,
+              h('div', { className: 'ds-ha-detail-block' },
+                h('div', { className: 'ds-ha-detail-label' }, 'AI 评级（参考，不自动覆盖正式等级）'),
+                grade ? h('div', { className: 'ds-ha-grade-card' },
+                  h('div', { className: 'ds-ha-row-top' },
+                    h('div', { className: 'ds-ha-row-title' },
+                      (grade.rubric_name || grade.rubric_id || '评分手册') + ' · ' + (gradeSevLabel[grade.severity] || grade.severity || '未定级'),
+                    ),
+                    h('span', { className: 'ds-ha-panel-meta' }, '总分 ' + (grade.total_score ?? 0)),
+                  ),
+                  (grade.matched || []).length
+                    ? h('div', { style: { marginTop: '6px' } }, (grade.matched || []).map((m, idx) => h('div', { key: idx, className: 'ds-ha-row-sub' },
+                      h('strong', null, m.code + ' ' + (m.title || '') + '（' + m.score + ' 分）'),
+                      h('div', { className: 'ds-ha-row-sub dim' }, m.reason || ''),
+                    )))
+                    : h('div', { className: 'ds-ha-row-sub dim', style: { marginTop: '6px' } }, '未命中任何条目'),
+                  grade.basis ? h('div', { className: 'ds-ha-row-sub', style: { marginTop: '6px' } }, '依据：' + grade.basis) : null,
+                  h('div', { className: 'ds-ha-row-sub dim', style: { marginTop: '6px' } },
+                    [
+                      grade.model && (grade.model.provider || grade.model.model) ? ('模型：' + [grade.model.provider, grade.model.model].filter(Boolean).join('/')) : '',
+                      grade.graded_at ? ('时间：' + grade.graded_at) : '',
+                    ].filter(Boolean).join(' · '),
+                  ),
+                ) : h('p', { className: 'ds-ha-modal-summary' }, '尚无 AI 评级结果。点击下方按钮，由 DSH 已配置模型按当前默认评分手册独立识别（仅作参考）。'),
+                h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', marginTop: '8px' } },
+                  h('button', {
+                    type: 'button',
+                    className: 'ds-ha-btn is-primary',
+                    disabled: gradeBusyId === f.id,
+                    onClick: () => gradeFinding(f.id),
+                  }, gradeBusyId === f.id ? 'AI 评级中…' : (grade ? '重新 AI 评级' : 'AI 评级')),
+                  h('span', { className: 'ds-ha-panel-meta' }, '使用 DSH 当前模型 · 不修改正式等级'),
+                ),
+                gradeError ? h('div', { className: 'ds-ha-campaign-warning danger' }, gradeError) : null,
+              ),
             ),
             h('div', { className: 'ds-ha-modal-foot' },
               h('span', { className: 'ds-ha-panel-meta' }, '来自 Armament 确认发现快照 · Esc 关闭'),
-              h('button', { type: 'button', className: 'ds-ha-btn-ghost', onClick: () => setSelectedFindingId('') }, '关闭'),
+              h('button', { type: 'button', className: 'ds-ha-btn-ghost', onClick: closeFinding }, '关闭'),
             ),
           ),
         )
@@ -1974,6 +2343,170 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         )
       }
 
+      const renderRubricEditor = () => {
+        if (!rubricEditor) return null
+        const isImport = rubricEditor.mode === 'import'
+        const isEdit = rubricEditor.mode === 'edit'
+        const closeEditor = () => { if (!rubricBusy) setRubricEditor(null) }
+        const items = Array.isArray(rubricEditor.items) ? rubricEditor.items : []
+        const sevOptions = [['critical', '严重 critical'], ['high', '高危 high'], ['medium', '中危 medium'], ['low', '低危 low'], ['none', '暂不收录 none']]
+        return h('div', { className: 'ds-ha-modal-mask', onClick: closeEditor },
+          h('div', {
+            className: 'ds-ha-modal is-rubric',
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': isImport ? '导入评分手册' : (isEdit ? '编辑评分手册' : '新建评分手册'),
+            onClick: (event) => event.stopPropagation(),
+          },
+            h('div', { className: 'ds-ha-modal-head' },
+              h('div', { className: 'ds-ha-modal-heading' },
+                h('div', { className: 'ds-ha-modal-tags' },
+                  h(Tag, { tone: 'info' }, '评分手册'),
+                  rubricEditor.id ? h('span', { className: 'ds-ha-intent-id' }, rubricEditor.id) : null,
+                ),
+                h('h3', { className: 'ds-ha-modal-title' }, isImport ? '导入评分手册 JSON' : (isEdit ? '编辑评分手册' : '新建评分手册')),
+              ),
+              rubricBusy ? null : h('button', { type: 'button', className: 'ds-ha-modal-close', onClick: closeEditor, 'aria-label': '关闭评分手册编辑' }, '×'),
+            ),
+            h('div', { className: 'ds-ha-modal-body' },
+              isImport
+                ? h('div', null,
+                  h('div', { className: 'ds-ha-delete-note' }, '粘贴评分手册 JSON（支持 {name, description, scoring_mode, items:[{code,title,criteria,score_min,score_max,severity,notes}]} 结构，也兼容 ARTEX 的 edusrc.json 扁平结构）。导入后仅保存到本机数据目录，不进入 git/npm 包。'),
+                  h('div', { style: { marginTop: '10px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                    h('input', {
+                      type: 'file',
+                      accept: '.json,application/json',
+                      disabled: rubricBusy,
+                      onChange: (event) => {
+                        const file = event.target.files && event.target.files[0]
+                        if (!file) return
+                        const reader = new FileReader()
+                        reader.onload = () => patchRubricEditor('importText', String(reader.result || ''))
+                        reader.onerror = () => setRubricError('读取文件失败：' + (file.name || ''))
+                        reader.readAsText(file, 'utf-8')
+                      },
+                    }),
+                    h('span', { className: 'ds-ha-panel-meta' }, '选择本地 JSON 文件，或直接粘贴到下方'),
+                  ),
+                  h('textarea', {
+                    className: 'ds-ha-form-textarea',
+                    style: { minHeight: '220px', marginTop: '8px' },
+                    placeholder: '在此粘贴评分手册 JSON…',
+                    value: rubricEditor.importText || '',
+                    onChange: (event) => patchRubricEditor('importText', event.target.value),
+                    disabled: rubricBusy,
+                  }),
+                  h('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', marginTop: '10px', fontSize: '12px' } },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: rubricEditor.overwrite === true,
+                      onChange: (event) => patchRubricEditor('overwrite', event.target.checked),
+                      disabled: rubricBusy,
+                    }),
+                    '若同 ID 手册已存在则覆盖（不勾选时遇到同 ID 会拒绝导入）',
+                  ),
+                )
+                : h('div', null,
+                  h('div', { className: 'ds-ha-rubric-grid', style: { gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' } },
+                    h('label', null, '名称（必填）',
+                      h('input', {
+                        className: 'ds-ha-form-input', type: 'text', placeholder: '例如：EDUSRC 漏洞定级手册',
+                        value: rubricEditor.name || '', disabled: rubricBusy,
+                        onChange: (event) => patchRubricEditor('name', event.target.value),
+                      }),
+                    ),
+                    h('label', null, '评分模式',
+                      h('select', {
+                        className: 'ds-ha-form-input', value: rubricEditor.scoring_mode === 'multi' ? 'multi' : 'single',
+                        disabled: rubricBusy,
+                        onChange: (event) => patchRubricEditor('scoring_mode', event.target.value),
+                      },
+                        h('option', { value: 'single' }, 'single · 单选最高适用（禁止累加）'),
+                        h('option', { value: 'multi' }, 'multi · 多选累加（同一 code 只计一次）'),
+                      ),
+                    ),
+                  ),
+                  h('label', { style: { display: 'flex', flexDirection: 'column', gap: '3px', fontSize: '11px', color: 'var(--dsw-alias-label-tertiary)', marginTop: '8px' } }, '说明（可选）',
+                    h('textarea', {
+                      className: 'ds-ha-form-textarea', style: { minHeight: '54px' },
+                      value: rubricEditor.description || '', disabled: rubricBusy,
+                      onChange: (event) => patchRubricEditor('description', event.target.value),
+                    }),
+                  ),
+                  h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '12px' } },
+                    h('div', { className: 'ds-ha-modal-section-label', style: { marginBottom: 0 } }, '评分条目（' + items.length + ' 条）'),
+                    h('button', { type: 'button', className: 'ds-ha-btn', disabled: rubricBusy, onClick: addRubricItem }, '+ 新增条目'),
+                  ),
+                  items.length
+                    ? items.map((it, index) => h('div', { className: 'ds-ha-rubric-item', key: index },
+                      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+                        h('div', { className: 'ds-ha-row-sub dim' }, '条目 #' + (index + 1)),
+                        h('button', { type: 'button', className: 'ds-ha-btn is-danger', disabled: rubricBusy, onClick: () => removeRubricItem(index) }, '删除条目'),
+                      ),
+                      h('div', { className: 'ds-ha-rubric-grid' },
+                        h('label', null, 'code',
+                          h('input', {
+                            className: 'ds-ha-form-input', type: 'text', placeholder: '如 S1 / H2',
+                            value: it.code || '', disabled: rubricBusy,
+                            onChange: (event) => patchRubricItem(index, 'code', event.target.value),
+                          }),
+                        ),
+                        h('label', { style: { gridColumn: 'span 2' } }, 'title',
+                          h('input', {
+                            className: 'ds-ha-form-input', type: 'text', placeholder: '条目标题',
+                            value: it.title || '', disabled: rubricBusy,
+                            onChange: (event) => patchRubricItem(index, 'title', event.target.value),
+                          }),
+                        ),
+                        h('label', null, 'severity',
+                          h('select', {
+                            className: 'ds-ha-form-input', value: it.severity || 'medium', disabled: rubricBusy,
+                            onChange: (event) => patchRubricItem(index, 'severity', event.target.value),
+                          }, sevOptions.map(opt => h('option', { key: opt[0], value: opt[0] }, opt[1]))),
+                        ),
+                        h('label', null, 'score_min',
+                          h('input', {
+                            className: 'ds-ha-form-input', type: 'number', min: 0, step: 1,
+                            value: it.score_min ?? 0, disabled: rubricBusy,
+                            onChange: (event) => patchRubricItem(index, 'score_min', event.target.value),
+                          }),
+                        ),
+                        h('label', null, 'score_max',
+                          h('input', {
+                            className: 'ds-ha-form-input', type: 'number', min: 0, step: 1,
+                            value: it.score_max ?? 0, disabled: rubricBusy,
+                            onChange: (event) => patchRubricItem(index, 'score_max', event.target.value),
+                          }),
+                        ),
+                        h('label', { style: { gridColumn: '1 / -1' } }, '判定标准 criteria',
+                          h('textarea', {
+                            className: 'ds-ha-form-textarea', style: { minHeight: '54px' },
+                            value: it.criteria || '', disabled: rubricBusy,
+                            onChange: (event) => patchRubricItem(index, 'criteria', event.target.value),
+                          }),
+                        ),
+                        h('label', { style: { gridColumn: '1 / -1' } }, '备注 notes（可选）',
+                          h('input', {
+                            className: 'ds-ha-form-input', type: 'text',
+                            value: it.notes || '', disabled: rubricBusy,
+                            onChange: (event) => patchRubricItem(index, 'notes', event.target.value),
+                          }),
+                        ),
+                      ),
+                    ))
+                    : h('div', { className: 'ds-ha-empty' }, '至少需要 1 个评分条目'),
+                ),
+              rubricError ? h('div', { className: 'ds-ha-delete-error' }, rubricError) : null,
+            ),
+            h('div', { className: 'ds-ha-delete-actions' },
+              h('button', { type: 'button', className: 'ds-ha-btn-ghost ds-ha-delete-cancel', disabled: rubricBusy, onClick: closeEditor }, '取消'),
+              h('button', { type: 'button', className: 'ds-ha-btn is-primary', disabled: rubricBusy, onClick: submitRubricEditor },
+                rubricBusy ? '处理中…' : (isImport ? '导入' : '保存')),
+            ),
+          ),
+        )
+      }
+
       const updateCurrent = String((updateInfo && updateInfo.current_version) || (health && health.version) || '')
       const updateLatest = updateInfo && updateInfo.latest_version ? String(updateInfo.latest_version) : ''
       const updateChecking = Boolean(updateInfo && updateInfo.checking)
@@ -2115,6 +2648,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
         renderDeleteTargetModal(),
         renderCampaignModal(),
         renderProxyDialog(),
+        renderRubricEditor(),
         renderContinueModal(),
       )
     }
