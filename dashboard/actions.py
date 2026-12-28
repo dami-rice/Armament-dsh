@@ -1011,7 +1011,7 @@ def dsh_finish(target, intent_id, agent, state="done", verdict="", reason="",
     }
 
 def dsh_finding_grade(target, finding_id, grade):
-    """保存 AI 评分手册评级结果（仅参考，不覆盖正式严重等级）。"""
+    """保存 AI 评分手册评级结果，并用 AI 定级覆盖正式 severity/severity_final。"""
     target = str(target)
     fid = str(finding_id or "").strip()
     if not fid:
@@ -1024,6 +1024,7 @@ def dsh_finding_grade(target, finding_id, grade):
         "finding_id": fid,
         "rubric_id": str(grade.get("rubric_id") or ""),
         "severity": str(grade.get("severity") or ""),
+        "severity_applied": str(out.get("severity_applied") or ""),
         "total_score": grade.get("total_score"),
         "matched": [str((m or {}).get("code") or "") for m in (grade.get("matched") or []) if isinstance(m, dict)],
     })

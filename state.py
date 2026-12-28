@@ -534,24 +534,65 @@ def set_finding_gate(target, finding_id, gate_json):
 
 
 def set_finding_rubric_grade(target, finding_id, grade):
-    """写入 AI 评分手册评级结果（仅参考，不修改 severity_final/severity）。"""
+    """写入 AI 评分手册评级结果，并用 AI 定级覆盖 finding 的正式定级。
+
+    AI 评级结果作为新的正式 severity/severity_final，同时置 severity_locked=1，
+    防止下次快照 enrich 时被标准自动规则回写；原始审计信息保留在
+    severity_audit_json 的 lock_history 中。
+    """
     if not isinstance(grade, dict):
         raise ValueError("评级结果必须是 JSON 对象")
     payload = json.dumps(grade, ensure_ascii=False, separators=(",", ":"))
     if len(payload.encode("utf-8")) > 20000:
         raise ValueError("评级结果超过 20KB 限制")
+    raw_sev = str(grade.get("severity") or "").strip().lower()
+    applied_sev = "info" if raw_sev == "none" else raw_sev
+    if applied_sev not in ("critical", "high", "medium", "low", "info"):
+        raise ValueError("评级结果 severity 非法: %r" % raw_sev)
     conn = connect(target)
     try:
-        row = conn.execute("SELECT id FROM findings WHERE id=?", (finding_id,)).fetchone()
+        row = conn.execute(
+            "SELECT severity, severity_final, severity_audit_json FROM findings WHERE id=?",
+            (finding_id,)).fetchone()
         if row is None:
             raise ValueError("finding 不存在: %s" % finding_id)
+        old_sev = str(row["severity_final"] or row["severity"] or "")
+        try:
+            audit = json.loads(row["severity_audit_json"] or "{}")
+        except Exception:
+            audit = {}
+        if not isinstance(audit, dict):
+            audit = {}
+        hist = list(audit.get("lock_history") or [])
+        ts = now()
+        hist.append({
+            "at": ts,
+            "by": "AI评级",
+            "locked": True,
+            "severity": applied_sev,
+            "rubric_id": str(grade.get("rubric_id") or ""),
+            "previous_severity": old_sev,
+        })
+        audit["lock_history"] = hist[-20:]
+        audit["locked"] = True
+        audit["locked_by"] = "AI评级"
+        audit["ai_grade_applied_at"] = ts
+        audit["ai_grade_previous_severity"] = old_sev
         conn.execute(
-            "UPDATE findings SET rubric_grade_json=?, updated_at=? WHERE id=?",
-            (payload, now(), finding_id))
+            "UPDATE findings SET rubric_grade_json=?, severity=?, severity_final=?, "
+            "severity_locked=1, severity_audit_json=?, updated_at=? WHERE id=?",
+            (payload, applied_sev, applied_sev,
+             json.dumps(audit, ensure_ascii=False), ts, finding_id))
         conn.commit()
     finally:
         conn.close()
-    return {"ok": True, "id": finding_id, "rubric_grade": grade}
+    return {
+        "ok": True,
+        "id": finding_id,
+        "rubric_grade": grade,
+        "severity_applied": applied_sev,
+        "severity_locked": True,
+    }
 
 
 def set_finding_status(target, finding_id, status, note=None):

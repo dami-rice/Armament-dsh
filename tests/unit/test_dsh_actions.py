@@ -87,6 +87,58 @@ class DshActionOwnerTests(unittest.TestCase):
         node = graph.get(self.target, self.intent_id)
         self.assertEqual(node["state"], "exhausted")
 
+    def test_finding_grade_overwrites_severity_and_locks(self):
+        import state
+        from reporting import standard
+
+        state.add_finding(self.target, "F-grade", "假 404 绕过", status="confirmed", category="sqli", severity="low")
+        out = actions.dsh_finding_grade(self.target, "F-grade", {
+            "rubric_id": "edusrc", "severity": "critical", "total_score": 10,
+            "matched": [{"code": "S1", "score": 10, "reason": "RCE"}], "basis": "命中 S1",
+        })
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["severity_applied"], "critical")
+        self.assertTrue(out["severity_locked"])
+
+        conn = state.connect(self.target)
+        try:
+            row = dict(conn.execute(
+                "SELECT severity, severity_final, severity_locked, rubric_grade_json FROM findings WHERE id=?",
+                ("F-grade",)).fetchone())
+        finally:
+            conn.close()
+        self.assertEqual(row["severity"], "critical")
+        self.assertEqual(row["severity_final"], "critical")
+        self.assertEqual(row["severity_locked"], 1)
+        self.assertIn('"rubric_id":"edusrc"', row["rubric_grade_json"])
+        # Standard auto-enrich must not overwrite the AI grade for reportable findings.
+        evaluated = standard.evaluate(self.target, row)
+        self.assertEqual(evaluated["severity_final"], "critical")
+
+    def test_finding_grade_none_maps_to_info_and_rejects_invalid(self):
+        import state
+
+        state.add_finding(self.target, "F-none", "info finding", status="confirmed", category="other", severity="low")
+        out = actions.dsh_finding_grade(self.target, "F-none", {
+            "rubric_id": "edusrc", "severity": "none", "total_score": 0,
+            "matched": [], "basis": "暂不收录",
+        })
+        self.assertEqual(out["severity_applied"], "info")
+        conn = state.connect(self.target)
+        try:
+            row = conn.execute(
+                "SELECT severity, severity_final, severity_locked FROM findings WHERE id=?",
+                ("F-none",)).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row["severity"], "info")
+        self.assertEqual(row["severity_final"], "info")
+        self.assertEqual(row["severity_locked"], 1)
+
+        state.add_finding(self.target, "F-bad", "bad grade", status="confirmed", category="other", severity="low")
+        with self.assertRaises(ValueError):
+            actions.dsh_finding_grade(self.target, "F-bad", {"severity": "bogus", "rubric_id": "edusrc"})
+
 
 if __name__ == "__main__":
     unittest.main()

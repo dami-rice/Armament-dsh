@@ -2887,7 +2887,7 @@ export class ArmamentService {
     return out
   }
 
-  /** 用 DSH 自身已配置的模型对单条 finding 做独立 AI 评级（仅参考，不覆盖正式等级）。 */
+  /** 用 DSH 自身已配置的模型对单条 finding 做独立 AI 评级，并覆盖其正式定级。 */
   async gradeFinding({ target = '', findingId = '', rubricId = '', sessionId = '' } = {}) {
     this.ensureWritable()
     const fid = text(findingId, 160).trim()
@@ -2947,12 +2947,12 @@ export class ArmamentService {
       throw error
     }
     const grade = obj(graded && graded.grade)
-    await this._requestJson('/api/dsh/finding_grade', {
+    const saveResp = obj(await this._requestJson('/api/dsh/finding_grade', {
       method: 'POST',
       bridge: true,
       body: { target: resolved.path, finding_id: fid, grade },
       timeoutMs: 15000,
-    })
+    }))
     this._snapshotCache.delete(resolved.path)
     return {
       ok: true,
@@ -2964,6 +2964,8 @@ export class ArmamentService {
         scoring_mode: rubric.scoring_mode === 'multi' ? 'multi' : 'single',
       },
       grade,
+      severity_applied: text(saveResp.severity_applied ?? (grade.severity === 'none' ? 'info' : grade.severity), 30),
+      severity_locked: bool(saveResp.severity_locked),
     }
   }
   /** 便携 Worker 统一执行入口：直接发包；默认走全局代理池选定出口，也可显式 direct。 */

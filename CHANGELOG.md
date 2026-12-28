@@ -1,3 +1,10 @@
+## DSH 插件 0.9.7：AI 评级结果覆盖正式定级（2026-12-28）
+
+- **AI 评级覆盖原定级**：`state.set_finding_rubric_grade` 在写入 `rubric_grade_json` 的同时，将 AI 评级结果的 `severity` 写入 finding 的正式 `severity` / `severity_final`，并置 `severity_locked=1`，避免下次快照自动规则把 AI 定级改回去。
+- **审计留痕**：`severity_audit_json` 的 `lock_history` 记录 `by=AI评级`、旧定级与新定级；`grade=none`（暂不收录）按 DSH 标准最低档 `info` 覆盖；非法 severity 拒绝写入。
+- **面板文案**：AI 评级区改为提示「结果覆盖当前正式定级」，移除“参考、不自动覆盖”的说明；`/api/armament/grade` 返回 `severity_applied` 与 `severity_locked`。
+- **测试**：`tests/unit/test_dsh_actions.py` 新增覆盖定级、锁定后标准自动规则不回写、`none→info` 与非法值拒绝用例。
+
 ## DSH 插件 0.9.6：修复 AI 评级模型路由与评分手册导入模板（2026-12-28）
 
 - **修复 AI 评级 `not found`**：真实 DSH 的 `auxiliaryModel` 服务实例没有 `.resolve` 方法，旧逻辑回退到 `llm.listProviders()` 取第一个 provider/model，可能选中不可用的模型路由。`llm_grader.js` 现优先读取 `ctx.get('agentDefaultModel').currentSelection()` 作为 DSH 当前默认模型；仅当宿主提供可调用的 `auxiliaryModel.resolve` 时才使用辅助模型，并在最终回退目录时跳过空模型列表。
