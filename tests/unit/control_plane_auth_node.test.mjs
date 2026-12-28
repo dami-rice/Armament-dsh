@@ -98,6 +98,25 @@ test('0-3 test 8: DashboardHost never reuses or kills non-owned fake legacy serv
   assert.equal(fakeAfter.status, 200, 'host.dispose 后假旧服务仍必须存活')
 })
 
+test('DashboardHost persists leaseKey in dataDir/control/lease-key across process restarts', (t) => {
+  const sb = createSandbox(t, { prefix: 'apf-lease-persist-' })
+  const opts = {
+    baseUrl: 'http://127.0.0.1:0',
+    frameworkDir: REPO_ROOT,
+    dataDir: sb.dataDir,
+    workspace: join(sb.workspace, 'ws3'),
+    env: sb.env(),
+  }
+  const first = new DashboardHost(opts)
+  const second = new DashboardHost(opts)
+  assert.match(first.leaseKey, /^[0-9a-f]{64}$/)
+  assert.equal(second.leaseKey, first.leaseKey, '同一 dataDir 重启后必须复用租约签名密钥')
+  const file = join(sb.dataDir, 'control', 'lease-key')
+  assert.ok(existsSync(file), 'lease-key 应写入 dataDir/control/lease-key')
+  assert.equal(readFileSync(file, 'utf8').trim(), first.leaseKey)
+  assert.notEqual(first.bridgeKey, second.bridgeKey, 'bridgeKey 仍为每进程随机，不落盘复用')
+})
+
 test('0-3 DashboardHost reuses own live child on repeated ensureStarted, keeps same bridgeKey', async (t) => {
   const sb = createSandbox(t, { prefix: 'apf-0-3-reuse-' })
   const host = new DashboardHost({

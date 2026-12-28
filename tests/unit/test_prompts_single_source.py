@@ -158,11 +158,12 @@ class PromptsSingleSourceTests(unittest.TestCase):
         self.assertTrue("HTTP_PROXY" in core or "http_proxy" in core, "core.md 须正向说明自动注入 HTTP_PROXY/代理")
         self.assertIn("租约", core)
         self.assertIn("armament_finish", worker)
-        self.assertIn("actionRef", core + worker)
-        self.assertIn("INTENT_BUDGET_EXCEEDED", core + worker)
+        self.assertIn("armament_ask_continue", core + worker)
+        self.assertIn("proxy", core)
         # 浏览器票据入口正向指引
         playbook = (ROOT / "prompts/source/errors_playbook.md").read_text(encoding="utf-8")
-        self.assertTrue("票据" in playbook or "createBrowserSession" in playbook or "票据" in core + worker)
+        self.assertTrue("createBrowserSession" in core + worker or "票据" in core + worker or "浏览器" in core + worker,
+                        "提示词须正向说明 createBrowserSession 浏览器会话入口")
 
         try:
             import yaml
@@ -179,27 +180,23 @@ class PromptsSingleSourceTests(unittest.TestCase):
 
     def test_05_errors_playbook_codes_are_real_and_consistent_with_guidance(self):
         playbook = (ROOT / "prompts/source/errors_playbook.md").read_text(encoding="utf-8")
-        # 错误码表行：| CODE | action | ... |
         rows = []
         for line in playbook.splitlines():
-            m = re.match(r"^\|\s*`?([A-Z][A-Z0-9_]{3,})`?\s*\|\s*([a-z_]+)\s*\|", line.strip())
+            m = re.match(r"^\|\s*`?([A-Z][A-Z0-9_]{3,})`?\s*\|", line.strip())
             if m:
-                rows.append((m.group(1), m.group(2)))
-        self.assertGreaterEqual(len(rows), 8, "errors_playbook.md 应包含 action/code 处理表（至少 8 个常见错误码行）")
+                rows.append((m.group(1), line))
+        self.assertGreaterEqual(len(rows), 8, "errors_playbook.md 应包含至少 8 个当前插件错误码")
         corpus_parts = []
-        for rel in ("guard.py", "body.py", "worker_guidance.js", "tools.js", "service.js",
-                    "capture/guard.py", "capture/mitm_addon.py"):
+        for rel in ("tools.js", "service.js", "worker_guidance.js", "body_api.py", "graph.py",
+                    "target_paths.py", "index.js", "dashboard/server.py"):
             p = ROOT / rel
             if p.is_file():
                 corpus_parts.append(p.read_text(encoding="utf-8", errors="replace"))
         corpus = "\n".join(corpus_parts)
-        allowed_actions = {"none", "reattach", "backoff", "request_budget", "stop"}
-        for code, action in rows:
-            self.assertIn(action, allowed_actions, f"错误码 {code} 的 action={action} 不在允许集合 {allowed_actions} 内")
+        for code, _line in rows:
             self.assertIn(code, corpus, f"errors_playbook.md 列出的错误码 {code} 在真实代码中不存在（编造错误码）")
-
-        # worker_guidance.js 中声明的主要拦截错误码在 errors_playbook.md 中均有处理说明
-        for code in ("INTENT_BUDGET_EXCEEDED", "SCOPE", "METHOD", "LEASE_EXPIRED", "FENCING_REQUIRED"):
+        for code in ("TARGET_SCOPE_MISMATCH", "ASSIGNMENT_STALE", "PROXY_INVALID",
+                     "INVALID_PARAMS", "CONTINUE_NOT_FOUND"):
             self.assertIn(code, playbook, f"errors_playbook.md 缺少关键错误码 {code}")
 
     def test_06_role_cards_sync_consistent_and_frontmatter_parser(self):

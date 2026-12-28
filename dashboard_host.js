@@ -268,7 +268,7 @@ export class DashboardHost {
     // uiToken 写 dataDir/control/ui-token 供人工浏览器面板使用；leaseKey 仅握手传子进程。
     this.bridgeKey = randomBytes(32).toString('base64url')
     this.uiToken = randomBytes(32).toString('base64url')
-    this.leaseKey = randomBytes(32).toString('hex')
+    this.leaseKey = this._loadOrCreateLeaseKey()
     this.tokenFilePath = join(this.dataDir || defaultArmamentDataDir(this.env), 'control', 'ui-token')
   }
 
@@ -280,21 +280,49 @@ export class DashboardHost {
     }
   }
 
+  _leaseKeyFilePath() {
+    const dir = this.dataDir || defaultArmamentDataDir(this.env)
+    return join(dir, 'control', 'lease-key')
+  }
+
+  _hardenSecretFile(filePath) {
+    if (process.platform !== 'win32') return
+    try {
+      const env = this.env || process.env
+      const user = String(env.USERNAME || '').trim()
+      const domain = String(env.USERDOMAIN || '').trim()
+      if (!user) return
+      const principal = domain && !user.includes('\\') ? `${domain}\\${user}` : user
+      spawnSync('icacls', [filePath, '/inheritance:r', '/grant:r', `${principal}:F`], {
+        stdio: 'ignore', windowsHide: true, timeout: 5000,
+      })
+    } catch {}
+  }
+
+  _loadOrCreateLeaseKey() {
+    // 租约签名密钥必须跨 DSH 重启稳定，否则重启后旧 intent 的 lease_sig 全部无法校验，
+    // requeue/assign/attach 等写操作会报 lease_sig 校验失败；只保存在 control/lease-key（0600）。
+    const file = this._leaseKeyFilePath()
+    try {
+      const raw = readFileSync(file, 'utf8').trim().toLowerCase()
+      if (/^[0-9a-f]{64}$/.test(raw)) return raw
+    } catch {}
+    const fresh = randomBytes(32).toString('hex')
+    try {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, `${fresh}\n`, { encoding: 'utf8', mode: 0o600 })
+      this._hardenSecretFile(file)
+      return fresh
+    } catch {
+      return fresh
+    }
+  }
+
   _writeUiTokenFile() {
     try {
       mkdirSync(dirname(this.tokenFilePath), { recursive: true })
       writeFileSync(this.tokenFilePath, `${this.uiToken}\n`, { encoding: 'utf8', mode: 0o600 })
-      if (process.platform === 'win32') {
-        const env = this.env || process.env
-        const user = String(env.USERNAME || '').trim()
-        const domain = String(env.USERDOMAIN || '').trim()
-        if (user) {
-          const principal = domain && !user.includes('\\') ? `${domain}\\${user}` : user
-          spawnSync('icacls', [this.tokenFilePath, '/inheritance:r', '/grant:r', `${principal}:F`], {
-            stdio: 'ignore', windowsHide: true, timeout: 5000,
-          })
-        }
-      }
+      this._hardenSecretFile(this.tokenFilePath)
     } catch (error) {
       try { this.logger?.warn?.(`dsh-armament: 写入 ui-token 文件失败（不影响受管启动）：${error?.message ?? error}`) } catch {}
     }

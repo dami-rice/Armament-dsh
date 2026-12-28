@@ -1,3 +1,10 @@
+## DSH 插件 0.9.3：租约签名密钥跨重启持久化（2026-12-28）
+
+- 修复 DSH 重启后随机生成新 `leaseKey` 导致旧 intent 的 `lease_sig` 校验失败、无法 requeue/assign 的问题。
+- `DashboardHost` 将租约签名密钥保存在 `<dataDir>/control/lease-key`（0600，Windows 限制仅当前用户 ACL），重启复用同一密钥；`bridgeKey`/`uiToken` 仍每次随机，不落盘。
+- 配套单测验证同一 dataDir 重建 Host 时 `leaseKey` 一致、`bridgeKey` 不相等。
+- 已按无 Worker attach 的孤儿派单口径，备份并修复 `hbut-yqgx-assessment` 7 条因上一版密钥轮换卡死的 dispatching intent，自动派单已恢复并成功 attach 2 条 Worker。
+
 ## DSH 插件 0.9.2：修复代理池测试结果误报失败（2026-12-28）
 
 - **修复代理测试 Toast 误报**：`client.js::proxyAction` 在 `op="test"` 时误读不存在的 `resp.proxy.ok` / `resp.proxy.error`，导致后端已经成功写入 `last_check_ok: true`、列表显示「测试可用」时，顶部仍弹出「代理测试失败：连接失败」。现改为读取后端真实字段 `last_check_ok` 与 `last_check_error`，成功显示「代理可用（TCP 连接成功）」，失败显示具体错误原因。

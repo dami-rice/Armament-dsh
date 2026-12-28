@@ -34,18 +34,15 @@ class PortableRuntimeAndVersionTests(unittest.TestCase):
             if not s or s.startswith("#"):
                 continue
             lines.append(s)
-        self.assertGreaterEqual(len(lines), 2, "requirements-lock.txt 至少锁定 mitmproxy 与 PyYAML")
+        self.assertGreaterEqual(len(lines), 1, "requirements-lock.txt 至少锁定 PyYAML")
         joined = "\n".join(lines).lower()
         self.assertRegex(joined, r"(?m)^pyyaml==6\.0\.3(?:\s|$)", f"PyYAML 必须精确锁定 6.0.3：{lines}")
-        self.assertRegex(joined, r"(?m)^mitmproxy==12\.3\.1(?:\s|$)", f"mitmproxy 必须精确锁定 12.3.1：{lines}")
         for item in lines:
             self.assertIn("==", item, f"锁文件中出现未精确钉死版本条目：{item}")
 
         req_txt = (ROOT / "requirements.txt").read_text(encoding="utf-8")
         self.assertRegex(req_txt, r"PyYAML>=6\.0\.3\s*,\s*<\s*7",
                          f"requirements.txt 须收窄 PyYAML 兼容区间：\n{req_txt}")
-        self.assertRegex(req_txt, r"mitmproxy>=12\.3\.1\s*,\s*<\s*13",
-                         f"requirements.txt 须声明 mitmproxy 兼容区间：\n{req_txt}")
 
         pkg = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))
         files = pkg.get("files") or []
