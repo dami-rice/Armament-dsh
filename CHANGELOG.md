@@ -1,3 +1,10 @@
+## DSH 插件 0.9.6：修复 AI 评级模型路由与评分手册导入模板（2026-12-28）
+
+- **修复 AI 评级 `not found`**：真实 DSH 的 `auxiliaryModel` 服务实例没有 `.resolve` 方法，旧逻辑回退到 `llm.listProviders()` 取第一个 provider/model，可能选中不可用的模型路由。`llm_grader.js` 现优先读取 `ctx.get('agentDefaultModel').currentSelection()` 作为 DSH 当前默认模型；仅当宿主提供可调用的 `auxiliaryModel.resolve` 时才使用辅助模型，并在最终回退目录时跳过空模型列表。
+  - 报错文案补充实际选中的 `provider/model（来源）`，方便后续定位。
+  - 新增回归测试覆盖真实 DSH 服务形态（`auxiliaryModel` 无 `.resolve`、`agentDefaultModel` 返回 `agent/xing4.1-preview`），确认不会再误选第一个 provider。
+- **评分手册导入模板**：打开「导入评分手册 JSON」时文本框预填可直接修改的完整示例模板，选择文件仍会替换模板；导入说明移除对 ARTEX 的兼容性描述，仅保留当前通用 JSON 结构说明。
+
 ## DSH 插件 0.9.5：面板改为功能标签页布局（2026-12-28）
 
 - **四标签切换**：`client.js` 将原先平铺在一页的控制台内容拆为「概览 / 发现 / 任务 / 配置」四个功能标签，点击标签只渲染对应内容；标签栏吸顶，含待处理事项、已确认发现、意图数量徽标（危险/警告/运行态着色）。

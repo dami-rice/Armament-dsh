@@ -468,6 +468,23 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
     ]
     const FINDING_SEVERITY_RANK = { critical: 0, high: 1, medium: 2, low: 3, other: 4 }
     const FINDING_PREVIEW_LIMIT = 6
+    const RUBRIC_IMPORT_TEMPLATE = JSON.stringify({
+      id: 'my-rubric',
+      name: '自定义评分手册',
+      description: '在此填写评分手册的适用说明，可直接修改或删除本字段。',
+      scoring_mode: 'single',
+      items: [
+        {
+          code: 'H1',
+          title: '示例条目：高危漏洞',
+          criteria: '在此填写命中该条目的判定条件、前置条件与所需证据。',
+          score_min: 50,
+          score_max: 100,
+          severity: 'high',
+          notes: '可选：补充计分说明或排除条件。',
+        },
+      ],
+    }, null, 2)
 
     function findingSeverityKey(finding) {
       const f = finding || {}
@@ -891,7 +908,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
       const openImportRubric = useCallback(() => {
         setRubricError('')
         setRubricNotice('')
-        setRubricEditor({ mode: 'import', importText: '', overwrite: false })
+        setRubricEditor({ mode: 'import', importText: RUBRIC_IMPORT_TEMPLATE, overwrite: false })
       }, [])
 
       const patchRubricEditor = useCallback((field, value) => {
@@ -2441,7 +2458,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
             h('div', { className: 'ds-ha-modal-body' },
               isImport
                 ? h('div', null,
-                  h('div', { className: 'ds-ha-delete-note' }, '粘贴评分手册 JSON（支持 {name, description, scoring_mode, items:[{code,title,criteria,score_min,score_max,severity,notes}]} 结构，也兼容 ARTEX 的 edusrc.json 扁平结构）。导入后仅保存到本机数据目录，不进入 git/npm 包。'),
+                  h('div', { className: 'ds-ha-delete-note' }, '粘贴评分手册 JSON（已预填可直接修改的示例模板；支持 {name, description, scoring_mode, items:[{code,title,criteria,score_min,score_max,severity,notes}]} 结构）。导入后仅保存到本机数据目录，不进入 git/npm 包。'),
                   h('div', { style: { marginTop: '10px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
                     h('input', {
                       type: 'file',
@@ -2461,7 +2478,7 @@ button.ds-ha-feed-row:focus-visible { outline: 2px solid var(--dsw-alias-state-b
                   h('textarea', {
                     className: 'ds-ha-form-textarea',
                     style: { minHeight: '220px', marginTop: '8px' },
-                    placeholder: '在此粘贴评分手册 JSON…',
+                    placeholder: '在此粘贴评分手册 JSON，或直接修改上方模板…',
                     value: rubricEditor.importText || '',
                     onChange: (event) => patchRubricEditor('importText', event.target.value),
                     disabled: rubricBusy,

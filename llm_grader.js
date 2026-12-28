@@ -209,13 +209,31 @@ export class LlmGrader {
     throw new GradeError('DSH_LLM_UNAVAILABLE', 'DSH 宿主模型服务不可用（ctx.llm 未挂载）；无法执行 AI 评级，未调用任何插件独立 LLM 配置。', 503)
   }
 
+  _primaryRoute() {
+    const defaults = this.ctx && typeof this.ctx.get === 'function' ? this.ctx.get('agentDefaultModel') : this.ctx?.agentDefaultModel
+    if (!defaults || typeof defaults.currentSelection !== 'function') return null
+    try {
+      const selection = defaults.currentSelection()
+      const provider = asText(selection?.provider)
+      const model = asText(selection?.model)
+      if (provider && model) return { provider, model }
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 读取 DSH 默认模型失败：${error?.message ?? error}`)
+    }
+    return null
+  }
+
   async _resolveRoute(llm, signal) {
-    // 1) Prefer DSH shared auxiliary model (same model selection used by
-    //    DSH-settings-driven auxiliary tasks such as session titles).
+    const providers = Array.isArray(llm?.listProviders?.()) ? llm.listProviders() : []
+    const providerIds = new Set(providers.map(p => asText(p?.id ?? p?.provider ?? p?.name)).filter(Boolean))
+    const primary = this._primaryRoute()
+    const usablePrimary = primary && (providerIds.size === 0 || providerIds.has(primary.provider)) ? primary : null
+    // 1) If the host exposes a callable auxiliary resolver, let it choose its
+    //    configured task model; when automatic it can fall back to primary.
     const aux = this.ctx && typeof this.ctx.get === 'function' ? this.ctx.get('auxiliaryModel') : this.ctx?.auxiliaryModel
     if (aux && typeof aux.resolve === 'function') {
       try {
-        const selection = await aux.resolve(undefined, signal)
+        const selection = await aux.resolve(usablePrimary ? { provider: usablePrimary.provider, model: usablePrimary.model } : undefined, signal)
         if (selection && selection.route && selection.route.provider && selection.route.model) {
           return {
             route: { provider: String(selection.route.provider), model: String(selection.route.model) },
@@ -224,11 +242,16 @@ export class LlmGrader {
           }
         }
       } catch (error) {
-        this.logger?.warn?.(`dsh-armament: 辅助模型解析失败，回退主模型目录：${error?.message ?? error}`)
+        this.logger?.warn?.(`dsh-armament: 辅助模型解析失败，回退 DSH 默认模型：${error?.message ?? error}`)
       }
     }
-    // 2) Fallback: first available DSH provider/model in the configured catalog.
-    const { providers } = buildRouteFallback(llm)
+    // 2) Use DSH's configured default model first. This is the exact route
+    //    shown/used by the host (e.g. agent/xing4.1-preview), not a possibly
+    //    unrelated first entry from the provider catalog.
+    if (usablePrimary) {
+      return { route: usablePrimary, configure: undefined, source: 'default' }
+    }
+    // 3) Fallback: first available DSH provider/model in the configured catalog.
     for (const p of providers) {
       const pid = asText(p?.id ?? p?.provider ?? p?.name)
       if (!pid) continue
@@ -243,17 +266,19 @@ export class LlmGrader {
         if (mid) return { route: { provider: pid, model: mid }, configure: undefined, source: 'catalog' }
       }
     }
-    throw new GradeError('DSH_LLM_UNAVAILABLE', 'DSH 没有可用的已配置模型（辅助模型与模型目录均为空）；请先在 DSH 设置中配置模型后再评级。', 503)
+    throw new GradeError('DSH_LLM_UNAVAILABLE', 'DSH 没有可用的已配置模型（默认模型、辅助模型与模型目录均为空）；请先在 DSH 设置中配置模型后再评级。', 503)
   }
 
   async ask(system, user) {
     const llm = this._llm()
     const controller = new AbortController()
     let timedOut = false
+    let routeLabel = ''
     const timer = setTimeout(() => { timedOut = true; controller.abort() }, this.timeoutMs)
     try {
       const resolved = await this._resolveRoute(llm, controller.signal)
       const { route, configure, source } = resolved
+      routeLabel = `${route.provider}/${route.model}（${source}）`
       const call = await llm.prepareCall({ ...route, maxTokens: this.maxTokens }, controller.signal, configure)
       const options = {
         ...call.config,
@@ -281,7 +306,7 @@ export class LlmGrader {
         const failure = finish.failure || {}
         const detail = asText(failure.message || failure.code) || '未知模型错误'
         const code = asText(failure.code)
-        throw new GradeError('DSH_LLM_FAILED', `DSH 模型调用失败${code ? `（${code}）` : ''}：${detail}`, 502)
+        throw new GradeError('DSH_LLM_FAILED', `DSH 模型调用失败（${routeLabel}）${code ? `（${code}）` : ''}：${detail}`, 502)
       }
       if (finish && finish.kind === 'aborted') {
         throw new GradeError('DSH_LLM_ABORTED', 'DSH 模型调用已取消', 502)
@@ -304,7 +329,7 @@ export class LlmGrader {
       }
       const mapped = codeMap[code] || 'DSH_LLM_FAILED'
       const status = mapped === 'DSH_LLM_UNAVAILABLE' ? 503 : (mapped === 'DSH_LLM_QUOTA_EXHAUSTED' ? 402 : (mapped === 'DSH_LLM_RATE_LIMITED' ? 429 : 502))
-      throw new GradeError(mapped, `DSH 模型调用失败${code ? `（${code}）` : ''}：${error?.message || error}`, status)
+      throw new GradeError(mapped, `DSH 模型调用失败${routeLabel ? `（${routeLabel}）` : ''}${code ? `（${code}）` : ''}：${error?.message || error}`, status)
     } finally {
       clearTimeout(timer)
     }

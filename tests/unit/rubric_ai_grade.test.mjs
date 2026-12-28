@@ -175,6 +175,45 @@ try {
   // Missing DSH LLM service -> clear unavailable error, never constructs own LLM client.
   await assert.rejects(() => new LlmGrader({ ctx: { get() { return undefined } } }).grade({ rubric: singleRubric, finding: {} }), /DSH 宿主模型服务不可用/)
 
+  // 5) Real DSH shape: auxiliaryModel service has no .resolve; use agentDefaultModel.currentSelection()
+  //    instead of picking the first (possibly unusable) provider catalog entry.
+  let attempted = null
+  const defaultRouteLlm = {
+    listProviders() { return [{ id: 'deepseek-account', name: 'DeepSeek Account' }, { id: 'agent', name: 'Agent' }] },
+    async listModels(pid) {
+      if (pid === 'deepseek-account') return [{ id: 'bad-account-model' }]
+      return [{ id: 'xing4.1-preview' }]
+    },
+    async prepareCall(config, signal, configure) {
+      attempted = { config, configure }
+      return {
+        config: { ...config },
+        stream() {
+          return (async function* () {
+            yield { type: 'text-delta', index: 0, text: reply }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      }
+    },
+    async *stream() { yield { type: 'finish', reason: { kind: 'stop' } } },
+  }
+  const realShapeCtx = {
+    get(name) {
+      if (name === 'llm') return defaultRouteLlm
+      if (name === 'auxiliaryModel') return { list() { return [] }, previewAutomatic() { return [] } }
+      if (name === 'agentDefaultModel') return { currentSelection() { return { provider: 'agent', model: 'xing4.1-preview' } } }
+      return undefined
+    },
+  }
+  const defaultGrader = new LlmGrader({ ctx: realShapeCtx, timeoutMs: 5000 })
+  const defaultGraded = await defaultGrader.grade({ rubric: singleRubric, finding: { id: 'F2', title: 'demo' } })
+  assert.equal(attempted.config.provider, 'agent')
+  assert.equal(attempted.config.model, 'xing4.1-preview')
+  assert.equal(defaultGraded.grade.model.provider, 'agent')
+  assert.equal(defaultGraded.grade.model.model, 'xing4.1-preview')
+  assert.equal(defaultGraded.grade.model.source, 'default')
+
   console.log('rubric-ai-grade-ok')
 } finally {
   await rm(dir, { recursive: true, force: true })
