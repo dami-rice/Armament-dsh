@@ -1,3 +1,11 @@
+## DSH 插件 0.11.0：Scout/Lead/Probe、Planner 态势简报、授权范围粒度与自动评级补偿（2027-01-01）
+
+- **Scout/Lead/Probe 线索闭环**：新增 `lead_store.js` 持久化线索库与 `armament_probe` / `armament_lead` 工具；Worker 支持 scout/verify 双模式纪律，把匿名探测到的新端点、新参数、鉴权差异写入 lead 并回报 Planner；Planner 提示词与自动派单提示加入线索态势、scout 模式与反水洞闸门。
+- **Planner 态势简报与意图模板**：Planner 唤醒与意图创建流程升级为 Situation Brief 驱动，补充可直接定位高价值攻击面的意图模板，减少只围绕登录表单打转。
+- **授权 scope 粒度修复**：`scope/v4` 端点支持 `all_ports` 与 `subdomains`；裸域名/通配域名自动扩展为根域 + 全部子域 + 全部端口，显式 URL（如 `https://kwxt.jhun.edu.cn`）与 `host:port` 保持精确 scheme/host/port 授权；Python/JS 的 normalize、URL/endpoint 匹配、subset 判定与策略检查同步支持 wildcard scope。
+- **自动 AI 评级可靠性**：自动评级失败自动重试最多 3 次并带退避；连续失败进入冷却避免补偿扫描消耗模型调用；finding 复核为 `confirm` 且无评级时补触发（不覆盖已有/手动评级）；插件启动后 5 秒及之后每 3 分钟补偿扫描缺失 `rubric_grade` 的 finding。
+- **测试**：新增 `tests/unit/lead_probe_scout.test.mjs` 与 `tests/unit/auto_grade_resilience.test.mjs`；补充自动评级重试、跳过已有评级与补偿扫描用例。
+
 ## DSH 插件 0.10.0：自动 AI 评级、默认自动派单与 Planner/Worker 渗透思维升级（2026-12-28）
 
 - **finding 自动 AI 评级**：`ArmamentService.dshRecord` 每次写入 `kind=finding`（含去重合并）都会把 `target::finding_id` 加入后台串行队列，250ms 防抖后调用 `gradeFinding` 按默认评分手册（如 `edusrc`）评级并覆盖正式 `severity`/`severity_final`；成功/失败写入 `finding_auto_grade` 审计，失败不影响 `armament_record` 返回。工具输出与描述同步提示“写入 finding 后自动触发 AI 评级并覆盖正式定级”。

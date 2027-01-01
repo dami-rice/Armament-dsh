@@ -194,11 +194,12 @@ echo "exit=$?"          # 3 = close:false
 ## 附：统一出站执行规则（由 prompts/source 单源生成）
 
 <!-- AUTO-GEN:EXEC_RULES -->
-<!-- @generated-file-sha256: 557f954f86000afe7c6908320465b0ca9745c9faf221bede329e2b058f1bb595 -->
+<!-- @generated-file-sha256: 290e62470105a2972f82acb900a9d4740f057a89ea2bf8a7068ccdcf2cb6169e -->
 ## 统一出站执行与边界规则（单一真源）
 
 ### 1. 发包方式：armament_exec 直接发包 + 全局代理池
 - 所有 shell 命令与目标请求统一通过 `armament_exec(script="...")` 执行（POSIX bash，工作目录默认为目标目录）。Worker 不要绕过 `armament_exec` 用未受管的 shell 直接访问目标，也不要在脚本里手写固定代理地址。
+- 单个 HTTP 基线/差分探测优先用 `armament_probe(url=..., method=..., retries=2/3)`（同样走当前 Worker 出口与代理池，自动把原始请求/响应落盘到 `evidence/probes/PR-*.json|.body`，返回 evidence_ref 并自动登记/更新 Lead 基线）；复杂脚本、批量枚举或需要解析/解码时再用 `armament_exec`。发现新入口/隐藏参数/分支开关/兄弟路由时用 `armament_lead` 结构化登记（Probe 也会自动合并），不要只写在对话里。
 - `armament_exec` 直接发包，不再经过 mproxy 流量录制，也没有租约请求头、CA 证书或网络层硬闸。执行器按全局共享代理池的默认出口自动注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（curl 与 Python 均生效）。
 - 出口选择：省略 `proxy` 参数时走插件面板设置的默认出口；需要临时换出口时传 `proxy="<代理 id 或名称>"`；需要本次不走代理、直接出口时传 `proxy="direct"`（中文“直连”也可）。代理池为空或默认代理失效时执行器会回退直连并在输出里给出提示。`PROXY_INVALID` 表示显式指定的代理不存在/已禁用/地址非法，核对代理池后再试，不要反复猜 id。
 - 不要在脚本里硬编码 `HTTP_PROXY`/`--proxy` 覆盖执行器注入；想换出口就用 `proxy` 参数。若需要真实浏览器访问目标，使用 `createBrowserSession` 创建隔离浏览器会话（同样遵循代理池默认出口/显式 `direct` 选择），用完调用 `closeBrowserSession`。

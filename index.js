@@ -180,6 +180,32 @@ export function apply(ctx, config = {}) {
 
   register({
     kind: 'exact',
+    path: '/api/armament/targets/delete',
+    auth: 'required',
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        res.setHeader?.('allow', 'POST')
+        sendJson(res, 405, { ok: false, error: 'METHOD_NOT_ALLOWED', message: '仅支持 POST' })
+        return
+      }
+      try {
+        const body = await readJsonBody(req)
+        const targets = Array.isArray(body.targets)
+          ? body.targets
+          : (typeof body.target === 'string' ? [body.target] : [])
+        if (!targets.length) {
+          sendJson(res, 400, { ok: false, error: 'INVALID_PARAMS', message: '缺少 targets（项目名数组）' })
+          return
+        }
+        sendJson(res, 200, await service.deleteTargets(targets))
+      } catch (error) {
+        sendError(res, error)
+      }
+    },
+  }, 'armament: /api/armament/targets/delete')
+
+  register({
+    kind: 'exact',
     path: '/api/armament/session',
     auth: 'required',
     async handler(req, res) {

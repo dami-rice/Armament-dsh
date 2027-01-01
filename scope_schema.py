@@ -212,6 +212,9 @@ def _norm_endpoint(ep, global_methods, scope_scheme=None):
         _err("endpoint.subdomains 必须是布尔值")
     if subdomains and _is_ip_literal(host):
         _err("IP 字面地址不能开启 subdomains：%r" % host)
+    all_ports = ep.get("all_ports", False)
+    if not isinstance(all_ports, bool):
+        _err("endpoint.all_ports 必须是布尔值")
     inc = _norm_path_list(ep.get("include_paths"), True)
     exc = _norm_path_list(ep.get("exclude_paths"), False)
     if ep.get("allowed_methods") is None or ep.get("allowed_methods") == []:
@@ -220,7 +223,7 @@ def _norm_endpoint(ep, global_methods, scope_scheme=None):
         emethods = _norm_methods(ep.get("allowed_methods"), global_methods)
     if not set(emethods).issubset(set(global_methods)):
         _err("endpoint.allowed_methods 超出全局 allowed_methods：%r" % emethods)
-    return {
+    out = {
         "scheme": scheme,
         "host": host,
         "port": port,
@@ -229,6 +232,10 @@ def _norm_endpoint(ep, global_methods, scope_scheme=None):
         "exclude_paths": exc,
         "allowed_methods": emethods,
     }
+    # 只为兼容旧签名：all_ports=false 时不写键，避免改变历史 scope_mac 的 canonical JSON。
+    if all_ports:
+        out["all_ports"] = True
+    return out
 
 
 def normalize_scope(raw):
@@ -256,8 +263,8 @@ def normalize_scope(raw):
         if k not in seen:
             seen.add(k)
             eps.append(ne)
-    eps.sort(key=lambda x: (x["scheme"], x["host"], x["port"], x["include_paths"],
-                            x["exclude_paths"], x["allowed_methods"]))
+    eps.sort(key=lambda x: (x["scheme"], x["host"], x["port"], bool(x.get("all_ports")),
+                            x["include_paths"], x["exclude_paths"], x["allowed_methods"]))
     ks = raw.get("kill_switch", False)
     if not isinstance(ks, bool):
         ks = bool(ks)
@@ -370,7 +377,11 @@ def _subset_violations_for(c_norm, p_norm):
         matched = False
         why = ""
         for pe in p_eps:
-            if pe["scheme"] != ce["scheme"] or pe["port"] != ce["port"]:
+            if pe["scheme"] != ce["scheme"]:
+                continue
+            if pe.get("all_ports"):
+                pass
+            elif ce.get("all_ports") or pe["port"] != ce["port"]:
                 continue
             if not _host_covered_by(ce, pe):
                 continue
@@ -593,7 +604,11 @@ def as_canonical_scope(doc):
 
 def _ep_key(ep):
     h = ep["host"]
-    return ("[%s]:%d" % (h, ep["port"])) if ":" in h else ("%s:%d" % (h, ep["port"]))
+    host_part = ("[%s]" % h) if ":" in h else h
+    if ep.get("subdomains"):
+        host_part = "*." + host_part
+    port_part = "*" if ep.get("all_ports") else str(ep["port"])
+    return "%s:%s" % (host_part, port_part)
 
 
 def legacy_view_for_target_scope(canonical):
@@ -669,7 +684,7 @@ def endpoint_matches_url(ep, url, method=None):
     ehost = str(ep.get("host") or "").strip("[]").lower()
     if ehost.endswith("."):
         ehost = ehost[:-1]
-    if scheme != escheme or port != eport:
+    if scheme != escheme or (not ep.get("all_ports") and port != eport):
         return False
     # 临时对象复用统一规则
     tmp_ep = {"host": ehost, "subdomains": bool(ep.get("subdomains", False)),
@@ -694,7 +709,7 @@ def _matched_endpoints(norm_scope, url):
     scheme, host, port, cpath = parts
     matched = []
     for ep in norm_scope["endpoints"]:
-        if ep["scheme"] != scheme or ep["port"] != port:
+        if ep["scheme"] != scheme or (not ep.get("all_ports") and ep["port"] != port):
             continue
         if not _host_matches_ep(ep, host):
             continue

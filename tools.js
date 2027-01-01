@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises'
 import { resolve as resolvePath } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { formatAutoDispatchText } from './autodispatch.js'
+import { LEAD_STATES, LEAD_STATE_CN } from './lead_store.js'
 import { buildWorkerTaskPrompt, targetRuntimePaths } from './worker_prompt.js'
 import {
   BridgeError,
@@ -17,8 +18,8 @@ import {
 } from './service.js'
 
 // <AUTO-GEN:EXEC_RULES>
-// @generated-file-sha256: adfca38cd0405a523c4e49b14babcfb53332a859328f4e7643e48290b10ca7af
-const MANAGED_EXEC_RULES_B3 = "## 统一出站执行与边界规则（单一真源）\n\n### 1. 发包方式：armament_exec 直接发包 + 全局代理池\n- 所有 shell 命令与目标请求统一通过 `armament_exec(script=\"...\")` 执行（POSIX bash，工作目录默认为目标目录）。Worker 不要绕过 `armament_exec` 用未受管的 shell 直接访问目标，也不要在脚本里手写固定代理地址。\n- `armament_exec` 直接发包，不再经过 mproxy 流量录制，也没有租约请求头、CA 证书或网络层硬闸。执行器按全局共享代理池的默认出口自动注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（curl 与 Python 均生效）。\n- 出口选择：省略 `proxy` 参数时走插件面板设置的默认出口；需要临时换出口时传 `proxy=\"<代理 id 或名称>\"`；需要本次不走代理、直接出口时传 `proxy=\"direct\"`（中文“直连”也可）。代理池为空或默认代理失效时执行器会回退直连并在输出里给出提示。`PROXY_INVALID` 表示显式指定的代理不存在/已禁用/地址非法，核对代理池后再试，不要反复猜 id。\n- 不要在脚本里硬编码 `HTTP_PROXY`/`--proxy` 覆盖执行器注入；想换出口就用 `proxy` 参数。若需要真实浏览器访问目标，使用 `createBrowserSession` 创建隔离浏览器会话（同样遵循代理池默认出口/显式 `direct` 选择），用完调用 `closeBrowserSession`。\n\n### 2. 启动自检与 attach 顺序\n1. 第一步本地自检：在 `armament_exec` 内执行临时文件 `mktemp` 读写（例如 `P=$(mktemp \"${TMPDIR:-/tmp}/apf-pf.XXXXXX\") && printf ok > \"$P\" && cat \"$P\" && rm -f \"$P\"`），成功调用 `armament_preflight(ok=true)`；失败传 `ok=false, detail=\"报错摘要\"` 并结束，不要 attach。\n2. 第二步绑定派单：调用 `armament_attach(intent_id=..., assignment_id=...)` 绑定 Planner 派单（禁止调用 `armament_claim` 自行抢单或重领）。attach 成功后插件每 60 秒自动心跳；派单没有 TTL 租约，也不注入 fencing 请求头。正常收尾必须调用 `armament_finish`。\n3. 目标绑定：托管 Worker 可省略工具 `target` 参数（自动使用派单目标）；显式传入必须等于派单目标，否则返回 `TARGET_SCOPE_MISMATCH`。不要在脚本里读取 `.worker_token`、`.tokens` 等凭据文件，不要直接改 Armament 数据目录文件（统一走宿主工具回写）。\n\n### 3. 授权边界与人工流程（不靠网络层硬拦）\n- 授权范围以 mission/scope 与用户明确确认为准：默认仅做只读测试（GET/HEAD/OPTIONS）。需要写/上传/删除、改状态或扩大 hosts/端口范围时，先向用户说明业务理由并申请；由用户确认后通过 `armament_action(action=\"mission_update\", ...)` 更新 scope/任务合同，或由用户在面板确认扩权。插件已取消一次性 `actionRef` / Grant 令牌：用户确认后直接执行并写入审计日志。\n- 代理直连（`proxy=\"direct\"`）只是出口选择，不代表可以越过授权范围；不要因为删掉了网络层硬拦截就擅自扩大目标、方法或进行破坏性操作。破坏性/越权行为仍以授权边界与用户确认为准。\n- 不再统计请求配额或预算；不要因为“预算/配额”字眼自行停止或减少正常测试。真正需要判断是否继续投入时，按第 4 节走继续确认。\n\n### 4. AI 主动继续确认（armament_ask_continue）\n- 当你认真尝试过主要思路、连续多轮没有进展、判断当前方向可能无法突破时，调用 `armament_ask_continue(reason=\"...\", progress=\"...\")`：插件会在用户面板弹窗询问“继续 / 换方向 / 停止”，并阻塞等待用户选择；超时未响应默认按停止处理。\n- 不要一遇到小失败、小挫折或单条思路暂时不通就调用；也不要过度保守。只有方向试得差不多、确需用户决定是否继续投入或换方向时才问，并写清已试过什么、卡在哪里、剩余可能性与不确定性。\n- 用户选择【继续】：调整思路继续尝试，不要原样重复失败请求。用户选择【换方向】：停止当前死路，转向其它测试思路/漏洞类型/入口。用户选择【停止】：停止发新请求，整理已得结果并调用 `armament_finish` 收尾（按实际选 `exhausted` / `blocked` / `stopped`）。\n\n### 5. 常见错误处理\n- `TARGET_SCOPE_MISMATCH`：显式传入的 target 与派单目标不一致；省略 target 或改成一致的目标名。\n- `TARGET_NOT_FOUND` / `TARGET_OUTSIDE_WORKSPACE`：目标目录不存在或不在允许工作区；报告 Planner，不要自行切换目录。\n- `ASSIGNMENT_STALE` / `WORKER_NOT_FOUND`：当前派单已关闭/隔离/重派或未 attach；停止发请求并报告 Planner，等待新派单。\n- `PORTABLE_RUNTIME_INCOMPLETE`：便携运行时缺少 bash/python；把原始报错报告 Planner，不要伪造执行结果。\n- `PROXY_INVALID`：显式指定的代理不存在/已禁用/格式非法；省略 `proxy` 用默认出口或改用 `direct`。\n- `INTENT_NOT_ACTIVE`：浏览器会话或派单未处于 active attached 状态；先检查 attach 与派单状态。\n- 目标返回的 HTTP 4xx/5xx 是测试观察结果，不是插件拦截；按测试计划判断是否需要记录证据或调整策略，不要冒充插件错误码。\n\n## 错误码与处理对照（直接发包模式）\n\n`armament_exec` 不再经 mproxy 裁决，也没有租约/预算/网络层拦截错误码。下面只列当前仍可能出现的插件错误；目标业务响应按真实 HTTP 状态处理。\n\n| code | 含义与处理 |\n| --- | --- |\n| `TARGET_SCOPE_MISMATCH` | 显式传入的 target 与当前派单目标不一致；省略 target 自动使用派单目标。 |\n| `TARGET_NOT_FOUND` | 派单记录的目标目录不存在；停止执行并报告 Planner 核对目标。 |\n| `TARGET_OUTSIDE_WORKSPACE` | 目标路径不在允许的工作区根下；报告 Planner，不要放到系统路径。 |\n| `ASSIGNMENT_STALE` | 当前派单已关闭/隔离/重派，旧派单不能再执行；停止请求，等 Planner 重新派单。 |\n| `WORKER_NOT_FOUND` | 当前会话没有运行中的托管 Worker 派单；确认先由 Planner 派发并 attach。 |\n| `INTENT_NOT_ACTIVE` | 创建浏览器会话等操作需要 active attached 的派单；先完成 attach 或等待新派单。 |\n| `PORTABLE_RUNTIME_INCOMPLETE` | 便携 bash/python 运行时缺失；把报错摘要报告 Planner，不要伪造成功结果。 |\n| `PROXY_INVALID` | 显式指定的代理 id/名称不存在、已禁用或 URL 非法；省略 proxy 用默认出口，或改用 `proxy=\"direct\"`。 |\n| `INVALID_PARAMS` | 工具参数缺失或不合法（如 `armament_ask_continue` 缺 reason、decision 非法）；按报错修正参数。 |\n| `CONTINUE_NOT_FOUND` | 继续确认请求已处理或已过期（面板弹窗已关闭）；不要重复提交同一个决定。 |\n| `CONTROL_DISABLED` | 插件配置禁止控制动作（allowControl=false）；只做只读执行并报告 Planner。 |\n\n### 继续确认（armament_ask_continue）语义\n- 工具会阻塞等待面板弹窗结果：`decision=continue`（继续）、`decision=redirect`（换方向）、`decision=stop`（停止）；`status=timeout` 表示用户未在时限内响应，按 `stop` 处理。\n- 不要滥用：只在主要方向已认真尝试、连续无进展、判断可能无法继续突破时询问；小失败自行调整，不要一遇挫折就问。\n- 收到 `stop` 后不要再发目标请求，整理证据并 `armament_finish`；收到 `redirect` 后换方向；收到 `continue` 后换思路继续。"
+// @generated-file-sha256: 79582f9d13f11d227bc7163aaac701617a4d135fd825e827def98ca28252f981
+const MANAGED_EXEC_RULES_B3 = "## 统一出站执行与边界规则（单一真源）\n\n### 1. 发包方式：armament_exec 直接发包 + 全局代理池\n- 所有 shell 命令与目标请求统一通过 `armament_exec(script=\"...\")` 执行（POSIX bash，工作目录默认为目标目录）。Worker 不要绕过 `armament_exec` 用未受管的 shell 直接访问目标，也不要在脚本里手写固定代理地址。\n- 单个 HTTP 基线/差分探测优先用 `armament_probe(url=..., method=..., retries=2/3)`（同样走当前 Worker 出口与代理池，自动把原始请求/响应落盘到 `evidence/probes/PR-*.json|.body`，返回 evidence_ref 并自动登记/更新 Lead 基线）；复杂脚本、批量枚举或需要解析/解码时再用 `armament_exec`。发现新入口/隐藏参数/分支开关/兄弟路由时用 `armament_lead` 结构化登记（Probe 也会自动合并），不要只写在对话里。\n- `armament_exec` 直接发包，不再经过 mproxy 流量录制，也没有租约请求头、CA 证书或网络层硬闸。执行器按全局共享代理池的默认出口自动注入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（curl 与 Python 均生效）。\n- 出口选择：省略 `proxy` 参数时走插件面板设置的默认出口；需要临时换出口时传 `proxy=\"<代理 id 或名称>\"`；需要本次不走代理、直接出口时传 `proxy=\"direct\"`（中文“直连”也可）。代理池为空或默认代理失效时执行器会回退直连并在输出里给出提示。`PROXY_INVALID` 表示显式指定的代理不存在/已禁用/地址非法，核对代理池后再试，不要反复猜 id。\n- 不要在脚本里硬编码 `HTTP_PROXY`/`--proxy` 覆盖执行器注入；想换出口就用 `proxy` 参数。若需要真实浏览器访问目标，使用 `createBrowserSession` 创建隔离浏览器会话（同样遵循代理池默认出口/显式 `direct` 选择），用完调用 `closeBrowserSession`。\n\n### 2. 启动自检与 attach 顺序\n1. 第一步本地自检：在 `armament_exec` 内执行临时文件 `mktemp` 读写（例如 `P=$(mktemp \"${TMPDIR:-/tmp}/apf-pf.XXXXXX\") && printf ok > \"$P\" && cat \"$P\" && rm -f \"$P\"`），成功调用 `armament_preflight(ok=true)`；失败传 `ok=false, detail=\"报错摘要\"` 并结束，不要 attach。\n2. 第二步绑定派单：调用 `armament_attach(intent_id=..., assignment_id=...)` 绑定 Planner 派单（禁止调用 `armament_claim` 自行抢单或重领）。attach 成功后插件每 60 秒自动心跳；派单没有 TTL 租约，也不注入 fencing 请求头。正常收尾必须调用 `armament_finish`。\n3. 目标绑定：托管 Worker 可省略工具 `target` 参数（自动使用派单目标）；显式传入必须等于派单目标，否则返回 `TARGET_SCOPE_MISMATCH`。不要在脚本里读取 `.worker_token`、`.tokens` 等凭据文件，不要直接改 Armament 数据目录文件（统一走宿主工具回写）。\n\n### 3. 授权边界与人工流程（不靠网络层硬拦）\n- 授权范围以 mission/scope 与用户明确确认为准：默认仅做只读测试（GET/HEAD/OPTIONS）。需要写/上传/删除、改状态或扩大 hosts/端口范围时，先向用户说明业务理由并申请；由用户确认后通过 `armament_action(action=\"mission_update\", ...)` 更新 scope/任务合同，或由用户在面板确认扩权。插件已取消一次性 `actionRef` / Grant 令牌：用户确认后直接执行并写入审计日志。\n- 代理直连（`proxy=\"direct\"`）只是出口选择，不代表可以越过授权范围；不要因为删掉了网络层硬拦截就擅自扩大目标、方法或进行破坏性操作。破坏性/越权行为仍以授权边界与用户确认为准。\n- 不再统计请求配额或预算；不要因为“预算/配额”字眼自行停止或减少正常测试。真正需要判断是否继续投入时，按第 4 节走继续确认。\n\n### 4. AI 主动继续确认（armament_ask_continue）\n- 当你认真尝试过主要思路、连续多轮没有进展、判断当前方向可能无法突破时，调用 `armament_ask_continue(reason=\"...\", progress=\"...\")`：插件会在用户面板弹窗询问“继续 / 换方向 / 停止”，并阻塞等待用户选择；超时未响应默认按停止处理。\n- 不要一遇到小失败、小挫折或单条思路暂时不通就调用；也不要过度保守。只有方向试得差不多、确需用户决定是否继续投入或换方向时才问，并写清已试过什么、卡在哪里、剩余可能性与不确定性。\n- 用户选择【继续】：调整思路继续尝试，不要原样重复失败请求。用户选择【换方向】：停止当前死路，转向其它测试思路/漏洞类型/入口。用户选择【停止】：停止发新请求，整理已得结果并调用 `armament_finish` 收尾（按实际选 `exhausted` / `blocked` / `stopped`）。\n\n### 5. 常见错误处理\n- `TARGET_SCOPE_MISMATCH`：显式传入的 target 与派单目标不一致；省略 target 或改成一致的目标名。\n- `TARGET_NOT_FOUND` / `TARGET_OUTSIDE_WORKSPACE`：目标目录不存在或不在允许工作区；报告 Planner，不要自行切换目录。\n- `ASSIGNMENT_STALE` / `WORKER_NOT_FOUND`：当前派单已关闭/隔离/重派或未 attach；停止发请求并报告 Planner，等待新派单。\n- `PORTABLE_RUNTIME_INCOMPLETE`：便携运行时缺少 bash/python；把原始报错报告 Planner，不要伪造执行结果。\n- `PROXY_INVALID`：显式指定的代理不存在/已禁用/格式非法；省略 `proxy` 用默认出口或改用 `direct`。\n- `INTENT_NOT_ACTIVE`：浏览器会话或派单未处于 active attached 状态；先检查 attach 与派单状态。\n- 目标返回的 HTTP 4xx/5xx 是测试观察结果，不是插件拦截；按测试计划判断是否需要记录证据或调整策略，不要冒充插件错误码。\n\n## 错误码与处理对照（直接发包模式）\n\n`armament_exec` 不再经 mproxy 裁决，也没有租约/预算/网络层拦截错误码。下面只列当前仍可能出现的插件错误；目标业务响应按真实 HTTP 状态处理。\n\n| code | 含义与处理 |\n| --- | --- |\n| `TARGET_SCOPE_MISMATCH` | 显式传入的 target 与当前派单目标不一致；省略 target 自动使用派单目标。 |\n| `TARGET_NOT_FOUND` | 派单记录的目标目录不存在；停止执行并报告 Planner 核对目标。 |\n| `TARGET_OUTSIDE_WORKSPACE` | 目标路径不在允许的工作区根下；报告 Planner，不要放到系统路径。 |\n| `ASSIGNMENT_STALE` | 当前派单已关闭/隔离/重派，旧派单不能再执行；停止请求，等 Planner 重新派单。 |\n| `WORKER_NOT_FOUND` | 当前会话没有运行中的托管 Worker 派单；确认先由 Planner 派发并 attach。 |\n| `INTENT_NOT_ACTIVE` | 创建浏览器会话等操作需要 active attached 的派单；先完成 attach 或等待新派单。 |\n| `PORTABLE_RUNTIME_INCOMPLETE` | 便携 bash/python 运行时缺失；把报错摘要报告 Planner，不要伪造成功结果。 |\n| `PROXY_INVALID` | 显式指定的代理 id/名称不存在、已禁用或 URL 非法；省略 proxy 用默认出口，或改用 `proxy=\"direct\"`。 |\n| `INVALID_PARAMS` | 工具参数缺失或不合法（如 `armament_ask_continue` 缺 reason、decision 非法）；按报错修正参数。 |\n| `CONTINUE_NOT_FOUND` | 继续确认请求已处理或已过期（面板弹窗已关闭）；不要重复提交同一个决定。 |\n| `CONTROL_DISABLED` | 插件配置禁止控制动作（allowControl=false）；只做只读执行并报告 Planner。 |\n\n### 继续确认（armament_ask_continue）语义\n- 工具会阻塞等待面板弹窗结果：`decision=continue`（继续）、`decision=redirect`（换方向）、`decision=stop`（停止）；`status=timeout` 表示用户未在时限内响应，按 `stop` 处理。\n- 不要滥用：只在主要方向已认真尝试、连续无进展、判断可能无法继续突破时询问；小失败自行调整，不要一遇挫折就问。\n- 收到 `stop` 后不要再发目标请求，整理证据并 `armament_finish`；收到 `redirect` 后换方向；收到 `continue` 后换思路继续。"
 // </AUTO-GEN:EXEC_RULES>
 
 export const name = 'armament-tools'
@@ -110,6 +111,20 @@ function formatStandardText(out) {
   if (out?.removed !== undefined) lines.unshift(out.removed ? '已删除目标级自定义标准，恢复内置 DSH 默认。' : '目标没有自定义标准，当前已是内置 DSH 默认。')
   if (out?.action === 'set') lines.unshift('已保存目标级自定义漏洞标准，并已按新标准重新计算 finding。')
   return lines.join('\n')
+}
+
+function formatLeadLine(l) {
+  const parts = [
+    `${l.id}｜${LEAD_STATE_CN[l.state] || l.state}｜${l.method} ${l.url}`,
+    l.params?.length ? `参数:${l.params.join(',')}` : '',
+    l.preconditions?.length ? `前置:${l.preconditions.join('；')}` : '',
+    l.branch_switches?.length ? `分支开关:${l.branch_switches.join('；')}` : '',
+    l.sibling_routes?.length ? `兄弟入口:${l.sibling_routes.join('；')}` : '',
+    l.baseline?.status !== undefined ? `基线 ${l.baseline.status}/${l.baseline.length}B` : '',
+    l.intent_id ? `意图 ${l.intent_id}` : '',
+    l.notes ? `备注:${String(l.notes).slice(0, 160)}` : '',
+  ]
+  return parts.filter(Boolean).join('｜')
 }
 
 /** DSH conversation/session id of the calling agent, used for per-conversation project binding. */
@@ -320,6 +335,77 @@ export function apply(ctx, config = {}) {
     },
   })
 
+  add({
+    name: 'armament_lead',
+    host: 'independent',
+    description: '维护目标级「攻击面 Lead 线索账本」（Router 与 Worker 均可使用）：把发现的入口/接口、隐藏参数、分支开关、前置条件、兄弟入口和响应基线结构化登记，避免只在一句话里丢失线索。action=add 新增/按 method+路径合并同一接口；action=update 更新线索状态/前置条件/备注；action=list 按状态查看线索。state 取值：new/exploring/needs_precondition/candidate/confirmed_vuln/ruled_out/dead。重要：0 字节/统一错误页/跳登录/503 不能直接标 ruled_out，应标 needs_precondition 或保持 new，并在 notes 写清未到达分支的证明缺口。',
+    parameters: {
+      action: { type: 'string', required: true, description: 'add | update | list。' },
+      lead_id: { type: 'string', description: 'update 时必填线索 id（add 可省略，由方法+URL 自动生成/合并）。' },
+      url: { type: 'string', description: 'add 时必填的完整 URL（含关键查询参数名；可带示例值）。' },
+      method: { type: 'string', description: 'HTTP 方法，默认 GET。' },
+      params: { type: 'string', description: '参数名列表，逗号或换行分隔（如 account,pwdAnswer1,pwdAnswer2,sfzjh）。' },
+      source: { type: 'string', description: '线索来源（如 page_js / form_action / response_header / js_api / worker_note）。' },
+      source_ref: { type: 'string', description: '来源引用（页面 URL、evidence_ref 或文件路径）。' },
+      auth: { type: 'string', description: '认证上下文（anonymous / authenticated / admin 等）。' },
+      preconditions: { type: 'string', description: '到达业务分支所需的前置条件/隐藏参数，逗号或换行分隔。' },
+      branch_switches: { type: 'string', description: '分支切换参数或枚举说明（如 id=account2 回显密码问题；type=yz 进入重置分支），逗号或换行分隔。' },
+      sibling_routes: { type: 'string', description: '兄弟入口/新旧版本路由（如旧版 /jsxsd 找回密码页、GET/POST 变体），逗号或换行分隔。' },
+      state: { type: 'string', description: '线索状态：new / exploring / needs_precondition / candidate / confirmed_vuln / ruled_out / dead。' },
+      notes: { type: 'string', description: '观察结论、差分数据、下一步建议；不要把未验证推测写成结论。' },
+      baseline: { type: 'string', description: '可选 JSON 对象字符串：{"status":200,"length":0,"hash":"...","snippet":"..."}（一般由 armament_probe 自动写入，也可手工登记）。' },
+      target: { type: 'string', description: '目标名称；省略时 Router 使用本对话绑定项目，托管 Worker 自动使用派单目标。' },
+    },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute(args, exec) {
+      try {
+        const action = String(args.action || '').trim().toLowerCase()
+        const sid = sessionIdOf(exec)
+        const agent = agentKeyOf(exec)
+        if (action === 'list') {
+          const out = await svc.listLeads(args.target, { state: args.state || '', limit: 50, sessionId: sid, agent })
+          if (!out.leads?.length) return `目标 ${out.target} 的线索账本暂无匹配线索（state=${args.state || '全部'}）。`
+          return [`目标 ${out.target} 线索（${out.leads.length} 条）：`, ...out.leads.map(l => `- ${formatLeadLine(l)}`)].join('\n')
+        }
+        const state = String(args.state || '').trim().toLowerCase()
+        if (state && !LEAD_STATES.includes(state)) {
+          throw new BridgeError('INVALID_PARAMS', `state 只允许 ${LEAD_STATES.join('/')}`, 400)
+        }
+        const baseline = args.baseline ? parseJsonObject(args.baseline) : undefined
+        if (action === 'update') {
+          if (!args.lead_id) throw new BridgeError('INVALID_PARAMS', 'action=update 需要 lead_id', 400)
+          const out = await svc.updateLead(args.target, args.lead_id, {
+            state: state || undefined,
+            params: args.params !== undefined ? splitList(args.params) : undefined,
+            auth: args.auth, source: args.source, source_ref: args.source_ref,
+            preconditions: args.preconditions !== undefined ? splitList(args.preconditions) : undefined,
+            branch_switches: args.branch_switches !== undefined ? splitList(args.branch_switches) : undefined,
+            sibling_routes: args.sibling_routes !== undefined ? splitList(args.sibling_routes) : undefined,
+            notes: args.notes !== undefined ? args.notes : undefined,
+            baseline,
+          }, { sessionId: sid, agent })
+          return `已更新线索：${formatLeadLine(out.lead)}`
+        }
+        if (action === 'add') {
+          if (!args.url) throw new BridgeError('INVALID_PARAMS', 'action=add 需要 url', 400)
+          const out = await svc.addLead(args.target, {
+            url: args.url, method: args.method || 'GET',
+            params: splitList(args.params || ''),
+            source: args.source || 'manual', source_ref: args.source_ref || '',
+            auth: args.auth || '', preconditions: splitList(args.preconditions || ''),
+            branch_switches: splitList(args.branch_switches || ''),
+            sibling_routes: splitList(args.sibling_routes || ''),
+            state: state || undefined, notes: args.notes || '', baseline,
+          }, { sessionId: sid, agent })
+          return `${out.merged ? '已合并到已有线索' : '已登记新线索'}：${formatLeadLine(out.lead)}`
+        }
+        throw new BridgeError('INVALID_PARAMS', 'action 只允许 add / update / list', 400)
+      } catch (error) {
+        throw new Error(errorText(error))
+      }
+    },
+  })
+
   if (role === 'worker') {
     add({
       name: 'armament_preflight',
@@ -471,6 +557,62 @@ export function apply(ctx, config = {}) {
     })
 
     add({
+      name: 'armament_probe',
+      host: 'independent',
+      description: '统一 HTTP 探测采集工具（仅 Worker）：用当前派单出口（默认代理池/可指定 direct 或代理 id）发送单个 HTTP 请求，自动把请求/响应原始证据落盘到 evidence/probes/PR-*.json|.body，返回状态/长度/哈希/耗时/摘要，并自动登记/更新 Lead 基线。支持 retries 重复验证稳定性；0 字节、503 网关错误、跳登录等会给出「未进入分支/环境噪声」提示并自动将 0 字节 Lead 标为 needs_precondition，避免误判 ruled_out。复杂发包/批量脚本仍用 armament_exec。',
+      parameters: {
+        url: { type: 'string', required: true, description: '完整 URL（http/https，含查询参数）。' },
+        method: { type: 'string', description: 'HTTP 方法，默认 GET。' },
+        headers: { type: 'string', description: '可选 JSON 对象字符串，如 {"Cookie":"...","X-Requested-With":"XMLHttpRequest"}；Cookie/Token 不落盘明文。' },
+        body: { type: 'string', description: '可选请求体（字符串；POST 表单/JSON 均可）。' },
+        timeout_ms: { type: 'integer', description: '单次请求超时毫秒，默认 15000。' },
+        retries: { type: 'integer', description: '重复次数（1-5，默认 1）；≥2 时判断状态/长度/哈希是否稳定。' },
+        follow_redirects: { type: 'boolean', description: '是否跟随重定向，默认 false（便于识别跳登录）。' },
+        proxy: { type: 'string', description: '可选出口：省略=全局默认出口；"direct"/"直连"=直连；或代理池 id/名称。' },
+        lead_id: { type: 'string', description: '可选：关联已有 Lead id；省略时按 method+URL 自动生成并合并。' },
+        params: { type: 'string', description: '可选：请求参数名列表（逗号/换行分隔），写入/更新 Lead。' },
+        source: { type: 'string', description: '可选：线索来源（page_js / form_action / worker_note 等）。' },
+        preconditions: { type: 'string', description: '可选：该请求到达业务分支所需前置条件，逗号/换行分隔。' },
+        branch_switches: { type: 'string', description: '可选：分支开关参数/枚举值说明，逗号/换行分隔。' },
+        sibling_routes: { type: 'string', description: '可选：兄弟入口/新旧版本路由，逗号/换行分隔。' },
+        state: { type: 'string', description: '可选：显式设置 Lead 状态（new/exploring/needs_precondition/candidate/confirmed_vuln/ruled_out/dead）；不传时 0 字节自动标 needs_precondition。' },
+        note: { type: 'string', description: '可选：本轮测试说明/差分结论，写入 Lead 备注。' },
+        attempt_note: { type: 'string', description: '可选：写入本次 attempt 的短说明。' },
+        record_lead: { type: 'boolean', description: '是否自动登记/更新 Lead，默认 true。' },
+        target: { type: 'string', description: '可选：目标名称；托管 Worker 省略即可。' },
+      },
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+      async execute(args, exec) {
+        try {
+          const agent = workerAgentKey(exec)
+          const out = await svc.probeHttp({
+            target: args.target || '', sessionId: sessionIdOf(exec), agent,
+            url: args.url, method: args.method, headers: args.headers,
+            body: args.body, timeoutMs: args.timeout_ms, retries: args.retries,
+            proxy: args.proxy, followRedirects: args.follow_redirects === true,
+            recordLead: args.record_lead !== false,
+            leadId: args.lead_id || '', params: args.params || '',
+            source: args.source || 'armament_probe', preconditions: args.preconditions || '',
+            branchSwitches: args.branch_switches || '', siblingRoutes: args.sibling_routes || '',
+            state: args.state || '', note: args.note || '', attemptNote: args.attempt_note || '',
+          })
+          const lines = [
+            `armament_probe 完成（${out.classification || 'normal'}）：${out.method} ${out.url}`,
+            `响应：status=${out.status ?? 0}｜length=${out.length ?? 0}B｜hash=${String(out.hash || '').slice(0, 12) || '-'}｜耗时 ${out.ts_ms ?? 0}ms${out.stable ? '｜多次结果稳定' : ''}${out.content_type ? `｜type=${out.content_type}` : ''}`,
+          ]
+          if (out.error) lines.push(`错误：${out.error}`)
+          if (out.hint) lines.push(`判定提示：${out.hint}`)
+          if (out.evidence_ref) lines.push(`证据：${out.evidence_ref}${out.body_ref ? `（原始响应 ${out.body_ref}${out.body_truncated ? '，已截断至 1MB' : ''}）` : ''}`)
+          if (out.lead_id) lines.push(`Lead：${out.lead_id}｜状态 ${LEAD_STATE_CN[out.lead_state] || out.lead_state || '-'}${out.lead_merged ? '（已合并已有线索）' : ''}`)
+          if (out.body_snippet) lines.push(`响应摘要：${String(out.body_snippet).slice(0, 500).replace(/\s+/g, ' ')}`)
+          return lines.join('\n')
+        } catch (error) {
+          throw new Error(errorText(error))
+        }
+      },
+    })
+
+    add({
       name: 'armament_record',
       host: 'independent',
       description: '把你在测试中得到的观察/证据正式写入 Armament 证据库（kind=evidence）、事实记录（kind=fact）或漏洞候选（kind=finding，进入待复核，由 Verifier 独立复核后转为已确认），写入 finding 后自动触发 AI 评级并覆盖正式定级。必须由已通过 armament_attach 绑定该意图的 DSH Worker 调用；只写真实做过的测试与结果，不写推测或未执行内容。按 DSH 漏洞标准，finding 候选需在 segments 中给出 entry（入口与可控输入）/controllability（可控性与复现差分）/sink（影响汇聚与后果证明）三段，否则只能停在待补证、不计入可报告漏洞。低价值观察（版本号/堆栈/验证码强度/TRACE/目录列表/通用头信息等）不要单独立 finding，记为 evidence/fact，除非已组成可利用链或用户明确要求。',
@@ -480,7 +622,8 @@ export function apply(ctx, config = {}) {
         summary: { type: 'string', required: true, description: '摘要：测试请求、参数、判定阈值、观察结果与结论，尽量附可复核数据。' },
         kind: { type: 'string', description: 'evidence（默认，落证据文件）、fact（仅事实观察，不进结论账本）或 finding（漏洞候选，status 固定为 open_proof_gap，待 Verifier 复核确认）。' },
         segments: { type: 'string', description: '可选（kind=finding 时强烈建议）：JSON 对象字符串，三段证据 {"entry":"入口/参数/认证上下文","controllability":"可控输入/复现差分","sink":"实际影响/响应证据"}。也可在 data.segments 中传。' },
-        data: { type: 'string', description: '可选 JSON 对象字符串，补充结构化字段：url/endpoint、method、param、payload、observation、verdict、affected_points；kind=finding 时建议给 category、severity（critical/high/medium/low/info）、endpoint、evidence（证据 ref 数组）、segments 与可选 auth_required/conditional/pii_level。不要放 Cookie/Token/密码。' },
+        data: { type: 'string', description: '可选 JSON 对象字符串，补充结构化字段：url/endpoint、method、param、payload、observation、verdict、affected_points；kind=finding 时建议给 category、severity、endpoint、evidence（证据 ref 数组）、segments、root_cause（同根因归并键）、lead_id 与可选 auth_required/conditional/pii_level。不要放 Cookie/Token/密码。' },
+        lead_id: { type: 'string', description: '可选：关联 Lead 线索 id；写入 finding 后自动把该 Lead 标为 candidate（候选漏洞）。' },
         force_new_finding: { type: 'boolean', description: '可选：仅 kind=finding 且确需绕过服务端去重时传 true（会记录 dedupe_overridden_by 审计字段）。' },
         target: { type: 'string', description: '目标名称；托管 Worker 可省略，自动使用本次派单目标；如显式传入必须与派单目标一致。' },
       },
@@ -490,12 +633,17 @@ export function apply(ctx, config = {}) {
           const agent = workerAgentKey(exec)
           const extra = parseJsonObject(args.data)
           const payload = mergeSegments({ ...extra, title: args.title, summary: args.summary }, args.segments)
+          const leadId = String(args.lead_id || extra.lead_id || '').trim()
+          if (leadId) payload.lead_id = leadId
           const out = await svc.dshRecord({
             target: args.target, intentId: args.intent_id, agent,
             kind: args.kind ?? 'evidence', payload,
             forceNewFinding: Boolean(args.force_new_finding),
             sessionId: sessionIdOf(exec),
           })
+          if (out.kind === 'finding' && leadId) {
+            try { await svc.updateLead(args.target, leadId, { state: 'candidate' }, { sessionId: sessionIdOf(exec), agent }) } catch {}
+          }
           if (out.kind === 'finding') {
             const mergeNote = out.merged ? `（已按指纹合并到已有候选 finding_id=${out.duplicate_of || out.finding_id}，未新增重复行）` : ''
             const segCount = Object.keys(payload.segments || {}).length
@@ -600,7 +748,7 @@ export function apply(ctx, config = {}) {
     add({
       name: 'armament_worker_run',
       host: 'independent',
-      description: '派生一个 Armament Worker 子代理（preset=armament-worker）执行指定意图。Planner 必须先在参数里给出 intent_id：本工具会在 spawn 前通过 /api/dsh/assign 原子占用该意图（只成功一次、随即移出待领取池），再派生 Worker；Worker 启动后凭任务里的 assignment_id 调用 armament_attach 绑定，不允许自行 claim/抢单。子代理在独立上下文中运行，完成后结果自动回送当前会话。',
+      description: '派生一个 Armament Worker 子代理（preset=armament-worker）执行指定意图。Planner 必须先在参数里给出 intent_id：本工具会在 spawn 前通过 /api/dsh/assign 原子占用该意图（只成功一次、随即移出待领取池），再派生 Worker；Worker 启动后凭任务里的 assignment_id 调用 armament_attach 绑定，不允许自行 claim/抢单。子代理在独立上下文中运行，完成后结果自动回送当前会话。mode=scout 用于宽域只读探索（攻击面测绘/线索发现，产出 Lead 账本），默认 mode=verify 用于定向验证单一假设。',
       parameters: {
         description: { type: 'string', required: true, description: '3-8 个中文字的任务短标题，用于界面展示。' },
         prompt: { type: 'string', required: true, description: '完整自足的任务说明：目标、允许的动作边界、证据要求与交付格式。子代理看不到当前对话，必须写清楚。' },
@@ -608,6 +756,7 @@ export function apply(ctx, config = {}) {
         name: { type: 'string', description: '可选子代理名：1-32 位小写字母、数字、连字符，字母开头，不能是 lead。' },
         target: { type: 'string', description: '可选 Armament 目标名称，会写入任务提示。' },
         intent_id: { type: 'string', required: true, description: '要派发的意图 id（必须是待领取意图）；工具会原子占用它再 spawn Worker。' },
+        mode: { type: 'string', description: '可选：verify（默认，定向验证单一假设）或 scout（宽域只读探索，围绕一个业务域找入口/隐藏参数/分支开关/兄弟入口并写入 Lead 账本）。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
       async execute(args, exec) {
@@ -632,6 +781,7 @@ export function apply(ctx, config = {}) {
           ? '权限预检：宿主权限服务不可用，未能预验证父会话访问模式；Worker 开始前必须用 armament_preflight 做 pwsh/临时文件自检并以自检结果为准。'
           : `权限预检：${perm.label}（${perm.status}）。`
         const sessionId = sessionIdOf(exec)
+        const workerMode = String(args.mode || '').trim().toLowerCase() === 'scout' ? 'scout' : 'verify'
         let resolvedTarget = null
         try {
           resolvedTarget = await svc.resolveTarget(args.target, { sessionId })
@@ -756,6 +906,7 @@ export function apply(ctx, config = {}) {
               targetPath: assignedTargetPath,
               scopeHosts: assignedTargetHosts,
               sessionId,
+              mode: workerMode,
             })
             if (!reserved?.id) throw new Error('服务未返回占位 run id')
             pendingRunId = reserved.id
@@ -782,6 +933,7 @@ export function apply(ctx, config = {}) {
           targetRuntime,
           permissionNote,
           skills: args.skills || '',
+          mode: workerMode,
         })
         const spawnTimeoutMs = Math.max(200, Number(svc.attachTimeoutMs) || 180000)
         let spawnTimer = null
@@ -877,6 +1029,7 @@ export function apply(ctx, config = {}) {
               assignmentState: assignmentState || 'dispatching',
               sessionId,
               handle,
+              mode: workerMode,
             })
             bound = registered ? { ok: true } : { ok: false, error: 'register_failed' }
           }
@@ -906,7 +1059,7 @@ export function apply(ctx, config = {}) {
               }),
             )
           }
-          return `已由 Planner 原子派发并启动 Armament Worker 子代理：${started.name}（childId=${started.childId}，intent=${intentId}，assignment_id=${assignmentId}）。该意图已移出待领取池，Worker 启动后会调用 armament_attach 绑定；完成时结果自动回送当前会话。如需中止，可调用 armament_worker_cancel（child_id 或 intent_id）。`
+          return `已由 Planner 原子派发并启动 Armament Worker 子代理：${started.name}（childId=${started.childId}，intent=${intentId}，assignment_id=${assignmentId}，mode=${workerMode}）。该意图已移出待领取池，Worker 启动后会调用 armament_attach 绑定；完成时结果自动回送当前会话。如需中止，可调用 armament_worker_cancel（child_id 或 intent_id）。`
         } catch (error) {
           const code = error?.code ?? error?.name ?? ''
           const message = error?.message ?? String(error)
@@ -1081,12 +1234,17 @@ export function apply(ctx, config = {}) {
       parameters: {
         summary: { type: 'string', required: true, description: '中文任务摘要（一句话，如「初始侦察：枚举本地靶场入口与页面」）。' },
         details: { type: 'string', required: true, description: '完整可执行说明：目标 URL/端点、账号与操作边界、执行步骤、证据要求。这个意图会交给看不到当前对话的 Worker，必须自足。' },
-        directions: { type: 'string', description: '多方向列表（最多 3 个，用换行或逗号分隔），如「首页与 robots 枚举」「常见目录与入口探测」。' },
-        acceptance: { type: 'string', description: '验收标准：什么产出算完成。' },
+        directions: { type: 'string', required: true, description: '1–3 个参考假设/起点（用换行、逗号或分号分隔，最多 3 个），如「首页与 robots 枚举」「常见目录与入口探测」。' },
+        acceptance: { type: 'string', required: true, description: '验收标准：什么产出算完成（至少 8 个字符）；写清三态结论与请求/响应证据要求。' },
         why: { type: 'string', description: '为什么做这个意图、与总目标的关系。' },
         falsify: { type: 'string', description: '什么结果说明该方向无效或应转方向。' },
         test_class: { type: 'string', description: '测试分类，如 recon-web、api-semantics、auth-bypass、sqli-impact、traversal-file-read、vuln-verify。' },
         priority: { type: 'integer', description: '优先级 0..10，默认 5。' },
+        lead_id: { type: 'string', description: '可选：关联 Lead 账本中的线索 id（会写入 details 并把该 Lead 标记 exploring）。' },
+        preconditions: { type: 'string', description: '可选：到达业务分支的前置条件/隐藏参数（逐项验证，未满足只能记 open_proof_gap/needs_precondition）。' },
+        branch_switches: { type: 'string', description: '可选：分支切换参数/枚举值说明（如 id=account2 回显密码保护问题）。' },
+        sibling_routes: { type: 'string', description: '可选：兄弟入口/新旧版本路由对照（如旧版 /jsxsd 找回密码页、GET/POST 变体）。' },
+        baseline: { type: 'string', description: '可选：响应基线与差分判据（如正常/缺参/注入对照长度与 3 次稳定要求）。' },
         target: { type: 'string', description: '可选项目名；省略则使用当前对话绑定的项目。' },
       },
       output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
@@ -1102,10 +1260,15 @@ export function apply(ctx, config = {}) {
             falsify: args.falsify,
             testClass: args.test_class,
             priority: args.priority,
+            leadId: args.lead_id,
+            preconditions: args.preconditions,
+            branchSwitches: args.branch_switches,
+            siblingRoutes: args.sibling_routes,
+            baseline: args.baseline,
             target: args.target,
           })
           return [
-            `已创建意图 ${out.id}（项目 ${out.target}，状态 ${out.state === 'open' ? '待领取/open' : out.state}，优先级 ${out.priority}${out.test_class ? `，分类 ${out.test_class}` : ''}）。`,
+            `已创建意图 ${out.id}（项目 ${out.target}，状态 ${out.state === 'open' ? '待领取/open' : out.state}，优先级 ${out.priority}${out.test_class ? `，分类 ${out.test_class}` : ''}${out.lead_id ? `，关联线索 ${out.lead_id}` : ''}）。`,
             `摘要：${out.summary}`,
             `下一步：自动派单默认开启，会按待领取意图自动派发 Worker；也可直接调用 armament_worker_run(intent_id="${out.id}", description="...", prompt="...") 手动派发。`,
           ].join('\n')
@@ -1197,6 +1360,8 @@ export function apply(ctx, config = {}) {
         category: { type: 'string', description: '漏洞分类，如 auth-bypass、idor、business-logic、info-disclosure、sqli、xss 等。' },
         severity: { type: 'string', description: '初评等级：critical | high | medium | low | info。' },
         endpoint: { type: 'string', description: '漏洞端点，如 POST /api/pay/payments。' },
+        root_cause: { type: 'string', description: '可选：根因归并键（同系统同类型同根因只收一次，如「找回密码 Logon.do newSend account SQLi」）。' },
+        lead_id: { type: 'string', description: '可选：关联 Lead 线索 id；写入后自动把该 Lead 标为 candidate。' },
         evidence_refs: { type: 'string', description: '已有证据引用，多个用换行或逗号分隔（来自 armament_record 返回的 evidence_ref）。' },
         segments: { type: 'string', description: '可选：三段证据 JSON 对象字符串 {"entry":"入口/参数/认证上下文","controllability":"可控输入/复现差分","sink":"实际影响/响应证据"}。DSH 默认标准要求三段齐全才可报告。' },
         data: { type: 'string', description: '可选 JSON 对象字符串，补充 param、payload、observation、verdict、cwe、auth_required、conditional、pii_level、segments 等字段。' },
@@ -1219,6 +1384,8 @@ export function apply(ctx, config = {}) {
             ...(args.category ? { category: args.category } : {}),
             ...(args.severity ? { severity: args.severity } : {}),
             ...(args.endpoint ? { endpoint: args.endpoint } : {}),
+            ...(args.root_cause ? { root_cause: args.root_cause } : {}),
+            ...(args.lead_id ? { lead_id: args.lead_id } : {}),
             evidence: [...new Set([...refs, ...existingRefs])],
           }, args.segments)
           const relatedId = args.related_intent_id || args.intent_id || ''
@@ -1233,6 +1400,9 @@ export function apply(ctx, config = {}) {
             payload,
             sessionId: sessionIdOf(exec),
           })
+          if (args.lead_id) {
+            try { await svc.updateLead(args.target, args.lead_id, { state: 'candidate' }, { sessionId: sessionIdOf(exec), agent }) } catch {}
+          }
           const mergeNote = out.merged ? `｜去重合并=已合并到 ${out.duplicate_of || out.finding_id}（未新增重复行）` : ''
           const segCount = Object.keys(payload.segments || {}).length
           const segNote = segCount ? `｜三段证据 ${segCount}/3` : '｜⚠ 未传三段证据（entry/controllability/sink），复核确认后仍会停在报告不可收录（待补证）'

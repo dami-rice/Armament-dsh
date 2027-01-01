@@ -62,6 +62,11 @@ def _scope_check(scope, url):
     """返回 (ok, code, detail)：scheme + 默认端口 + hosts 一起校验。"""
     if not url:
         return True, "", ""
+    if scope_util.has_wildcard_scope(scope):
+        chk = scope_util.check_endpoint_v4(scope, url)
+        if not chk.get("allowed"):
+            return False, "scope", chk.get("reason") or "URL 不在根域/全端口授权内"
+        return True, "", ""
     sc = scope_util.scheme_check(scope, url)
     if not sc.get("ok"):
         return False, "scheme", sc.get("reason") or "scheme 不匹配"

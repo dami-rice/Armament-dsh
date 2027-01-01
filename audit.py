@@ -388,13 +388,36 @@ def _raw_traffic_findings(target, base):
     if not scope_path:
         return []
     scope = _read_json(scope_path, {}) or {}
+    _wild = scope_util.has_wildcard_scope(scope)
     hosts = [str(h).lower() for h in (scope.get("hosts") or [])]
-    if not hosts:
+    if not hosts and not _wild:
         return []
     out, seen = [], set()
     for rec in traffic:
         url = str(rec.get("url") or "").strip()
         if not url:
+            continue
+        if _wild:
+            _chk = scope_util.check_endpoint_v4(scope, url)
+            if not _chk.get("allowed"):
+                _ps, endpoint0, _ = scope_util.endpoint_from_url(url)
+                key = ("RAW_SCOPE_VIOLATION", endpoint0 or url)
+                if key not in seen:
+                    seen.add(key)
+                    out.append(_finding(
+                        "RAW_SCOPE_VIOLATION", 0, str(Path(base) / "traffic.jsonl"),
+                        "traffic 出现 scope 外地址：%s（url=%s）" % (endpoint0 or url, url),
+                        "外脑发包后必须 body record-exchange；越界请求不得发；"
+                        "检查 scope.endpoints 与代理/DNS 是否被改写", severity="FAIL",
+                        url=url, endpoint=endpoint0))
+                continue
+            if rec.get("scope_violation") and ("FLAG", url) not in seen:
+                seen.add(("FLAG", url))
+                out.append(_finding(
+                    "RAW_SCOPE_VIOLATION", 0, str(Path(base) / "traffic.jsonl"),
+                    "traffic 行自标 scope_violation=true：%s" % url,
+                    "外脑必须在发包前 scope-check；record-exchange 只如实记账，不放行",
+                    severity="FAIL", url=url, endpoint=""))
             continue
         scheme = scope_util.scheme_check(scope, url)
         endpoint = scheme.get("endpoint") or ""

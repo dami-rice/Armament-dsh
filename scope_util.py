@@ -24,6 +24,37 @@ HTTPS_PORTS = {443, 8443, 9443, 10443}
 HTTP_PORTS = {80, 8080, 8000, 8888}
 
 
+def is_v4_scope(scope):
+    return isinstance(scope, dict) and scope.get("schema_version") == "scope/v4"
+
+
+def has_wildcard_scope(scope):
+    """v4 scope 是否包含子域或全端口授权端点。"""
+    if not is_v4_scope(scope):
+        return False
+    for ep in scope.get("endpoints") or []:
+        if isinstance(ep, dict) and (ep.get("subdomains") or ep.get("all_ports")):
+            return True
+    return False
+
+
+def check_url_v4(scope, url, method="GET"):
+    """v4 scope 的统一 URL 裁决（含子域 / 全部端口 / endpoint 路径 / 方法）。"""
+    try:
+        import scope_schema
+        return scope_schema.check_scope(url, scope, method)
+    except Exception as exc:
+        return {"allowed": False, "code": "SCOPE", "reason": "scope/v4 校验失败：%s" % exc}
+
+
+def check_endpoint_v4(scope, url):
+    try:
+        import scope_schema
+        return scope_schema.check_endpoint_scope(url, scope)
+    except Exception as exc:
+        return {"allowed": False, "code": "SCOPE", "reason": "scope/v4 校验失败：%s" % exc}
+
+
 def _port_of(endpoint):
     s = str(endpoint or "").strip().lower()
     if s.startswith("["):

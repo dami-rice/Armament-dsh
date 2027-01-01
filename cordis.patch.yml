@@ -1,10 +1,10 @@
 # dsh-armament bundle patch: Host bridge, Router preset, Worker preset.
 
 # <AUTO-GEN:EXEC_RULES>
-# @generated-file-sha256: 40a415bcc211da89b12789572556b885d547cef2471d863d323bd5227693d2db
+# @generated-file-sha256: 0107b5282ff72dfc2ce7bf5bdd8287f3fec3dc46fb37254fc6fdd6edde93b37f
 # 本文件 Worker 出站执行规则唯一真源为 prompts/source/common_exec.md（正文摘要在 persona prefix 内同步）。
 # 修改规则请改 prompts/source/ 后运行 `python -B scripts/build_prompts.py`；--check 校验整文件哈希。
-# source-rules-sha256: e5fd85c9755a78f3224957889b7fbe81d260d5053b23b8431436ae50dd15a4b4
+# source-rules-sha256: 92abf026d683abeff83b03053bb01990062f3d8a4806253652b588879a334b72
 # </AUTO-GEN:EXEC_RULES>
 
 - insert:

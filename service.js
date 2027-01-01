@@ -19,6 +19,7 @@ import { promisify } from 'node:util'
 import { DashboardHost, DashboardHostError, PACKAGE_ROOT, defaultArmamentDataDir, resolvePython } from './dashboard_host.js'
 import { executePortableScript, inspectPortableRuntime, killPortableProcessTreeSync, PortableExecError } from './portable_exec.js'
 import { DIRECT_ID, ProxyPool } from './proxy_pool.js'
+import { LeadStore, LEAD_STATE_CN, LEAD_STATES } from './lead_store.js'
 import { RubricStore } from './rubric_store.js'
 import { normalizeScope as normalizeScopeV4 } from './scope_v4.js'
 
@@ -153,24 +154,39 @@ export function normalizeProjectSlug(raw) {
   return slug
 }
 
-function parseScopeEntry(raw, defaultScheme, allowPort443Infer = false) {
+function isDomainHost(host) {
+  const h = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  if (!h || h === 'localhost') return false
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return false
+  if (h.includes(':')) return false
+  return h.includes('.')
+}
+
+function parseScopeEntry(raw, defaultScheme) {
   let s = String(raw ?? '').trim()
   if (!s) return null
-  // Router 偶尔会把用户原话一起塞进 scope（如 “www.example.com 及其子域名、关联端口”）。
-  // 只取空白前的第一个主机/URL token，其余自然语言在 parseProjectScope 里提示用户；
-  // 不把中文描述当成主机名，也不擅自扩展通配域名。
+  // 兼容 Router 把用户原话一起塞进 scope（如 “example.edu.cn 及其子域名、全部端口”）。
+  // 只取空白前的第一个主机/URL token；域名的“根域 + 全子域 + 全端口”授权在 parseProjectScope 统一展开。
   let ignoredSuffix = ''
   const ws = s.search(/[\s\u3400-\u9fff]/)
   if (ws > 0) {
     const first = s.slice(0, ws)
-    if (/^(?:https?:\/\/\S+|localhost(?::\d{1,5})?|(?:\[[^\]]+\]|[a-z0-9._-]+)(?::\d{1,5})?)$/i.test(first)) {
+    if (/^(?:https?:\/\/\S+|\*\.(?:[a-z0-9-]+\.)+[a-z]{2,}\/?|localhost(?::\d{1,5})?|(?:\[[^\]]+\]|[a-z0-9._-]+)(?::\d{1,5})?)$/i.test(first)) {
       ignoredSuffix = s.slice(ws).trim()
       s = first
     }
   }
+  let wildcard = false
+  if (/^\*\./.test(s)) {
+    wildcard = true
+    s = s.replace(/^\*\./, '')
+  }
   let scheme = defaultScheme
   let explicitScheme = false
   let explicitPort = false
+  let includePaths = ['/']
+  let hostRaw = ''
+  let portNum = 0
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
     let url
     try {
@@ -183,33 +199,48 @@ function parseScopeEntry(raw, defaultScheme, allowPort443Infer = false) {
     }
     scheme = url.protocol.slice(0, -1)
     explicitScheme = true
-    const host = url.hostname
-    const port = url.port || (scheme === 'https' ? '443' : '80')
-    const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
-    return { host: `${bracketed}:${port}`, scheme, loopback: LOOPBACK_HOSTS.has(host.toLowerCase()),
-      explicitScheme, explicitPort: Boolean(url.port), ignoredSuffix }
+    hostRaw = url.hostname
+    explicitPort = Boolean(url.port)
+    portNum = Number(url.port || (scheme === 'https' ? 443 : 80))
+    if (url.pathname && url.pathname !== '/') includePaths = [url.pathname]
+  } else {
+    s = s.replace(/[/?#].*$/, '')
+    const m = s.match(/^(\[[^\]]+\]|[^:/\s]+)(?::(\d{1,5}))?$/)
+    if (!m) throw new BridgeError('INVALID_PARAMS', `scope 目标格式应为域名、host:port 或 URL：${raw}`, 400)
+    hostRaw = m[1]
+    explicitPort = Boolean(m[2])
+    portNum = Number(m[2] || (scheme === 'https' ? 443 : 80))
   }
-  s = s.replace(/[/?#].*$/, '')
-  const m = s.match(/^(\[[^\]]+\]|[^:/\s]+)(?::(\d{1,5}))?$/)
-  if (!m) throw new BridgeError('INVALID_PARAMS', `scope 目标格式应为 host:port 或 URL：${raw}`, 400)
-  const host = m[1]
-  explicitPort = Boolean(m[2])
-  const port = m[2] || (scheme === 'https' ? '443' : '80')
-  const portNum = Number(port)
+  const hostname = String(hostRaw || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  if (!hostname) throw new BridgeError('INVALID_PARAMS', `scope 目标缺少主机名：${raw}`, 400)
   if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
     throw new BridgeError('INVALID_PARAMS', `scope 端口不合法：${raw}`, 400)
   }
-  // 只写 host:port 且未指定 scheme 时，按 Web 约定端口推断协议：80→http，443→https，
-  // 其余端口沿用默认/objective 推断，避免把 TLS 端口当明文 HTTP 打。
+  // 只写 host:port 且未指定 scheme 时，按 Web 约定端口推断协议：80→http，443→https。
   if (!explicitScheme && explicitPort) {
     if (portNum === 80) scheme = 'http'
     else if (portNum === 443) scheme = 'https'
   }
-  return { host: `${host}:${portNum}`, scheme, loopback: LOOPBACK_HOSTS.has(host.toLowerCase()),
-    explicitScheme, explicitPort, ignoredSuffix }
+  return {
+    hostname,
+    port: portNum,
+    scheme,
+    explicitScheme,
+    explicitPort,
+    wildcard,
+    includePaths,
+    loopback: LOOPBACK_HOSTS.has(hostname) || hostname === 'localhost',
+    ignoredSuffix,
+  }
 }
 
-/** Parse one or more scope targets (URLs or host:port) into exact Armament host:port entries. */
+/**
+ * 2026-12-31 授权粒度规则（用户确认）：
+ * - 裸域名 / *.domain：根域授权，自动覆盖「根域 + 全部子域 + 全部端口」，未显式写协议时同时覆盖 http 与 https；
+ * - 显式 URL（如 https://kwxt.jhun.edu.cn）与 host:port：保持精确 scheme + host + port，不自动扩子域/端口；
+ * - URL 的 path 仍保留为 include_paths，不自动放大成整站。
+ * 这里的“自动扩”只发生在裸域名的授权语义上，不发起任何网络探测；资产清单探测必须另行确认。
+ */
 export function parseProjectScope(rawScope, rawScheme = '', rawObjective = '') {
   const schemeInput = String(rawScheme ?? '').trim().toLowerCase()
   if (schemeInput && schemeInput !== 'http' && schemeInput !== 'https') {
@@ -217,31 +248,92 @@ export function parseProjectScope(rawScope, rawScheme = '', rawObjective = '') {
   }
   const objectiveHint = String(rawObjective ?? '')
   const objectiveHttpsOnly = /\bhttps:\/\//i.test(objectiveHint) && !/\bhttp:\/\//i.test(objectiveHint)
-  const inferredScheme = !schemeInput && objectiveHttpsOnly
   const defaultScheme = schemeInput || (objectiveHttpsOnly ? 'https' : 'http')
   const parts = Array.isArray(rawScope) ? rawScope : String(rawScope ?? '').split(/[\n,，;；]+/)
+  const grants = []
   const hosts = []
   const warnings = []
-  let scheme = defaultScheme
+  const seenGrant = new Set()
   let allLoopback = true
+  let scheme = defaultScheme
   for (const part of parts) {
-    const parsed = parseScopeEntry(part, defaultScheme, inferredScheme)
+    const parsed = parseScopeEntry(part, defaultScheme)
     if (!parsed) continue
-    scheme = parsed.scheme
-    if (!hosts.includes(parsed.host)) hosts.push(parsed.host)
+    if (parsed.wildcard && !isDomainHost(parsed.hostname)) {
+      throw new BridgeError('INVALID_PARAMS', `通配域名写法只能用于域名，不能用于 IP：${part}`, 400)
+    }
     if (!parsed.loopback) allLoopback = false
+    const isDomain = isDomainHost(parsed.hostname)
+    const includePaths = parsed.includePaths.length ? parsed.includePaths : ['/']
+    // 仅「裸域名」或显式通配域名触发根域授权；带 scheme 的 URL / 显式 host:port 保持精确目标。
+    const expandDomain = isDomain && (parsed.wildcard || (!parsed.explicitScheme && !parsed.explicitPort))
+    if (expandDomain) {
+      const rootHost = parsed.hostname.replace(/^\*\./, '')
+      const schemes = parsed.explicitScheme
+        ? [parsed.scheme]
+        : (parsed.explicitPort && (parsed.port === 80 || parsed.port === 443) ? [parsed.scheme] : ['http', 'https'])
+      const grant = {
+        host: rootHost,
+        kind: 'root-domain',
+        schemes,
+        subdomains: true,
+        all_ports: true,
+        include_paths: includePaths,
+        loopback: false,
+      }
+      const key = `root|${rootHost}|${schemes.join(',')}|${includePaths.join(',')}`
+      if (!seenGrant.has(key)) {
+        seenGrant.add(key)
+        grants.push(grant)
+      }
+      for (const sch of schemes) {
+        const h = `${rootHost}:${sch === 'https' ? 443 : 80}`
+        if (!hosts.includes(h)) hosts.push(h)
+      }
+      if (grants.length === 1 || scheme === defaultScheme) scheme = schemes[0]
+      const desc = String(part).trim()
+      warnings.push(`scope「${desc}」按根域授权：自动覆盖 ${rootHost} 及其全部子域、全部端口（${schemes.join('/')}）；无需逐个列子域`)
+      if (parsed.explicitPort && parsed.port !== 80 && parsed.port !== 443) {
+        warnings.push(`scope「${desc}」显式写了 :${parsed.port}，但根域授权覆盖全部端口，已按全端口处理`)
+      }
+      if (parsed.ignoredSuffix) {
+        warnings.push(`scope「${desc}」中的描述「${parsed.ignoredSuffix.slice(0, 80)}」已按根域授权语义吸收；不会自动扩展到其它根域`)
+      }
+      continue
+    }
+    // 显式 URL / host:port / IP / localhost：保持精确 host:port，不自动扩子域或端口。
+    const grant = {
+      host: parsed.hostname,
+      kind: 'exact',
+      schemes: [parsed.scheme],
+      port: parsed.port,
+      subdomains: false,
+      all_ports: false,
+      include_paths: includePaths,
+      loopback: parsed.loopback,
+    }
+    const key = `exact|${parsed.scheme}|${parsed.hostname}|${parsed.port}|${includePaths.join(',')}`
+    if (!seenGrant.has(key)) {
+      seenGrant.add(key)
+      grants.push(grant)
+    }
+    const endpointStr = parsed.hostname.includes(':')
+      ? `[${parsed.hostname}]:${parsed.port}`
+      : `${parsed.hostname}:${parsed.port}`
+    if (!hosts.includes(endpointStr)) hosts.push(endpointStr)
+    scheme = parsed.scheme
     if (!parsed.explicitScheme && !parsed.explicitPort) {
-      warnings.push(`scope「${String(part).trim()}」未写协议和端口，已按 ${parsed.scheme}://${parsed.host} 推断${inferredScheme ? '（依据 objective 中的 https URL）' : ''}；如与实际不符请显式写 URL，例如 https://${parsed.host.replace(/:(80|443)$/, '')}`)
+      warnings.push(`scope「${String(part).trim()}」未写协议和端口，已按 ${parsed.scheme}://${endpointStr} 推断`)
     } else if (!parsed.explicitScheme) {
-      warnings.push(`scope「${String(part).trim()}」只写了 host:port，已按 ${parsed.scheme}://${parsed.host} 推断`)
+      warnings.push(`scope「${String(part).trim()}」只写了 host:port，已按 ${parsed.scheme}://${endpointStr} 推断`)
     }
     if (parsed.ignoredSuffix) {
-      warnings.push(`scope「${String(part).trim()}」包含额外描述「${parsed.ignoredSuffix.slice(0, 80)}」，已只采用精确目标 ${parsed.host}；如需覆盖同级子域名，请逐个列出精确 host:port（当前不支持通配自动扩面）`)
+      warnings.push(`scope「${String(part).trim()}」包含额外描述「${parsed.ignoredSuffix.slice(0, 80)}」，已只采用精确目标 ${endpointStr}`)
     }
   }
-  if (!hosts.length) throw new BridgeError('INVALID_PARAMS', '缺少 scope：请提供至少一个 host:port 或 URL', 400)
-  if (hosts.length > 20) throw new BridgeError('INVALID_PARAMS', 'scope 目标过多（最多 20 个）', 400)
-  return { hosts, scheme, all_loopback: allLoopback, warnings: warnings.slice(0, 10) }
+  if (!grants.length) throw new BridgeError('INVALID_PARAMS', '缺少 scope：请提供至少一个域名、host:port 或 URL', 400)
+  if (grants.length > 20) throw new BridgeError('INVALID_PARAMS', 'scope 目标过多（最多 20 个）', 400)
+  return { hosts, scheme, all_loopback: allLoopback, warnings: warnings.slice(0, 20), grants }
 }
 
 function parseJsonLoose(raw) {
@@ -913,6 +1005,7 @@ export class ArmamentService {
     this._portableCache = null
     this._targetsCache = { at: 0, value: undefined }
     this._snapshotCache = new Map()
+    this._leadStores = new Map()
     this.proxyPool = new ProxyPool(options.proxyPoolFile || join(this.dataDir, 'proxy-pool.json'))
     this.rubrics = options.rubrics || new RubricStore(options.rubricsFile || join(this.dataDir, 'rubrics.json'))
     this.llmGrader = options.llmGrader || null
@@ -921,6 +1014,9 @@ export class ArmamentService {
     this._autoGradeQueued = new Set()
     this._autoGradeTimer = null
     this._autoGradeRunning = false
+    this._autoGradeFailures = new Map()
+    this._autoGradeSweepTimer = null
+    this._autoGradeSweepInterval = null
     this._continueRequests = new Map()
     this._continueWaiters = new Map()
     this._channels = {}
@@ -944,6 +1040,62 @@ export class ArmamentService {
     // P0-2：启动时把上次崩溃/重启遗留的未收口派单（含未绑定 childId 的占位 run）
     // 立即转 quarantined，并启动带退避的关闭重试队列，避免永久卡 running。
     void this._reconcileStaleDshRuns()
+    this._startAutoGradeSweeper()
+  }
+
+  /**
+   * 自动评级补偿扫描：record/verify 时的触发是主路径；若模型调用瞬时失败、
+   * 进程在排队期间退出或历史 finding 没赶上触发，这里定期把仍缺 rubric_grade
+   * 的 finding 重新排入自动评级队列，避免永远停留在「尚无 AI 评级结果」。
+   */
+  _startAutoGradeSweeper() {
+    if (!this.autoStartDashboard || !this.llmGrader || this._autoGradeSweepTimer || this._autoGradeSweepInterval) return
+    const run = () => {
+      void this._reconcileUngradedFindings().catch((error) => {
+        this.logger?.warn?.(`dsh-armament: 自动评级补偿扫描失败：${error?.message ?? error}`)
+      })
+    }
+    this._autoGradeSweepTimer = setTimeout(run, 5000)
+    this._autoGradeSweepTimer.unref?.()
+    this._autoGradeSweepInterval = setInterval(run, 180000)
+    this._autoGradeSweepInterval.unref?.()
+  }
+
+  async _reconcileUngradedFindings() {
+    if (!this.llmGrader || typeof this.llmGrader.grade !== 'function') return { queued: 0, scanned: 0 }
+    let list
+    try {
+      list = await this.targets({ fresh: true })
+    } catch {
+      return { queued: 0, scanned: 0 }
+    }
+    let queued = 0
+    let scanned = 0
+    for (const t of arr(list?.targets).map(obj)) {
+      if (queued >= 20) break
+      const targetName = text(t.name || t.base_name, 160)
+      const targetPath = text(t.path, 1000)
+      if (!targetName || !targetPath) continue
+      let raw
+      try {
+        raw = obj(await this._requestJson(`/api/snapshot?t=${encodeURIComponent(targetPath)}`, {
+          timeoutMs: Math.max(this.timeoutMs, 30000),
+        }))
+      } catch {
+        continue
+      }
+      const ungraded = arr(raw.findings).map(obj)
+        .filter(f => !f.rubric_grade || (typeof f.rubric_grade === 'object' && !Object.keys(f.rubric_grade).length))
+        .sort((a, b) => String(b.updated_at || b.time || '').localeCompare(String(a.updated_at || a.time || '')))
+      for (const f of ungraded) {
+        if (queued >= 20) break
+        const fid = text(f.id, 160).trim()
+        if (!fid) continue
+        scanned += 1
+        if (this._scheduleAutoGrade({ target: targetName, findingId: fid, trigger: 'reconcile' })) queued += 1
+      }
+    }
+    return { queued, scanned }
   }
 
   async _loadBindings() {
@@ -1099,6 +1251,60 @@ export class ArmamentService {
     }
   }
 
+  /**
+   * 批量软删除项目：逐个复用 deleteTarget（解析真实路径→检查运行中 Worker→移入回收站→清理绑定与自动派单）。
+   * 单个项目失败（例如仍有 Worker 在运行、目标已不存在）不会中断其它项目，结果逐项返回供面板展示。
+   */
+  async deleteTargets(rawTargets) {
+    if (!this.allowControl) {
+      throw new BridgeError('CONTROL_DISABLED', '当前插件配置 allowControl=false，项目删除已禁用', 403)
+    }
+    if (!Array.isArray(rawTargets)) {
+      throw new BridgeError('INVALID_PARAMS', 'targets 必须是项目名数组', 400)
+    }
+    const names = [...new Set(rawTargets.map(x => text(x, 200).trim()).filter(Boolean))]
+    if (!names.length) throw new BridgeError('INVALID_PARAMS', '缺少 targets（至少一个项目名）', 400)
+    if (names.length > 200) throw new BridgeError('INVALID_PARAMS', '一次最多删除 200 个项目', 400)
+    const results = []
+    let deleted = 0
+    let failed = 0
+    for (const name of names) {
+      try {
+        const res = await this.deleteTarget(name)
+        deleted += 1
+        results.push({
+          target: name,
+          ok: true,
+          name: res.name,
+          trashed_at: res.trashed_at,
+          affected_sessions: res.affected_sessions,
+        })
+      } catch (error) {
+        failed += 1
+        results.push({
+          target: name,
+          ok: false,
+          code: text(error?.code || 'DELETE_FAILED', 80),
+          error: text(error?.message ?? error, 300),
+        })
+      }
+    }
+    await this._audit({
+      kind: 'project_batch_delete',
+      ok: failed === 0,
+      total: names.length,
+      deleted,
+      failed,
+    })
+    return {
+      ok: true,
+      total: names.length,
+      deleted,
+      failed,
+      results,
+    }
+  }
+
   /** 清理历史 run：先删过期终态，再优先淘汰最早结束的 run，避免误删仍在运行的 Worker。 */
   _pruneDshWorkers() {
     const now = Date.now()
@@ -1126,7 +1332,7 @@ export class ArmamentService {
    * attach watchdog。占位 run 使用 pending:<assignment_id> 作为临时 childId，并持久化到
    * dsh-workers.json，确保插件在 spawn 挂起/崩溃时重启也能收口该派单。
    */
-  reserveDshAssignment({ assignmentId, intentId, name, label, target, targetPath, scopeHosts, sessionId } = {}) {
+  reserveDshAssignment({ assignmentId, intentId, name, label, target, targetPath, scopeHosts, sessionId, mode } = {}) {
     const aid = text(assignmentId, 120).trim()
     if (!aid) return null
     const id = `pending:${aid}`
@@ -1143,6 +1349,7 @@ export class ArmamentService {
       targetPath: text(targetPath, 500),
       scopeHosts: normalizeScopeHosts(scopeHosts),
       intentId: text(intentId, 120),
+      mode: String(mode || '').trim().toLowerCase() === 'scout' ? 'scout' : 'verify',
       attemptId: '',
       assignmentId: aid,
       assignmentState: 'dispatching',
@@ -1187,7 +1394,7 @@ export class ArmamentService {
   }
 
   /** Track one DSH Worker subagent spawned by armament_worker_run while it is alive. */
-  registerDshWorker({ childId, pendingId, name, label, target, targetPath, scopeHosts, intentId, agent, sessionId, handle, assignmentId, assignmentState, spawnDeadline } = {}) {
+  registerDshWorker({ childId, pendingId, name, label, target, targetPath, scopeHosts, intentId, agent, sessionId, handle, assignmentId, assignmentState, spawnDeadline, mode } = {}) {
     const id = text(childId, 120).trim()
     if (!id) return null
     const now = Date.now()
@@ -1201,6 +1408,7 @@ export class ArmamentService {
       targetPath: text(targetPath, 500),
       scopeHosts: normalizeScopeHosts(scopeHosts),
       intentId: text(intentId, 120),
+      mode: String(mode || '').trim().toLowerCase() === 'scout' ? 'scout' : 'verify',
       attemptId: '',
       assignmentId: text(assignmentId, 120),
       assignmentState: text(assignmentState || (assignmentId ? 'dispatching' : ''), 30),
@@ -1349,6 +1557,7 @@ export class ArmamentService {
           targetPath: text(item.targetPath, 500),
           scopeHosts: normalizeScopeHosts(item.scopeHosts),
           intentId: text(item.intentId, 120),
+          mode: String(item.mode || '').trim().toLowerCase() === 'scout' ? 'scout' : 'verify',
           attemptId: text(item.attemptId, 160),
           assignmentId: text(item.assignmentId, 120),
           assignmentState: text(item.assignmentState, 30),
@@ -1721,6 +1930,7 @@ export class ArmamentService {
       label: run.label,
       target: run.target,
       intent_id: run.intentId,
+      mode: run.mode || 'verify',
       assignment_id: run.assignmentId || '',
       assignment_state: run.assignmentState || '',
       status: run.status,
@@ -1963,6 +2173,18 @@ export class ArmamentService {
   }
 
   async dispose() {
+    if (this._autoGradeSweepTimer) {
+      clearTimeout(this._autoGradeSweepTimer)
+      this._autoGradeSweepTimer = null
+    }
+    if (this._autoGradeSweepInterval) {
+      clearInterval(this._autoGradeSweepInterval)
+      this._autoGradeSweepInterval = null
+    }
+    if (this._autoGradeTimer) {
+      clearTimeout(this._autoGradeTimer)
+      this._autoGradeTimer = null
+    }
     if (this._dshHeartbeatTimer) {
       clearInterval(this._dshHeartbeatTimer)
       this._dshHeartbeatTimer = null
@@ -2030,9 +2252,15 @@ export class ArmamentService {
       })
       return { stdout: String(stdout || ''), stderr: String(stderr || '') }
     } catch (error) {
-      const stdout = String(error?.stdout || '')
-      const stderr = String(error?.stderr || '')
-      const detail = (stderr || stdout || error?.message || String(error)).trim().slice(-1500)
+      const stdout = String(error?.stdout || '').trim()
+      const stderr = String(error?.stderr || '').trim()
+      // 先展示 stdout（body.py 的结构化错误 JSON 在这里），stderr 作为补充；
+      // 避免 APF 警告等 stderr 噪声把真正的错误原因覆盖掉。
+      const detail = [
+        stdout ? `stdout: ${stdout}` : '',
+        stderr ? `stderr: ${stderr}` : '',
+        !stdout && !stderr ? `error: ${error?.message || String(error)}` : '',
+      ].filter(Boolean).join('\n').slice(-2400)
       const err = new BridgeError(options.code || 'TOOL_EXEC_FAILED', options.label ? `${options.label}：${detail}` : detail, 500)
       err.stdout = stdout
       err.stderr = stderr
@@ -2125,37 +2353,26 @@ export class ArmamentService {
     }
 
     // 直接构造规范 scope/v4 文档（默认只读）：
-    // 1) URL 输入保留 path 作为 include_paths（不放大成整站 '/'）；
-    // 2) allowWrite 请求不会绕过人工确认，写方法须后续通过 armament_action(mission_update) 经用户确认后更新。
+    // 1) 域名输入按根域授权：subdomains + all_ports，同时覆盖 http/https（显式写协议则只覆盖该协议）；
+    // 2) URL 输入保留 path 作为 include_paths（不放大成整站 '/'）；
+    // 3) allowWrite 请求不会绕过人工确认，写方法须后续通过 armament_action(mission_update) 经用户确认后更新。
     const defaultScheme = scopeInfo.scheme || 'http'
-    const rawScopeList = Array.isArray(input.scope) ? input.scope : [input.scope]
     const epRaw = []
-    for (const item of rawScopeList) {
-      const s = String(typeof item === 'string' ? item : (item?.url || item?.host || '')).trim()
-      if (!s) continue
-      try {
-        const u = new URL(s.includes('://') ? s : `${defaultScheme}://${s}`)
-        const sch = (u.protocol || 'http:').replace(':', '').toLowerCase() === 'https' ? 'https' : 'http'
-        const h = u.hostname.replace(/^\[|\]$/g, '')
-        const portNum = u.port ? Number(u.port) : (sch === 'https' ? 443 : 80)
-        const p = (u.pathname && u.pathname !== '/') ? u.pathname : ['/']
+    for (const grant of scopeInfo.grants || []) {
+      for (const sch of grant.schemes || [defaultScheme]) {
+        const portNum = grant.all_ports
+          ? (sch === 'https' ? 443 : 80)
+          : Number(grant.port || (sch === 'https' ? 443 : 80))
         epRaw.push({
           scheme: sch,
-          host: h,
+          host: grant.host,
           port: portNum,
-          subdomains: false,
-          include_paths: Array.isArray(p) ? p : [p],
-          exclude_paths: Array.isArray(item?.exclude_paths) ? item.exclude_paths : [],
+          subdomains: Boolean(grant.subdomains),
+          ...(grant.all_ports ? { all_ports: true } : {}),
+          include_paths: Array.isArray(grant.include_paths) && grant.include_paths.length ? grant.include_paths : ['/'],
+          exclude_paths: [],
           allowed_methods: ['GET', 'HEAD', 'OPTIONS'],
         })
-      } catch {}
-    }
-    if (!epRaw.length) {
-      for (const h of scopeInfo.hosts || []) {
-        const m = String(h).match(/^(.*):(\d+)$/)
-        const hostPart = m ? m[1].replace(/^\[|\]$/g, '') : String(h).replace(/^\[|\]$/g, '')
-        const portPart = m ? Number(m[2]) : (defaultScheme === 'https' ? 443 : 80)
-        epRaw.push({ scheme: defaultScheme, host: hostPart, port: portPart, subdomains: false, include_paths: ['/'], allowed_methods: ['GET', 'HEAD', 'OPTIONS'] })
       }
     }
     const v4ScopeCore = normalizeScopeV4({
@@ -2165,13 +2382,14 @@ export class ArmamentService {
       endpoints: epRaw,
     })
     // 附带 legacy hosts/scheme/scheme_by_host 兼容视图：供 bootstrap 内部 ensure_quick_mission 等直接裸读
-    // scope.json["hosts"] 的旧模块消费；scope_schema.normalize_scope 计算 scope_mac 时只取规范 v4 字段，
-    // 忽略 hosts 等视图键，因此 HMAC 验证与 Target.from_path 合并视图均完全兼容。
+    // scope.json["hosts"] 的旧模块消费。通配端点显示为 *.domain:*，避免 Planner/Worker 误以为只授权单端口。
     const v4LegacyHosts = []
     const v4SchemeByHost = {}
     for (const ep of v4ScopeCore.endpoints || []) {
       const hstr = String(ep.host || '')
-      const key = (hstr.includes(':') ? `[${hstr}]` : hstr) + ':' + Number(ep.port)
+      const bracketed = hstr.includes(':') ? `[${hstr}]` : hstr
+      const hostView = ep.subdomains ? `*.${bracketed}` : bracketed
+      const key = `${hostView}:${ep.all_ports ? '*' : Number(ep.port)}`
       if (!v4LegacyHosts.includes(key)) v4LegacyHosts.push(key)
       if (!v4SchemeByHost[key]) v4SchemeByHost[key] = ep.scheme || defaultScheme
     }
@@ -2259,7 +2477,8 @@ export class ArmamentService {
     }
     await this._audit({
       kind: 'project_create', ok: true, actor: 'armament-router', target: target.name,
-      session_id: sid, scope: scopeInfo.hosts, lab, allow_write_requested: allowWrite, allow_write: false, workers,
+      session_id: sid, scope: scopeInfo.hosts, scope_grants: scopeInfo.grants || [], lab,
+      allow_write_requested: allowWrite, allow_write: false, workers,
     })
     return {
       ok: true,
@@ -2269,6 +2488,11 @@ export class ArmamentService {
       path: target.path || projectPath,
       project: (() => { try { return pickTarget(target) } catch { return { name: target.name, base_name: target.name || target.name, path: target.path || projectPath } } })(),
       scope: scopeInfo.hosts,
+      scope_grants: (scopeInfo.grants || []).map(g => ({
+        host: g.host, kind: g.kind, schemes: g.schemes || [],
+        subdomains: Boolean(g.subdomains), all_ports: Boolean(g.all_ports),
+        include_paths: g.include_paths || ['/'], ...(g.port ? { port: g.port } : {}),
+      })),
       scheme: scopeInfo.scheme,
       scope_schema: 'scope/v4',
       scope_warnings: scopeInfo.warnings || [],
@@ -2290,11 +2514,26 @@ export class ArmamentService {
     const sid = text(input.sessionId, 200).trim()
     if (!sid) throw new BridgeError('NO_SESSION', '缺少会话 id', 400)
     const summary = text(input.summary, 300).trim()
-    const details = text(input.details, 8000).trim()
+    const rawDetails = text(input.details, 8000).trim()
     if (!summary) throw new BridgeError('INVALID_PARAMS', '缺少 summary（中文任务摘要）', 400)
-    if (!details) throw new BridgeError('INVALID_PARAMS', '缺少 details（精确 URL/端点、执行步骤、证据要求）', 400)
+    if (!rawDetails) throw new BridgeError('INVALID_PARAMS', '缺少 details（精确 URL/端点、执行步骤、证据要求）', 400)
     const target = await this.resolveTarget(input.target || '', { sessionId: sid })
     const list = await this.targets()
+    const leadId = text(input.leadId ?? input.lead_id ?? '', 40).trim()
+    const preconditions = text(input.preconditions ?? '', 2000).trim()
+    const branchSwitches = text(input.branchSwitches ?? input.branch_switches ?? '', 1200).trim()
+    const siblingRoutes = text(input.siblingRoutes ?? input.sibling_routes ?? '', 1600).trim()
+    const baseline = text(input.baseline ?? '', 1200).trim()
+    const leadStore = this._leadStoreFor(target.path)
+    const linkedLead = leadId ? await leadStore.get(leadId) : null
+    if (leadId && !linkedLead) throw new BridgeError('LEAD_NOT_FOUND', `目标 ${target.name} 中找不到线索 ${leadId}`, 404)
+    const templateParts = []
+    if (leadId) templateParts.push(`【关联 Lead】${leadId}（${linkedLead.method} ${linkedLead.url}）`)
+    if (preconditions) templateParts.push(`【前置条件（必须逐项证明已满足；未到达业务分支时只能记 open_proof_gap/needs_precondition，不得判 ruled_out）】\n${preconditions}`)
+    if (branchSwitches) templateParts.push(`【分支切换参数 / 枚举说明】\n${branchSwitches}`)
+    if (siblingRoutes) templateParts.push(`【兄弟入口 / 新旧版本对照】\n${siblingRoutes}`)
+    if (baseline) templateParts.push(`【响应基线与差分判据】\n${baseline}`)
+    const details = [rawDetails, ...templateParts].filter(Boolean).join('\n\n').slice(0, 12000)
     const { bodyPath, python } = await this._resolveTooling(list.workspace || '')
     // 未提供预算（undefined/null/空串）应使用默认 200；只有显式数值才做范围判定与提示。
     const budgetProvided = input.budget !== undefined && input.budget !== null && String(input.budget).trim() !== ''
@@ -2308,12 +2547,17 @@ export class ArmamentService {
       : (budgetProvided && requestedBudget === null ? `预算参数不是有效数字，已使用默认 ${budget} 次探测` : '')
     const priority = clampInt(input.priority, 0, 10, 5)
     const testClass = text(input.testClass ?? '', 80).replace(/[^a-z0-9._-]/gi, '').slice(0, 80)
-    const acceptance = text(input.acceptance ?? '', 2000).trim()
-    const why = text(input.why ?? '', 2000).trim()
+    // body.py 的任务书闸门（INTENT_TASKBOOK_INCOMPLETE）硬性要求 details>=20、directions 1..3、acceptance>=8。
+    // 工具 schema 允许模型省略 directions/acceptance，这里补齐最小可用默认值，避免创建意图因缺字段直接 500。
+    let acceptance = text(input.acceptance ?? '', 2000).trim()
+    if (!acceptance) acceptance = '产出：对每个验证点给出三态结论（confirmed/ruled_out/open_proof_gap）和可复核的请求/响应证据（状态码、长度、hash、时间戳）。'
+    let why = text(input.why ?? '', 2000).trim()
+    if (!why) why = `推进当前目标：${summary}`.slice(0, 2000)
     const falsify = text(input.falsify ?? '', 2000).trim()
     const goalId = text(input.goal ?? '', 100).trim()
     const rawDirections = Array.isArray(input.directions) ? input.directions : String(input.directions ?? '').split(/\r?\n|[,，;；]+/)
-    const directions = rawDirections.map(x => text(x, 300).trim()).filter(Boolean)
+    let directions = rawDirections.map(x => text(x, 300).trim()).filter(Boolean)
+    if (!directions.length) directions = [`围绕「${summary.slice(0, 80)}」执行并记录三态证据`.slice(0, 300)]
     if (directions.length > 3) throw new BridgeError('INVALID_PARAMS', 'directions 最多 3 个方向', 400)
     await this._prepareAuxRoles(bodyPath, python, target.path)
     const maxAttempts = 2
@@ -2348,7 +2592,17 @@ export class ArmamentService {
           kind: 'intent_create', ok: true, actor: 'armament-router', target: target.name,
           session_id: sid, intent_id: parsed.node.id, test_class: testClass || '', budget,
           budget_requested: requestedBudget, budget_clamped: budgetClamped,
+          lead_id: leadId,
         })
+        if (leadId && linkedLead) {
+          try {
+            const patch = { intent_id: parsed.node.id }
+            if (linkedLead.state === 'new' || linkedLead.state === 'needs_precondition') patch.state = 'exploring'
+            await leadStore.update(leadId, patch)
+          } catch (error) {
+            this.logger?.warn?.(`dsh-armament: 关联 Lead 更新失败：${text(error?.message ?? error, 200)}`)
+          }
+        }
         return {
           ok: true,
           target: target.name,
@@ -2364,6 +2618,11 @@ export class ArmamentService {
           acceptance,
           why,
           falsify,
+          lead_id: leadId,
+          preconditions,
+          branch_switches: branchSwitches,
+          sibling_routes: siblingRoutes,
+          baseline,
         }
       } catch (error) {
         lastMessage = redactSecret(error?.message || String(error), plannerToken)
@@ -2451,13 +2710,63 @@ export class ArmamentService {
     return this.resolveTarget(rawTarget, { sessionId: sid })
   }
 
+  /** 目标级攻击面 Lead 账本（leads.json，插件进程串行写）。 */
+  _leadStoreFor(targetPath) {
+    const key = resolve(String(targetPath || ''))
+    let store = this._leadStores.get(key)
+    if (!store) {
+      store = new LeadStore(join(key, 'leads.json'))
+      this._leadStores.set(key, store)
+    }
+    return store
+  }
+
+  async leadSummary(rawTarget, { sessionId = '', agent = '', top = 8 } = {}) {
+    const target = await this.resolveCallerTarget(rawTarget, { sessionId, agent })
+    const summary = await this._leadStoreFor(target.path).summary({ top })
+    return { target: target.name, ...summary }
+  }
+
+  async listLeads(rawTarget, { state = '', limit = 100, sessionId = '', agent = '' } = {}) {
+    const target = await this.resolveCallerTarget(rawTarget, { sessionId, agent })
+    const leads = await this._leadStoreFor(target.path).list({ state, limit })
+    return { target: target.name, total: leads.length, leads }
+  }
+
+  async addLead(rawTarget, input = {}, { sessionId = '', agent = '' } = {}) {
+    this.ensureWritable()
+    const target = await this.resolveCallerTarget(rawTarget, { sessionId, agent })
+    const out = await this._leadStoreFor(target.path).add(input)
+    await this._audit({
+      kind: 'lead_add', ok: true, target: target.name, lead_id: out.lead.id,
+      state: out.lead.state, merged: out.merged, session_id: sessionId,
+    })
+    return { target: target.name, ...out }
+  }
+
+  async updateLead(rawTarget, leadId, patch = {}, { sessionId = '', agent = '' } = {}) {
+    this.ensureWritable()
+    const target = await this.resolveCallerTarget(rawTarget, { sessionId, agent })
+    const out = await this._leadStoreFor(target.path).update(leadId, patch)
+    if (!out) throw new BridgeError('LEAD_NOT_FOUND', `目标 ${target.name} 中找不到线索 ${leadId}`, 404)
+    await this._audit({
+      kind: 'lead_update', ok: true, target: target.name, lead_id: out.lead.id,
+      state: out.lead.state, session_id: sessionId,
+    })
+    return { target: target.name, ...out }
+  }
+
   async snapshot(rawTarget, { fresh = false, sessionId = '', agent = '' } = {}) {
     const sid = text(sessionId, 200).trim()
     const target = await this.resolveCallerTarget(rawTarget, { sessionId: sid, agent })
     const attachWorkers = async (base) => {
       const proxyPool = await this.proxyPool.snapshot()
       const pending = this.pendingContinue(sid)
-      const extra = { proxy_pool: proxyPool, pending_continue: pending }
+      let leadSummary = null
+      try {
+        leadSummary = await this._leadStoreFor(target.path).summary({ top: 8 })
+      } catch {}
+      const extra = { proxy_pool: proxyPool, pending_continue: pending, ...(leadSummary ? { leads_summary: leadSummary } : {}) }
       if (!sid) {
         return { ...base, ...extra, dsh_workers: this.listDshWorkers(target.name) }
       }
@@ -2909,12 +3218,14 @@ export class ArmamentService {
    * 将 finding 的 AI 评级排入后台队列。每次写入 finding（含去重合并）都会触发；
    * 同一 finding 队列内去重，失败只审计不打断 record 调用。
    */
-  _scheduleAutoGrade({ target = '', findingId = '', sessionId = '', trigger = 'record' } = {}) {
+  _scheduleAutoGrade({ target = '', findingId = '', sessionId = '', trigger = 'record', attempt = 0, skipIfGraded = false } = {}) {
     const fid = text(findingId, 160).trim()
     if (!fid) return false
     if (!this.llmGrader || typeof this.llmGrader.grade !== 'function') return false
     const key = `${text(target, 160)}::${fid}`
     if (this._autoGradeQueued.has(key)) return true
+    const failed = this._autoGradeFailures.get(key)
+    if (failed && failed.until > Date.now()) return false
     this._autoGradeQueued.add(key)
     this._autoGradeQueue.push({
       key,
@@ -2922,6 +3233,8 @@ export class ArmamentService {
       findingId: fid,
       sessionId: text(sessionId, 200),
       trigger: text(trigger, 40) || 'record',
+      attempt: Math.max(0, Number(attempt) || 0),
+      skipIfGraded: Boolean(skipIfGraded),
     })
     if (!this._autoGradeTimer) {
       this._autoGradeTimer = setTimeout(() => {
@@ -2939,16 +3252,19 @@ export class ArmamentService {
     try {
       while (this._autoGradeQueue.length) {
         const job = this._autoGradeQueue.shift()
+        let retrying = false
         try {
           const out = await this.gradeFinding({
             target: job.target,
             findingId: job.findingId,
             sessionId: job.sessionId,
+            skipIfGraded: job.skipIfGraded,
           })
           try {
             await this._audit({
               kind: 'finding_auto_grade',
               ok: true,
+              skipped: Boolean(out.skipped),
               trigger: job.trigger,
               target: out.target,
               finding_id: out.finding_id,
@@ -2957,22 +3273,41 @@ export class ArmamentService {
               severity_locked: Boolean(out.severity_locked),
             })
           } catch {}
-          this.logger?.info?.(`dsh-armament: 自动 AI 评级完成 ${out.finding_id} -> ${out.severity_applied}`)
+          if (!out.skipped) {
+            this._autoGradeFailures.delete(job.key)
+            this.logger?.info?.(`dsh-armament: 自动 AI 评级完成 ${out.finding_id} -> ${out.severity_applied}`)
+          }
         } catch (error) {
           const message = text(error?.message ?? error, 500)
-          try {
-            await this._audit({
-              kind: 'finding_auto_grade',
-              ok: false,
-              trigger: job.trigger,
-              target: job.target,
-              finding_id: job.findingId,
-              error: message,
-            })
-          } catch {}
-          this.logger?.warn?.(`dsh-armament: 自动 AI 评级失败 ${job.findingId}：${message}`)
+          const attempt = Number(job.attempt) || 0
+          const maxAttempts = 3
+          const retryable = !['RUBRIC_NOT_CONFIGURED', 'INVALID_PARAMS'].includes(text(error?.code, 60))
+          if (retryable && attempt + 1 < maxAttempts) {
+            retrying = true
+            const delay = [0, 700, 2000][attempt + 1] || 2000
+            this.logger?.warn?.(`dsh-armament: 自动 AI 评级失败，${delay}ms 后重试（${attempt + 1}/${maxAttempts - 1}）${job.findingId}：${message}`)
+            await new Promise(resolve => setTimeout(resolve, delay))
+            this._autoGradeQueue.push({ ...job, attempt: attempt + 1 })
+          } else {
+            const failureCount = (this._autoGradeFailures.get(job.key)?.count || 0) + 1
+            const cooldownMs = Math.min(10 * 60 * 1000, 60 * 1000 * (2 ** (failureCount - 1)))
+            this._autoGradeFailures.set(job.key, { count: failureCount, until: Date.now() + cooldownMs })
+            try {
+              await this._audit({
+                kind: 'finding_auto_grade',
+                ok: false,
+                trigger: job.trigger,
+                target: job.target,
+                finding_id: job.findingId,
+                attempts: attempt + 1,
+                retry_cooldown_ms: cooldownMs,
+                error: message,
+              })
+            } catch {}
+            this.logger?.warn?.(`dsh-armament: 自动 AI 评级失败 ${job.findingId}（共尝试 ${attempt + 1} 次，冷却 ${Math.round(cooldownMs / 1000)}s）：${message}`)
+          }
         } finally {
-          this._autoGradeQueued.delete(job.key)
+          if (!retrying) this._autoGradeQueued.delete(job.key)
         }
       }
     } finally {
@@ -2981,7 +3316,7 @@ export class ArmamentService {
   }
 
   /** 用 DSH 自身已配置的模型对单条 finding 做独立 AI 评级，并覆盖其正式定级。 */
-  async gradeFinding({ target = '', findingId = '', rubricId = '', sessionId = '' } = {}) {
+  async gradeFinding({ target = '', findingId = '', rubricId = '', sessionId = '', skipIfGraded = false } = {}) {
     this.ensureWritable()
     const fid = text(findingId, 160).trim()
     if (!fid) throw new BridgeError('INVALID_PARAMS', '缺少 finding_id', 400)
@@ -2996,6 +3331,18 @@ export class ArmamentService {
     const findingRaw = arr(raw.findings).map(obj).find(f => text(f.id, 160) === fid)
     if (!findingRaw) {
       throw new BridgeError('FINDING_NOT_FOUND', `当前项目快照中找不到发现：${fid}`, 404)
+    }
+    if (skipIfGraded && findingRaw.rubric_grade && typeof findingRaw.rubric_grade === 'object' && Object.keys(findingRaw.rubric_grade).length) {
+      return {
+        ok: true,
+        skipped: true,
+        finding_id: fid,
+        target: resolved.name,
+        rubric: { id: text(findingRaw.rubric_grade.rubric_id, 80), name: text(findingRaw.rubric_grade.rubric_name, 120), scoring_mode: 'single' },
+        grade: findingRaw.rubric_grade,
+        severity_applied: text(findingRaw.severity_final ?? findingRaw.severity ?? 'info', 30),
+        severity_locked: Boolean(findingRaw.severity_locked),
+      }
     }
     const rid = text(rubricId, 80).trim()
     const rubric = await this._rubricCall(async () => {
@@ -3174,7 +3521,232 @@ export class ArmamentService {
       note: notes.join('；'),
     }
   }
-  /** 关闭/隔离/requeue Planner 派单；不会自动回到可抢池。 */
+  /**
+   * 统一 HTTP 探测采集（armament_probe）：通过便携 Python + 当前 Worker 的
+   * 代理出口发请求，保存 raw request/response 证据，并自动登记/更新 Lead 基线。
+   * 只允许运行中的托管 Worker 调用（与 dshExec 相同边界）。
+   */
+  async probeHttp({
+    target = '', sessionId, agent, url = '', method = 'GET', headers = {}, body = '',
+    timeoutMs = 15000, retries = 1, proxy = undefined, followRedirects = false,
+    recordLead = true, leadId = '', params = '', source = '', preconditions = '',
+    branchSwitches = '', siblingRoutes = '', state = '', note = '', attemptNote = '',
+  } = {}) {
+    const methodS = String(method || 'GET').trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 12) || 'GET'
+    let parsedUrl
+    try {
+      parsedUrl = new URL(String(url || '').trim())
+    } catch {
+      throw new BridgeError('INVALID_PARAMS', 'url 不是合法绝对 URL（需 http:// 或 https://）', 400)
+    }
+    if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+      throw new BridgeError('INVALID_PARAMS', 'url 只支持 http/https', 400)
+    }
+    let headerObj = {}
+    if (typeof headers === 'string' && headers.trim()) {
+      try { headerObj = JSON.parse(headers) } catch { throw new BridgeError('INVALID_PARAMS', 'headers 必须是 JSON 对象或留空', 400) }
+    } else if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+      headerObj = headers
+    }
+    const cleanHeaders = {}
+    for (const [k, v] of Object.entries(headerObj).slice(0, 30)) {
+      const key = text(k, 80).trim()
+      const val = text(v, 4000).trim()
+      if (!key || /[\r\n]/.test(key) || /[\r\n]/.test(val)) throw new BridgeError('INVALID_PARAMS', 'header 名称/值不能包含换行', 400)
+      cleanHeaders[key] = val
+    }
+    const timeoutSec = Math.max(1, Math.min(120, Number(timeoutMs) / 1000 || 15))
+    if (String(body ?? '').length > 120000) throw new BridgeError('INVALID_PARAMS', 'body 过大（上限 120KB），请改用 armament_exec 或文件方式发包', 400)
+    const retryCount = Math.max(1, Math.min(5, Math.floor(Number(retries) || 1)))
+    const resolved = await this.resolveCallerTarget(target, { sessionId, agent })
+    const spec = {
+      url: parsedUrl.href,
+      method: methodS,
+      headers: cleanHeaders,
+      body: body === undefined || body === null ? '' : String(body),
+      has_body: body !== undefined && body !== null && String(body).length > 0,
+      timeout_s: timeoutSec,
+      retries: retryCount,
+      follow_redirects: Boolean(followRedirects),
+    }
+    const specB64 = Buffer.from(JSON.stringify(spec), 'utf8').toString('base64')
+    const py = `python - <<'PYEOF'\n` + [
+      'import base64, hashlib, json, os, re, sys, time',
+      'from datetime import datetime',
+      'from pathlib import Path',
+      'try:',
+      '    import requests',
+      'except Exception as e:',
+      '    print("__ARMAMENT_PROBE__" + json.dumps({"ok": False, "error": "requests 模块不可用: " + str(e)}, ensure_ascii=False))',
+      '    sys.exit(0)',
+      'spec = json.loads(base64.b64decode("' + specB64 + '").decode("utf-8"))',
+      'def now():',
+      '    return datetime.now().astimezone().isoformat(timespec="seconds")',
+      'def mask_text(s):',
+      '    s = re.sub(r"(?i)(pwd|pass|password|passwd|token|ticket|cookie|session|secret)[^=&\\s]*=[^&\\s]*", r"\\1=***", s)',
+      '    return s',
+      'def mask_headers(h):',
+      '    out = {}',
+      '    for k, v in h.items():',
+      '        if re.search(r"(?i)cookie|authorization|token|api-key|apikey|secret|password", k):',
+      '            out[k] = "<redacted:%d chars>" % len(str(v))',
+      '        else:',
+      '            out[k] = str(v)',
+      '    return out',
+      'out_dir = Path(os.getcwd()) / "evidence" / "probes"',
+      'out_dir.mkdir(parents=True, exist_ok=True)',
+      'stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())',
+      'uniq = hashlib.sha1((stamp + str(time.time_ns())).encode()).hexdigest()[:6]',
+      'probe_id = "PR-%s-%s" % (stamp, uniq)',
+      'attempts = []',
+      'last = None',
+      'sess = requests.Session()',
+      'sess.trust_env = True',
+      'for i in range(max(1, int(spec.get("retries") or 1))):',
+      '    t0 = time.time()',
+      '    rec = {"attempt": i + 1, "at": now()}',
+      '    try:',
+      '        resp = sess.request(spec["method"], spec["url"], headers=spec["headers"],',
+      '                            data=(spec["body"].encode("utf-8") if spec.get("has_body") else None),',
+      '                            timeout=float(spec.get("timeout_s") or 15),',
+      '                            allow_redirects=bool(spec.get("follow_redirects")))',
+      '        content = resp.content or b""',
+      '        rec.update({"status": int(resp.status_code), "length": len(content),',
+      '                    "hash": hashlib.sha256(content).hexdigest(),',
+      '                    "time_ms": int((time.time() - t0) * 1000),',
+      '                    "content_type": (resp.headers.get("content-type") or "")[:120],',
+      '                    "url_effective": resp.url})',
+      '        attempts.append(rec)',
+      '        last = {"resp": resp, "content": content, "time_ms": rec["time_ms"]}',
+      '    except Exception as e:',
+      '        rec.update({"status": 0, "length": 0, "hash": "", "time_ms": int((time.time() - t0) * 1000),',
+      '                    "error": str(e)[:300]})',
+      '        attempts.append(rec)',
+      '        last = {"error": str(e)[:300], "time_ms": rec["time_ms"]}',
+      'result = {"ok": False, "probe_id": probe_id, "at": now(), "attempts": attempts}',
+      'if last is None or "resp" not in last:',
+      '    result["error"] = (last or {}).get("error", "请求未完成")',
+      '    result["status"] = 0',
+      '    result["length"] = 0',
+      '    result["hash"] = ""',
+      '    result["ts_ms"] = (last or {}).get("time_ms", 0)',
+      '    result["final_url"] = spec["url"]',
+      'else:',
+      '    resp = last["resp"]',
+      '    content = last["content"]',
+      '    result.update({"ok": True, "status": int(resp.status_code), "length": len(content),',
+      '                   "hash": hashlib.sha256(content).hexdigest(),',
+      '                   "ts_ms": last["time_ms"], "final_url": resp.url,',
+      '                   "content_type": (resp.headers.get("content-type") or "")[:120],',
+      '                   "headers": mask_headers(dict(resp.headers)),',
+      '                   "body_snippet": content[:1500].decode("utf-8", "replace")})',
+      '    save_content = content[:1024 * 1024]',
+      '    body_file = out_dir / (probe_id + ".body")',
+      '    body_file.write_bytes(save_content)',
+      '    result["body_truncated"] = len(content) > len(save_content)',
+      '    result["body_ref"] = "evidence/probes/%s.body" % probe_id',
+      'hdr_prev = ""',
+      'for k, v in mask_headers(spec["headers"]).items():',
+      '    hdr_prev += "%s: %s\\n" % (k, v)',
+      'body_text = spec.get("body") or ""',
+      'body_prev = mask_text(body_text)[:500]',
+      'meta = {"schema": "armament-probe/v1", "probe_id": probe_id, "at": result.get("at"),',
+      '        "request": {"method": spec["method"], "url": spec["url"], "headers": mask_headers(spec["headers"]),',
+      '                    "body_sha256": hashlib.sha256(body_text.encode("utf-8")).hexdigest() if body_text else "",',
+      '                    "body_length": len(body_text.encode("utf-8")), "body_preview": body_prev},',
+      '        "attempts": attempts, "response": {k: v for k, v in result.items() if k not in ("ok", "probe_id", "at", "attempts", "body_snippet")},',
+      '        "body_snippet": result.get("body_snippet", ""),',
+      '        "request_headers_preview": hdr_prev}',
+      'meta_file = out_dir / (probe_id + ".json")',
+      'meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")',
+      'result["evidence_ref"] = "evidence/probes/%s.json" % probe_id',
+      'result["meta_file"] = str(meta_file)',
+      'status = int(result.get("status") or 0)',
+      'length = int(result.get("length") or 0)',
+      'if result.get("error") and status == 0:',
+      '    cls = "network_error"; hint = "请求未完成/网络错误：不能据此判漏洞阴性；先校准代理/目标可达性，再重试或换出口。"',
+      'elif status in (502, 503, 504):',
+      '    cls = "gateway_error"; hint = "网关错误（%d）：可能是环境噪声或上游不可用，不要直接判 ruled_out；换时间/出口重试并记录。" % status',
+      'elif status in (301, 302, 303, 307, 308):',
+      '    loc = str((result.get("headers") or {}).get("Location") or (result.get("headers") or {}).get("location") or "")',
+      '    cls = "auth_redirect" if re.search(r"login|logon|sso|auth|cas|passport", loc, re.I) else "redirect"',
+      '    hint = "重定向到登录/SSO（%s）：说明请求未认证到达业务分支，不代表接口无洞；检查认证要求和入口前置条件。" % (loc[:120] or "-")',
+      'elif length == 0:',
+      '    cls = "empty_body"; hint = "响应 0 字节：很可能缺少前置参数/分支开关未进入业务分支；不得判 ruled_out，标为 needs_precondition 并补全隐藏参数后再测。"',
+      'else:',
+      '    cls = "normal"; hint = ""',
+      'result["classification"] = cls',
+      'result["hint"] = hint',
+      'if len(attempts) > 1 and all((a.get("status"), a.get("length"), a.get("hash")) == (attempts[0].get("status"), attempts[0].get("length"), attempts[0].get("hash")) for a in attempts):',
+      '    result["stable"] = True',
+      'print("__ARMAMENT_PROBE__" + json.dumps(result, ensure_ascii=False))',
+    ].join('\n') + `\nPYEOF`
+    const totalTimeout = Math.max(3000, Math.min(600000, (Number(timeoutMs) || 15000) * retryCount + 5000))
+    const execOut = await this.dshExec({
+      target: resolved.name, sessionId, agent, script: py, timeoutMs: totalTimeout, proxy,
+    })
+    const stdout = String(execOut?.stdout || '')
+    const markerLine = stdout.split(/\r?\n/).reverse().find(line => line.startsWith('__ARMAMENT_PROBE__'))
+    if (!markerLine) {
+      throw new BridgeError('PROBE_FAILED', `probe 脚本未返回结果（exit=${execOut?.code ?? '?'}）。stdout/stderr 摘要：${text(stdout.slice(-500), 500)}`, 500)
+    }
+    let probe
+    try {
+      probe = JSON.parse(markerLine.slice('__ARMAMENT_PROBE__'.length))
+    } catch (error) {
+      throw new BridgeError('PROBE_FAILED', `probe 返回 JSON 解析失败：${text(error?.message ?? error, 200)}`, 500)
+    }
+    if (probe.ok === false && probe.error && probe.status === 0) {
+      probe.classification = probe.classification || 'network_error'
+      probe.hint = probe.hint || '请求未完成/网络错误：不能据此判漏洞阴性；请检查目标可达性/代理出口后重试。'
+    }
+    probe.target = resolved.name
+    probe.method = methodS
+    probe.url = parsedUrl.href
+    probe.proxy = execOut?.proxy || null
+    let leadOut = null
+    if (recordLead) {
+      const leadState = String(state || '').trim().toLowerCase()
+      const existingLead = leadId ? await this._leadStoreFor(resolved.path).get(leadId).catch(() => null) : null
+      let effectiveState = leadState
+      if (!effectiveState && probe.classification === 'empty_body' && (!existingLead || existingLead.state === 'new')) {
+        effectiveState = 'needs_precondition'
+      }
+      const baseline = { status: Number(probe.status ?? 0), length: Number(probe.length ?? 0), hash: probe.hash || '', content_type: probe.content_type || '', snippet: text(probe.body_snippet || '', 300), at: probe.at || new Date().toISOString() }
+      const attempt = { at: probe.at || new Date().toISOString(), status: String(probe.status ?? 0), length: String(probe.length ?? 0), hash: probe.hash || '', result: probe.classification || 'probe', note: text(attemptNote || note || probe.hint || '', 400) }
+      const leadInput = {
+        url: parsedUrl.href, method: methodS, params,
+        source: source || 'armament_probe', source_ref: probe.evidence_ref || '',
+        preconditions, branch_switches: branchSwitches, sibling_routes: siblingRoutes,
+        state: effectiveState || undefined, notes: note, baseline, attempt,
+      }
+      // 网络错误/503 网关噪声不自动新建 Lead（除非调用方显式给了 lead_id 要记录本次尝试）；
+      // 避免代理抖动或环境故障污染攻击面账本。
+      const noise = probe.classification === 'network_error' || probe.classification === 'gateway_error'
+      try {
+        if (leadId) {
+          leadOut = await this._leadStoreFor(resolved.path).update(leadId, {
+            baseline, attempt, state: effectiveState || undefined,
+            notes: note !== undefined && note !== '' ? note : undefined,
+            params: params || undefined, preconditions: preconditions || undefined,
+            branch_switches: branchSwitches || undefined, sibling_routes: siblingRoutes || undefined,
+          })
+        }
+        if (!leadOut && !noise) leadOut = await this._leadStoreFor(resolved.path).add({ ...leadInput, lead_id: leadId || undefined })
+      } catch (error) {
+        this.logger?.warn?.(`dsh-armament: probe 自动写 Lead 失败：${text(error?.message ?? error, 200)}`)
+      }
+    }
+    if (leadOut?.lead) {
+      probe.lead_id = leadOut.lead.id
+      probe.lead_state = leadOut.lead.state
+      probe.lead_merged = Boolean(leadOut.merged)
+    } else {
+      probe.lead_id = leadId || ''
+    }
+    return probe
+  }
+
   async dshCloseAssignment({ target, intentId, assignmentId = '', mode = 'quarantined',
                               reason = '', actor = 'dsh-armament', sessionId } = {}) {
     const id = this.cleanDshIntent(intentId)
@@ -3619,16 +4191,27 @@ export class ArmamentService {
         related_intent_id: relId,
       })
       const verification = obj(parsed.verification)
+      const verifiedFindingId = text(parsed.finding_id ?? fid, 160)
+      const autoGrade = verdict === 'confirm'
+        ? this._scheduleAutoGrade({
+            target: resolved.name,
+            findingId: verifiedFindingId,
+            sessionId,
+            trigger: 'verify_confirm',
+            skipIfGraded: true,
+          })
+        : false
       return {
         ok: true,
         target: resolved.name,
-        finding_id: text(parsed.finding_id ?? fid, 160),
+        finding_id: verifiedFindingId,
         related_intent_id: relId,
         result: verdict,
         db_status: text(parsed.db_status ?? '', 40),
         verification_proof: text(verification.independence_proof ?? '', 40),
         verifier_agent: text(verification.verifier_agent ?? verifierAgent, 80),
         goals_closed: arr(parsed.goals_closed).map(g => text(g, 120)),
+        auto_grade: autoGrade ? 'queued' : '',
       }
     } catch (error) {
       if (error instanceof BridgeError) throw error
@@ -3982,6 +4565,18 @@ export function formatSnapshotText(s) {
   }
   if (Array.isArray(s.pending_continue) && s.pending_continue.length) {
     for (const c of s.pending_continue) lines.push(`等待用户决定：${c.actor || 'Worker'}｜${c.reason}`)
+  }
+  if (s.leads_summary) {
+    const ls = s.leads_summary
+    const counts = Object.entries(ls.counts || {}).filter(([, v]) => Number(v) > 0).map(([k, v]) => `${LEAD_STATE_CN[k] || k} ${v}`).join('，') || '无'
+    lines.push(`线索账本：共 ${ls.total} 条（${counts}）`)
+    for (const l of (ls.top || []).slice(0, 6)) {
+      const marks = []
+      if (l.preconditions?.length) marks.push(`前置:${l.preconditions.slice(0, 2).join('/')}`)
+      if (l.branch_switches?.length) marks.push(`分支:${l.branch_switches.slice(0, 2).join('/')}`)
+      if (l.baseline?.status !== undefined) marks.push(`基线 ${l.baseline.status}/${l.baseline.length}B`)
+      lines.push(`- ${l.id}｜${l.state_cn}｜${l.method} ${l.url}${l.params?.length ? `｜参数:${l.params.slice(0, 5).join(',')}` : ''}${marks.length ? `｜${marks.join('｜')}` : ''}${l.note ? `｜${l.note}` : ''}`)
+    }
   }
   if (s.goals.length) {
     lines.push('目标：')

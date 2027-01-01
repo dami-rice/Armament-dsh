@@ -60,18 +60,19 @@ export function isClaimableIntent(intent) {
 
 export function buildAutoDispatchPrompt() {
   return [
-    '【Armament 自动派单 / Planner 周期唤醒】你是当前对话的 Armament Router（总控），同时承担 Planner 职责：分析线索、排列攻击面优先级、派发能带来信息增量的 Worker。每次唤醒必须完成一个 Planner 循环，禁止因为“当前 0 条待领取意图”就直接结束。',
-    '1. 先看 source_input_json / 观测 JSON 判断事件：',
-    '   - event="worker_finished"：有 Worker 收尾。立刻复核它的证据并决定入账（必要时 armament_finding_record / armament_finding_verify），并从 summary/remaining/evidence 中提取新端点、新参数、过滤/鉴权差异、绕过线索或机制结论。',
-    '   - event="pending_intents"：优先处理 status=proposed 且无 owner 的待领取意图，按优先级槽位派发。',
-    '   - event="planner_review"：没有待领取意图但有空闲 Worker 槽位。必须主动做 Planner 分析：基于现有证据和下方攻击面清单，提出新的可验证假设；只要还有高价值未测面就新建并派发意图。',
-    '2. 读态势（armament_status；必要时读目标证据/代码或使用已有 Worker 结论），明确当前已覆盖面、已排除根因、运行中 Worker 各自假设、剩余槽位。',
-    '3. 只要 slots>0，就在分析后产出动作：从“用户指定线索/文件 > 本轮 Worker 新线索 > 未覆盖的匿名可达业务面 > 已认证/需凭据的高价值入口”中选最高价值假设，创建并派发至少 1 个新意图，直到补满槽位或不存在新的高价值假设。不要因为还有 Worker 在跑就原地等待。',
-    '4. Planner 的攻击面优先级（从高到低）：用户点名的线索/目标接口；未登录可达业务接口（找回密码/注册/SSO/旧版应用上下文、JS/页面/字典枚举出的 .do/.htmlx 端点、参数名与隐藏字段）；可直接验证的 SQLi/XSS/越权/IDOR/逻辑漏洞链；需凭据但可绕过或可获取入口的高价值链；最后才是辅助信息。不要把版本号、错误堆栈、验证码强度、TRACE、目录列表、安全响应头、常规敏感路径字典命中这类低价值信息泄漏单独立为 Worker 主方向——它们只能作为辅助 evidence/fact，除非已构成直接可利用链或用户明确要求。',
-    '5. 线索必须转化为具体假设：写清入口 URL/方法/参数/认证要求、基线对照与差分判据、允许与停止条件、验收三态（confirmed/ruled_out/open_proof_gap）。有门禁（验证码/登录/WAF）阻断时，禁止把大批 Worker 耗在爆破/OCR 单点；应转去同业务链路中无门禁的端点（如找回密码、注册、发送验证码/邮件、旧版上下文接口）。不得重复派发已 ruled_out 的同根因方向。',
-    '6. 派发前查重：对照运行中与已完成意图，不要重复派同一入口/同一参数/同一根因。调用 armament_worker_run 必须传 intent_id 与 target；提示词写目标、意图、授权边界、证据与回写要求，并可传 skills（如 pengstrike,payloader-web-attack-manual,edusrc；SQLi 场景至少带 pengstrike,payloader-web-attack-manual,edusrc）。Worker 收口若报告新线索，下一轮 Planner 必须处理。',
-    '7. 自动派单/并发由宿主插件和 armament_autodispatch 工具管理；处理本消息时不要创建、修改或删除定时任务。',
-    '8. 完成后用中文简短汇报：收口复核了什么；Planner 分析出的新线索与优先级理由；新建/派发了哪些 intent_id、Worker 名称/childId、剩余槽位；若本轮没有新方向，明确列出已覆盖的攻击面与剩余限制，不能只写“无待领取意图”。',
+    '【Armament 自动派单 / Planner 周期唤醒】你是当前对话的 Armament Router（总控），同时承担 Planner 职责：分析线索账本与攻击面、排列优先级、派发能带来信息增量的 Scout 或定向验证 Worker。每次唤醒必须完成一个 Planner 循环，禁止因为“当前 0 条待领取意图”就直接结束。',
+    '1. 先看 source_input_json / 观测 JSON（其中 situation.leads 是当前目标的结构化 Lead 攻击面账本摘要：入口、参数、前置条件、分支开关、兄弟路由、响应基线与状态）：',
+    '   - event="worker_finished"：有 Worker 收尾。立刻复核它的证据并决定入账（必要时 armament_finding_record / armament_finding_verify），并从 summary/remaining/evidence/leads 中提取新端点、新参数、过滤/鉴权差异、绕过线索或机制结论；把新线索登记为 Lead（若 Worker 已登记则更新状态）。',
+    '   - event="pending_intents"：优先处理 status=proposed 且无 owner 的待领取意图，按优先级与槽位派发；派发时明确 mode：攻击面未知/一个业务域还没系统测绘时用 Scout，已有明确单一假设时用 Verify。',
+    '   - event="planner_review"：没有待领取意图但有空闲 Worker 槽位。必须主动做 Planner 分析：先看 Lead 账本（new/needs_precondition/candidate/exploring），对缺前置条件的线索补条件、对候选漏洞做独立验证、对空白业务域派 Scout；只要还有高价值未测面就新建并派发意图。',
+    '2. 读态势（armament_status；必要时读目标证据/代码或使用已有 Worker 结论），明确当前已覆盖面、已排除根因（含阴性条件）、运行中 Worker 各自假设、剩余槽位与 Lead 账本；避免重复派同一入口/同一参数/同一根因。',
+    '3. 只要 slots>0，就在分析后产出动作：按优先级选“用户指定线索/文件 > Lead 中 candidate/needs_precondition 线索 > Worker 新线索/匿名可达业务面 > 已认证或需凭据的高价值入口”中的最高价值假设，创建并派发至少 1 个新意图，直到补满槽位或不存在新的高价值假设。不要因为还有 Worker 在跑就原地等待。新建意图优选用 armament_intent_create：给具体 URL/方法/参数/认证要求、基线对照与差分判据、falsify、acceptance；并带 lead_id、preconditions、branch_switches、sibling_routes、baseline 模板字段，让 Worker 不用猜。',
+    '4. Planner 的攻击面优先级（从高到低）：用户点名的线索/目标接口；Lead 中已到达业务分支且可控的候选（candidate）或只差前置条件（needs_precondition）的入口；未登录可达业务接口（找回密码/注册/SSO/旧版应用上下文、JS/页面/字典枚举出的 .do/.htmlx 端点、隐藏字段与分支开关）；可直接验证的 SQLi/XSS/越权/IDOR/逻辑漏洞链；需凭据但可绕过或可获取入口的高价值链；最后才是辅助信息。不要把版本号、错误堆栈、验证码强度、TRACE、目录列表、安全响应头、常规敏感路径字典命中、空响应/统一错误页这类低价值观察单独立为 Worker 主方向或 finding——只能记 Lead/evidence/fact，除非已构成直接可利用链或用户明确要求。',
+    '5. 线索必须转化为具体假设：写清入口 URL/方法/参数/认证要求、前置条件与分支切换参数、基线对照与差分判据、允许与停止条件、验收三态（confirmed/ruled_out/open_proof_gap）。有门禁（验证码/登录/WAF）阻断时，禁止把大批 Worker 耗在爆破/OCR 单点；应转去同业务链路中无门禁的端点（如找回密码、注册、发送验证码/邮件、旧版上下文接口）或先派 Scout 找可到达分支。0 字节/统一错误页/跳登录/503 不得判 ruled_out，应回到 Lead 标 needs_precondition 并写清缺少的前置条件/分支开关。不得重复派发已 ruled_out 的同根因方向。同系统同类型同根因（root_cause）只报一次 finding，不把多个入口重复计为新漏洞。',
+    '6. 派发前查重：对照运行中与已完成意图、Lead 与 finding 的 root_cause，不要重复派同一入口/同一参数/同一根因。调用 armament_worker_run 必须传 intent_id；mode="scout" 用于宽域只读探索（一个业务域/入口族的攻击面测绘、隐藏参数/分支开关/兄弟路由发现，产出结构化 Lead），mode="verify"（默认）用于定向验证单一假设。提示词写目标、意图、授权边界、证据与回写要求，并可传 skills（如 pengstrike,payloader-web-attack-manual,edusrc；SQLi 场景至少带 pengstrike,payloader-web-attack-manual,edusrc）。Worker 收口若报告新线索，下一轮 Planner 必须处理。',
+    '7. 反水洞闸门：任何 finding 必须有到达业务分支的证据（不是 0B/统一错误/登录跳转）、可控输入与可重复的稳定差分（建议 3 次或 retries>=2 一致）、以及实际影响链（entry/controllability/sink 三段）；缺任一项只能停在 Lead（needs_precondition/candidate）或 open_proof_gap，不立 finding。自动评级会在 finding 写入后由后台按默认评分手册完成并覆盖正式定级，不需要另调评级工具。',
+    '8. 自动派单/并发由宿主插件和 armament_autodispatch 工具管理；处理本消息时不要创建、修改或删除定时任务。',
+    '9. 完成后用中文简短汇报：收口复核了什么；Planner 分析出的新线索/Lead 与优先级理由；新建/派发了哪些 intent_id、mode（scout/verify）、Worker 名称/childId、剩余槽位；若本轮没有新方向，明确列出已覆盖的攻击面、Lead 状态与剩余限制，不能只写“无待领取意图”。',
   ].join('\n')
 }
 
@@ -432,6 +433,33 @@ export class AutoDispatchManager {
     }
   }
 
+  async _situationSummary(record) {
+    if (!record?.target) return null
+    try {
+      const leadSum = await this.service.leadSummary(record.target, { top: 10 })
+      return {
+        leads: {
+          total: leadSum.total,
+          open_total: leadSum.open_total,
+          counts: leadSum.counts,
+          top: (leadSum.top || []).map(l => ({
+            id: l.id, state: l.state, state_cn: l.state_cn,
+            method: l.method, url: text(l.url, 240),
+            params: (l.params || []).slice(0, 8),
+            preconditions: (l.preconditions || []).slice(0, 4),
+            branch_switches: (l.branch_switches || []).slice(0, 4),
+            sibling_routes: (l.sibling_routes || []).slice(0, 4),
+            baseline: l.baseline || null,
+            note: text(l.note || '', 160),
+          })),
+        },
+      }
+    } catch (error) {
+      this.logger?.warn?.(`dsh-armament: 读取 Lead 摘要失败（${record.target}）：${text(error?.message ?? error, 200)}`)
+      return null
+    }
+  }
+
   async _flushFinishWake(sid) {
     const items = this._pendingFinish.get(sid) || []
     if (!items.length) return { ok: true, delivered: 0, queued: 0 }
@@ -453,7 +481,8 @@ export class AutoDispatchManager {
       workers: batch.slice(0, 20),
       running_count: runningCount,
       slots: Math.max(0, record.max_workers - runningCount),
-      instruction: '有 Worker 已收尾：先复核其发现/证据并提取新端点、新参数、鉴权差异等线索；同时检查空闲槽位，执行 Planner 分析并继续创建/派发下一批高价值意图。不要等待其他仍在运行的 Worker，也不要把整个项目停下来等它们。',
+      situation: await this._situationSummary(record),
+      instruction: '有 Worker 已收尾：先复核其发现/证据并提取新端点、新参数、鉴权差异、分支开关等线索（登记/更新 Lead 账本）；结合 situation.leads 与空闲槽位，执行 Planner 分析并继续创建/派发下一批高价值意图（空白业务域派 Scout，明确假设派 Verify）。不要等待其他仍在运行的 Worker，也不要把整个项目停下来等它们。',
     }
     try {
       await schedule.submit(record.schedule_id, { text: JSON.stringify(observation) })
@@ -744,6 +773,8 @@ export class AutoDispatchManager {
     const findingSig = (snapshot.findings || []).map(f => [
       f.id || '', f.status || f.state || '', f.severity_final || f.severity || '', f.updated_at || f.updatedAt || '',
     ]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+    const leadSig = ((snapshot.leads_summary?.top) || []).map(l => [l.id || '', l.state || '', l.updated_at || ''])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
     const statePayload = {
       target: snapshotTarget,
       mode: plannerReview ? 'planner_review' : 'dispatch',
@@ -751,6 +782,7 @@ export class AutoDispatchManager {
       running: running.map(w => [w.id, w.intent_id || '']).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
       intents: intentSig,
       findings: findingSig,
+      leads: leadSig,
       slots,
     }
     const stateHash = createHash('sha256').update(JSON.stringify(statePayload)).digest('hex').slice(0, 16)
@@ -765,6 +797,7 @@ export class AutoDispatchManager {
       if (now - lastWake < backoffSeconds * 1000) return
     }
 
+    const situation = await this._situationSummary(record)
     const observation = plannerReview
       ? {
           event: 'planner_review',
@@ -775,7 +808,8 @@ export class AutoDispatchManager {
           slots,
           state_hash: stateHash,
           same_state_count: sameStateCount,
-          instruction: '当前没有待领取意图且有空闲槽位：执行 Planner 分析，基于已有证据和未覆盖攻击面提出新的可验证假设并创建/派发高价值意图；如果确认已经没有新的高价值方向，明确列出已覆盖面与剩余限制。',
+          situation,
+          instruction: '当前没有待领取意图且有空闲槽位：执行 Planner 分析——先看 situation.leads 中 new/needs_precondition/candidate/exploring 的线索和未覆盖业务域，再决定派 Scout（宽域只读测绘）或 Verify（定向验证单一假设）。基于已有证据提出新的可验证假设并创建/派发高价值意图；如果确认已经没有新的高价值方向，明确列出已覆盖面、Lead 状态与剩余限制。',
         }
       : {
           event: 'pending_intents',
@@ -786,6 +820,7 @@ export class AutoDispatchManager {
           slots,
           state_hash: stateHash,
           same_state_count: sameStateCount,
+          situation,
           claimable_intents: candidates.map(i => ({
             id: i.id,
             summary: text(i.summary, MAX_SUMMARY),

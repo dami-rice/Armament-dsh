@@ -361,12 +361,30 @@ def record_dsh_usage(target, intent_id, agent, count=1, method="GET", url="",
 
 def _scope_info(target, url, method="GET", role=""):
     scope = _scope(target)
+    hp = {"allowed": True, "code": "OK"}
+    if scope_util.has_wildcard_scope(scope):
+        parsed_scheme, endpoint, _err = scope_util.endpoint_from_url(url)
+        chk = scope_util.check_url_v4(scope, url, method)
+        allowed = bool(chk.get("allowed"))
+        reason = "in-scope" if allowed else (chk.get("reason") or "URL 不在授权根域/端口范围")
+        if allowed:
+            try:
+                import host_policy
+                hp = host_policy.check(scope, url, method=method, role=role)
+            except Exception as exc:
+                hp = {"allowed": False, "code": "HOST_POLICY",
+                      "reason": "host 策略评估失败：%s" % exc}
+            if not hp.get("allowed"):
+                allowed = False
+                reason = hp.get("reason") or "host 策略拒绝"
+        return {"allowed": allowed, "endpoint": endpoint, "scheme": parsed_scheme,
+                "expected_scheme": parsed_scheme, "hosts": scope.get("hosts") or [],
+                "host_policy": hp, "reason": reason}
     sch = scope_util.scheme_check(scope, url)
     endpoint = sch.get("endpoint") or ""
     hosts = scope_util.host_keys(scope)
     allowed = bool(endpoint) and endpoint in hosts and sch.get("ok")
     reason = "in-scope"
-    hp = {"allowed": True, "code": "OK"}
     if not endpoint:
         reason = sch.get("reason") or "URL 无法解析为精确 host:port"
     elif endpoint not in hosts:
@@ -1709,19 +1727,28 @@ def scope_policy_explain(target, url, method="GET", role=""):
     scheme/host -> host_policy（allow/deny/unknown）-> constraints -> final。
     """
     scope = _scope(target)
-    sch = scope_util.scheme_check(scope, url)
-    endpoint = sch.get("endpoint") or ""
-    hosts = scope_util.host_keys(scope)
-    chain = []
-    if not endpoint:
-        chain.append({"stage": "scope", "decision": "deny",
-                      "reason": sch.get("reason") or "URL 无法解析"})
-    elif endpoint not in hosts:
-        chain.append({"stage": "scope", "decision": "deny",
-                      "reason": "endpoint 不在 scope.json: %s" % endpoint})
+    _wild = scope_util.has_wildcard_scope(scope)
+    if _wild:
+        _ps, endpoint, _pe = scope_util.endpoint_from_url(url)
+        _v4 = scope_util.check_url_v4(scope, url, method)
+        scope_ok = bool(_v4.get("allowed"))
+        chain = [{"stage": "scope", "decision": "allow" if scope_ok else "deny",
+                  "reason": _v4.get("reason") or ("URL 在根域/全端口授权内：%s" % endpoint)}]
     else:
-        chain.append({"stage": "scope", "decision": "allow",
-                      "reason": "endpoint 在 scope.json: %s" % endpoint})
+        sch = scope_util.scheme_check(scope, url)
+        endpoint = sch.get("endpoint") or ""
+        hosts = scope_util.host_keys(scope)
+        scope_ok = bool(endpoint and endpoint in hosts and sch.get("ok"))
+        chain = []
+        if not endpoint:
+            chain.append({"stage": "scope", "decision": "deny",
+                          "reason": sch.get("reason") or "URL 无法解析"})
+        elif endpoint not in hosts:
+            chain.append({"stage": "scope", "decision": "deny",
+                          "reason": "endpoint 不在 scope.json: %s" % endpoint})
+        else:
+            chain.append({"stage": "scope", "decision": "allow",
+                          "reason": "endpoint 在 scope.json: %s" % endpoint})
 
     host_dec = {"decision": "unknown", "allowed": True,
                 "code": "NO_HOST_POLICY", "reason": "未执行"}
@@ -1749,7 +1776,7 @@ def scope_policy_explain(target, url, method="GET", role=""):
                   "reason": ("scope 未声明 allowed_methods，已按默认只读收敛（%s）" % "/".join(methods_allowed))
                   if scope_util.allowed_methods_defaulted(scope0)
                   else ("allowed_methods=%s" % "/".join(methods_allowed))})
-    if endpoint and endpoint in hosts:
+    if scope_ok:
         try:
             import host_policy
             host_dec = host_policy.adjudicate(scope, url, method=method, role=role)
@@ -1768,7 +1795,7 @@ def scope_policy_explain(target, url, method="GET", role=""):
 
     cons_dec = {"decision": "allow", "allowed": True, "code": "OK",
                 "reason": "未命中 constraints", "fix": ""}
-    if endpoint and endpoint in hosts and host_dec.get("decision") != "deny":
+    if scope_ok and host_dec.get("decision") != "deny":
         try:
             import constraints as _constraints
             act = {"kind": "http", "method": str(method or "GET").upper(),
@@ -1797,7 +1824,7 @@ def scope_policy_explain(target, url, method="GET", role=""):
                         "fix": "body.py --target %s constraint lint" % target}
         chain.append({"stage": "constraints", **cons_dec})
 
-    final_allowed = bool(endpoint and endpoint in hosts
+    final_allowed = bool(scope_ok
                          and host_dec.get("decision") != "deny"
                          and cons_dec.get("allowed"))
     final = {"decision": "allow" if final_allowed else "deny",

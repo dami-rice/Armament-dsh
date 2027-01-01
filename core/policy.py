@@ -184,7 +184,8 @@ class Policy:
         if self.kill_switch:
             return self._deny("KILL_SWITCH", "kill switch 已开启，拒绝所有动作",
                               "关闭 AIPENTEST_KILL_SWITCH / scope.kill_switch 后重试")
-        if not self.target.hosts:
+        if not self.target.hosts and not (
+                scope_util.is_v4_scope(self.scope) and (self.scope.get("endpoints") or [])):
             return self._deny("SCOPE", "scope.hosts 为空，拒绝发包",
                               "在 scope.json 写入精确 host:port")
 
@@ -201,35 +202,50 @@ class Policy:
             if not _pviews.get("ok"):
                 return self._deny("PATH_INVALID", "请求路径包含控制字符/NUL/非法 UTF-8 编码",
                                   "修正请求路径", status=400)
-            # P0-3：必须先过 scheme + 默认端口归一，再比 hosts；否则
-            # http://host:443 会被当成合法。
-            sc = scope_util.scheme_check(self.scope, url)
-            if not sc.get("ok"):
-                return self._deny("SCHEME", "scheme/端口校验失败：%s" % sc.get("reason"),
-                                  "使用 scope 授权的 scheme 与 host:port")
-            host = sc.get("endpoint") or ""
-            allowed_eps = set(scope_util.host_keys(self.scope)) | set(self.target.hosts)
-            _u = _urlsplit(url)
-            _hn = (_u.hostname or "").lower()
-            _dp = 443 if str(_u.scheme or "http").lower() == "https" else 80
-            _port = _u.port or _dp
-            _ep_ok = bool(host) and (host in allowed_eps or (_hn in allowed_eps and _port == _dp))
-            if not _ep_ok:
-                return self._deny("SCOPE", "host 不在 scope: %s" % host,
-                                  "scope.hosts 必须精确到 host:port，不做子域推断")
-            # B2 固定顺序：scope host/scheme 判定先于 allowed_methods 方法判定（越界 host + POST 报 SCOPE）
+            _wildcard_scope = scope_util.has_wildcard_scope(self.scope)
             _method = str(action.params.get("method") or "GET").upper()
-            if _method not in _methods:
-                dec = self._deny(
-                    "METHOD",
-                    "方法 %s 不在 scope.allowed_methods（%s）" % (_method, "/".join(_methods)),
-                    "默认只读 GET/HEAD/OPTIONS；写/上传/删除需用户明确授权后扩展 scope.allowed_methods"
-                    "（重新 init --allow-write 或由 Leader 更新 scope.json）")
-                if _mdefaulted:
-                    dec.checks = list(dec.checks or []) + [{
-                        "name": "method_scope", "ok": False, "methods_defaulted": True,
-                        "reason": "scope 未声明 allowed_methods，已按默认只读收敛"}]
-                return dec
+            if _wildcard_scope:
+                # 根域授权：scope/v4 的 subdomains + all_ports 端点统一裁决。
+                _v4chk = scope_util.check_url_v4(self.scope, url, _method)
+                if not _v4chk.get("allowed"):
+                    _code = "METHOD" if _v4chk.get("code") == "METHOD" else "SCOPE"
+                    _fix = ("默认只读 GET/HEAD/OPTIONS；写/上传/删除需用户明确授权后扩展 scope.allowed_methods"
+                            if _code == "METHOD" else "目标地址必须落在授权根域（含子域）与允许协议内")
+                    dec = self._deny(_code, _v4chk.get("reason") or "URL 不在 scope 范围", _fix)
+                    if _code == "METHOD" and _mdefaulted:
+                        dec.checks = list(dec.checks or []) + [{
+                            "name": "method_scope", "ok": False, "methods_defaulted": True,
+                            "reason": "scope 未声明 allowed_methods，已按默认只读收敛"}]
+                    return dec
+            else:
+                # P0-3：必须先过 scheme + 默认端口归一，再比 hosts；否则
+                # http://host:443 会被当成合法。
+                sc = scope_util.scheme_check(self.scope, url)
+                if not sc.get("ok"):
+                    return self._deny("SCHEME", "scheme/端口校验失败：%s" % sc.get("reason"),
+                                      "使用 scope 授权的 scheme 与 host:port")
+                host = sc.get("endpoint") or ""
+                allowed_eps = set(scope_util.host_keys(self.scope)) | set(self.target.hosts)
+                _u = _urlsplit(url)
+                _hn = (_u.hostname or "").lower()
+                _dp = 443 if str(_u.scheme or "http").lower() == "https" else 80
+                _port = _u.port or _dp
+                _ep_ok = bool(host) and (host in allowed_eps or (_hn in allowed_eps and _port == _dp))
+                if not _ep_ok:
+                    return self._deny("SCOPE", "host 不在 scope: %s" % host,
+                                      "scope.hosts 必须精确到 host:port，不做子域推断")
+                # B2 固定顺序：scope host/scheme 判定先于 allowed_methods 方法判定（越界 host + POST 报 SCOPE）
+                if _method not in _methods:
+                    dec = self._deny(
+                        "METHOD",
+                        "方法 %s 不在 scope.allowed_methods（%s）" % (_method, "/".join(_methods)),
+                        "默认只读 GET/HEAD/OPTIONS；写/上传/删除需用户明确授权后扩展 scope.allowed_methods"
+                        "（重新 init --allow-write 或由 Leader 更新 scope.json）")
+                    if _mdefaulted:
+                        dec.checks = list(dec.checks or []) + [{
+                            "name": "method_scope", "ok": False, "methods_defaulted": True,
+                            "reason": "scope 未声明 allowed_methods，已按默认只读收敛"}]
+                    return dec
             # C-2：host_policy 运行期三态裁决；unknown 时继续走 constraints。
             try:
                 import host_policy

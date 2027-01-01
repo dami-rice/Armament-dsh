@@ -148,6 +148,8 @@ function normEndpoint(ep, globalMethods, scopeScheme = null) {
   const subdomains = ep.subdomains === undefined ? false : ep.subdomains
   if (typeof subdomains !== 'boolean') fail('endpoint.subdomains 必须是布尔值')
   if (subdomains && net.isIP(host) !== 0) fail(`IP 字面地址不能开启 subdomains：${host}`)
+  const allPorts = ep.all_ports === undefined ? false : ep.all_ports
+  if (typeof allPorts !== 'boolean') fail('endpoint.all_ports 必须是布尔值')
   const inc = normPathList(ep.include_paths, true)
   const exc = normPathList(ep.exclude_paths, false)
   const emethods = (ep.allowed_methods === undefined || ep.allowed_methods === null || (Array.isArray(ep.allowed_methods) && ep.allowed_methods.length === 0))
@@ -157,7 +159,10 @@ function normEndpoint(ep, globalMethods, scopeScheme = null) {
   for (const m of emethods) {
     if (!gmSet.has(m)) fail('endpoint.allowed_methods 超出全局 allowed_methods')
   }
-  return { scheme, host, port, subdomains, include_paths: inc, exclude_paths: exc, allowed_methods: emethods }
+  const out = { scheme, host, port, subdomains, include_paths: inc, exclude_paths: exc, allowed_methods: emethods }
+  // 与 Python 侧一致：all_ports=false 不写键，避免改变旧签名 canonical JSON。
+  if (allPorts) out.all_ports = true
+  return out
 }
 
 export function normalizeScope(raw) {
@@ -179,8 +184,8 @@ export function normalizeScope(raw) {
     }
   }
   eps.sort((a, b) => {
-    const ka = [a.scheme, a.host, a.port, stableJson(a.include_paths), stableJson(a.exclude_paths), stableJson(a.allowed_methods)]
-    const kb = [b.scheme, b.host, b.port, stableJson(b.include_paths), stableJson(b.exclude_paths), stableJson(b.allowed_methods)]
+    const ka = [a.scheme, a.host, a.port, Boolean(a.all_ports), stableJson(a.include_paths), stableJson(a.exclude_paths), stableJson(a.allowed_methods)]
+    const kb = [b.scheme, b.host, b.port, Boolean(b.all_ports), stableJson(b.include_paths), stableJson(b.exclude_paths), stableJson(b.allowed_methods)]
     for (let i = 0; i < ka.length; i++) {
       if (ka[i] < kb[i]) return -1
       if (ka[i] > kb[i]) return 1
@@ -276,7 +281,8 @@ function subsetViolationsNorm(c, p) {
     let ok = false
     let why = ''
     for (const pe of p.endpoints) {
-      if (pe.scheme !== ce.scheme || pe.port !== ce.port) continue
+      if (pe.scheme !== ce.scheme) continue
+      if (!pe.all_ports && (ce.all_ports || pe.port !== ce.port)) continue
       if (!hostCoveredBy(ce, pe)) continue
       if (!pathSetSubset(ce.include_paths, ce.exclude_paths, pe.include_paths, pe.exclude_paths)) {
         why = '路径范围超出'
@@ -425,7 +431,7 @@ export function endpointMatchesUrl(ep, url, method = null) {
   const eport = ep.port || (escheme === 'https' ? 443 : 80)
   let ehost = String(ep.host || '').replace(/^\[|\]$/g, '').toLowerCase()
   if (ehost.endsWith('.')) ehost = ehost.slice(0, -1)
-  if (scheme !== escheme || port !== eport) return false
+  if (scheme !== escheme || (!ep.all_ports && port !== eport)) return false
   const cleanEp = {
     host: ehost,
     subdomains: Boolean(ep.subdomains),
@@ -447,7 +453,7 @@ function matchedEndpoints(norm, url) {
   if (!parts) return null
   const matched = []
   for (const ep of norm.endpoints) {
-    if (ep.scheme !== parts.scheme || ep.port !== parts.port) continue
+    if (ep.scheme !== parts.scheme || (!ep.all_ports && ep.port !== parts.port)) continue
     if (!hostMatchesEp(ep, parts.host)) continue
     if (!pathMatchesEp(ep, parts.cpath)) continue
     matched.push(ep)
